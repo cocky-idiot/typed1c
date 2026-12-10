@@ -28,8 +28,8 @@ test("вложенная функция выносится как Внешняя
   assert.deepEqual(errors(src), []);
   const bsl = compile(src).bsl;
   assert.match(bsl, /Функция Сумма\(Заказ\)/);
-  assert.match(bsl, /Функция Сумма_ПоСтр\(Акк, С\)/);
-  assert.match(bsl, /Сумма_ПоСтр\(_tsl_1, _tsl_2\)/);
+  assert.match(bsl, /Функция __Сумма_ПоСтр\(Акк, С\)/);
+  assert.match(bsl, /__Сумма_ПоСтр\(_tsl_1, _tsl_2\)/);
   // Вложенного объявления внутри функции быть не должно.
   assert.doesNotMatch(bsl, /Функция ПоСтр\(/);
 });
@@ -43,8 +43,8 @@ test("вызовы вложенной функции в теле переиме�
 КонецПроцедуры`;
   assert.deepEqual(errors(src), []);
   const bsl = compile(src).bsl;
-  assert.match(bsl, /Y = P_Удвоить\(3\);/);
-  assert.match(bsl, /Функция P_Удвоить\(X\)/);
+  assert.match(bsl, /Y = __P_Удвоить\(3\);/);
+  assert.match(bsl, /Функция __P_Удвоить\(X\)/);
 });
 
 test("захват внешней переменной — ошибка", () => {
@@ -82,6 +82,6 @@ test("несколько вложенных функций с одинаковы
 	Z = Ф(2);
 КонецПроцедуры`;
   const bsl = compile(src).bsl;
-  assert.match(bsl, /Функция A_Ф\(/);
-  assert.match(bsl, /Функция B_Ф\(/);
+  assert.match(bsl, /Функция __A_Ф\(/);
+  assert.match(bsl, /Функция __B_Ф\(/);
 });

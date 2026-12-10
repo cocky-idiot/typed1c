@@ -33,8 +33,8 @@ test("стрелочная функция в теле выносится с пр
 КонецФункции`;
   assert.deepEqual(errors(src), []);
   const bsl = compile(src).bsl;
-  assert.match(bsl, /Функция Сумма_Плюс\(Акк, Ч\)/);
-  assert.match(bsl, /Сумма_Плюс\(_tsl_1, _tsl_2\)/);
+  assert.match(bsl, /Функция __Сумма_Плюс\(Акк, Ч\)/);
+  assert.match(bsl, /__Сумма_Плюс\(_tsl_1, _tsl_2\)/);
 });
 
 test("тип возврата стрелочной функции проверяется", () => {
@@ -68,8 +68,8 @@ test("голая стрелочная функция без `Функция`: И
 КонецПроцедуры`;
   assert.deepEqual(errors(src), []);
   const bsl = compile(src).bsl;
-  assert.match(bsl, /Функция P_Плюс\(Акк, С\)/);
-  assert.match(bsl, /P_Плюс\(Р, _tsl_1\)/);
+  assert.match(bsl, /Функция __P_Плюс\(Акк, С\)/);
+  assert.match(bsl, /__P_Плюс\(Р, _tsl_1\)/);
 });
 
 test("голая стрелочная функция без аннотации типа возврата", () => {
@@ -78,7 +78,7 @@ test("голая стрелочная функция без аннотации �
 	Y: Число = Кв(3);
 КонецПроцедуры`;
   assert.deepEqual(errors(src), []);
-  assert.match(compile(src).bsl, /Функция P_Кв\(X\)/);
+  assert.match(compile(src).bsl, /Функция __P_Кв\(X\)/);
 });
 
 test("обычное присваивание в скобках не ломается", () => {

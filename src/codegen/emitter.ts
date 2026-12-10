@@ -283,9 +283,12 @@ class Emitter {
     return true;
   }
 
-  /** `Внешняя_Вложенная`, с уникализацией при повторе. */
+  /**
+   * Имя вынесенной вложенной функции: `__<Внешняя>_<Вложенная>`.
+   * Двойное подчёркивание отделяет служебные имена от пользовательских.
+   */
   private hoistedName(localName: string): string {
-    const base = this.currentOuter ? `${this.currentOuter}_${localName}` : localName;
+    const base = this.currentOuter ? `__${this.currentOuter}_${localName}` : localName;
     const taken = new Set(this.hoisted.map((h) => h.name.toLowerCase()));
     let candidate = base;
     let n = 2;
