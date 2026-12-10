@@ -1,0 +1,22 @@
+{
+  "name": "typed1c",
+  "version": "0.1.0",
+  "description": "TypeScript-like typed superset for the 1C:Enterprise language, compiling to valid .bsl",
+  "type": "module",
+  "bin": {
+    "tsl": "./dist/cli/main.js"
+  },
+  "main": "./dist/index.js",
+  "scripts": {
+    "build": "tsc -p tsconfig.json",
+    "test": "node --test test/",
+    "dev": "tsc -p tsconfig.json --watch"
+  },
+  "engines": {
+    "node": ">=20"
+  },
+  "devDependencies": {
+    "typescript": "^5.6.0",
+    "@types/node": "^22.0.0"
+  }
+}
