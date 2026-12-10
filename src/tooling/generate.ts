@@ -60,6 +60,8 @@ export interface ObjectDecl {
   managerModulePath: string | null;
   routines: RoutineDecl[];
   parameterStructs: ParameterStructDecl[];
+  /** Значения перечисления (для `Перечисления.X.Значение`). */
+  enumValues?: string[];
 }
 
 // ===== XML helpers =====
@@ -252,6 +254,8 @@ const ROUTINE_RE = /^[ \t]*(Функция|Процедура)\s+([^\s(]+)\s*\((
 export interface ScanResult {
   routines: RoutineDecl[];
   parameterStructs: ParameterStructDecl[];
+  /** Значения перечисления (для `Перечисления.X.Значение`). */
+  enumValues?: string[];
 }
 
 export function scanModule(text: string): ScanResult {
@@ -409,6 +413,7 @@ export function loadObject(configDir: string, kind: string, dirName: string, xml
     kind,
     synonyms: { ru: synonym(root) ?? name, en: name },
     attributes: kind.toLowerCase() === "enums" ? enumAttributes(parseEnumValues(root)) : parseAttributes(root),
+    enumValues: kind.toLowerCase() === "enums" ? parseEnumValues(root) : undefined,
     tabularSections: parseTabularSections(root),
     managerModulePath,
     routines: [],
@@ -489,6 +494,20 @@ let knownObjectNames = new Set<string>();
 function renderReferenceStructs(obj: ObjectDecl): { types: string; maps: string } | null {
   const refParts = platformRefParts(obj.kind);
   if (!refParts) return null;
+  // Перечисление: значения становятся членами «менеджера значений»,
+  // чтобы `Перечисления.X.Значение` проверялось по списку из метаданных.
+  if (obj.kind.toLowerCase() === "enums") {
+    const values = obj.enumValues ?? [];
+    if (values.length === 0) return null;
+    const valueType = `${obj.name}Значение`;
+    const holder = `${obj.name}Значения`;
+    const fields = values.map((v) => `\t${safeFieldName(v)}: ${valueType}`);
+    const types =
+      `Тип ${valueType} = Структура<{\n\tИмя: Строка,\n\tНаименование: Строка\n}>;\n` +
+      `Тип ${holder} = Структура<{\n${fields.join(",\n")}\n}>;`;
+    const maps = `#1c Перечисления.${obj.name} = ${holder};`;
+    return { types, maps };
+  }
   // Поля структуры разделяются запятыми (как в синтаксисе структуры).
   const fields = obj.attributes.map((a) => `\t${safeFieldName(a.name)}: ${renderRefType(a.type)}`);
   if (fields.length === 0) return null;

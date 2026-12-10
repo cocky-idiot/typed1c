@@ -41,14 +41,17 @@ test("несуществующий реквизит — ошибка", () => {
   assert.ok(d.items.some((x) => x.severity === "error" && x.message.includes("не содержит")));
 });
 
-test("перечисление объявляется и его поля проверяются", () => {
-  const d = checkCombined(`Процедура P(В: ПеречислениеСсылка.ВариантыОбеспечения)
-	Имя: Строка = В.Имя;
-	Плохо: Число = В.Имя;
+test("перечисление: значения и их поля проверяются", () => {
+  const d = checkCombined(`Процедура P()
+	Значение = Перечисления.ВариантыОбеспечения.Отгрузить;
+	Имя: Строка = Значение.Имя;
+	Плохо: Число = Значение.Имя;
+	Нет = Перечисления.ВариантыОбеспечения.НетТакогоЗначения;
 КонецПроцедуры`);
   const errs = d.items.filter((x) => x.severity === "error");
-  assert.equal(errs.length, 1, errs.map((e) => e.message).join(" | "));
-  assert.match(errs[0]!.message, /Число.*Строка/);
+  assert.equal(errs.length, 2, errs.map((e) => e.message).join(" | "));
+  assert.ok(errs.some((m) => /Число.*Строка/.test(m.message)));
+  assert.ok(errs.some((m) => /не содержит/.test(m.message)));
 });
 
 test("рекурсивные ссылки между структурами не зацикливаются", () => {

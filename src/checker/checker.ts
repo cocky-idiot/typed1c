@@ -571,6 +571,9 @@ export class Checker {
         return T.ANY;
       }
       case "PropertyAccessExpression": {
+        // `Перечисления.X` — привязанный из метаданных тип (структура значений).
+        const enumMapped = this.platformTypeForPath(e);
+        if (enumMapped) return enumMapped;
         const objT = this.inferExprType(e.object);
         if (objT.kind === "Struct") {
           const f = objT.fields.get(e.property.toLowerCase());
@@ -1357,6 +1360,12 @@ export class Checker {
         return T.ANY;
       }
       case "PropertyAccessExpression": {
+        // `Перечисления.X` — тип из деклараций конфигурации.
+        const enumMapped = this.platformTypeForPath(e);
+        if (enumMapped) {
+          this.options.onType?.(e.span, enumMapped);
+          return enumMapped;
+        }
         const objT = this.checkExpr(e.object);
         // Если это callee вызова (…), диагностику выдаст CallExpression.
         if (this.isCalleeOfCall(e)) return this.propertyTypeFor(objT, e.property) ?? T.ANY;
@@ -1661,6 +1670,32 @@ export class Checker {
       `Тип ${T.typeToString(recv)} не содержит ${what} "${member}"`,
       "E3033",
     );
+  }
+
+  /**
+   * Если выражение — путь, совпадающий с привязанным платформенным именем
+   * (`Перечисления.ВариантыОбеспечения`), возвращает объявленный тип.
+   */
+  private platformTypeForPath(e: A.Expr): T.Type | null {
+    const parts: string[] = [];
+    let cur: A.Expr = e;
+    for (;;) {
+      if (cur.kind === "PropertyAccessExpression") {
+        parts.unshift(cur.property);
+        cur = cur.object;
+        continue;
+      }
+      if (cur.kind === "NameExpression") {
+        parts.unshift(cur.name);
+        break;
+      }
+      return null;
+    }
+    const aliasName = this.platformTypeMap.get(parts.join(".").toLowerCase());
+    if (!aliasName) return null;
+    const target = this.typeAliases.get(aliasName.toLowerCase());
+    if (!target) return null;
+    return this.resolveAliasCached(aliasName, target.decl.type);
   }
 
   /** Является ли выражение вызываемым (`e(...)`)? */
