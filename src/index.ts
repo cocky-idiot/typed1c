@@ -1,5 +1,7 @@
 // Public API of Typed BSL.
 
+export { compile } from "./compile.js";
+export type { CompileOptions, CompileResult } from "./compile.js";
 export { lex } from "./lexer/lexer.js";
 export { parse } from "./parser/parser.js";
 export { emit } from "./codegen/emitter.js";

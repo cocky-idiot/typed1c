@@ -1,0 +1,56 @@
+<!doctype html>
+<html lang="ru">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>Typed BSL — Playground</title>
+<link rel="stylesheet" href="style.css" />
+</head>
+<body>
+<header>
+  <div class="brand">
+    <span class="logo">.tsl</span>
+    <div>
+      <div class="title">Typed BSL</div>
+      <div class="subtitle">надмножество 1С → валидный .bsl · компиляция в браузере, без сервера</div>
+    </div>
+  </div>
+  <div class="controls">
+    <select id="example" title="Пример"></select>
+    <label class="toggle"><input type="checkbox" id="strict" /> strict</label>
+    <button id="share" title="Ссылка с кодом (без сервера)">Поделиться</button>
+    <button id="clear" title="Очистить">Очистить</button>
+  </div>
+</header>
+
+<main>
+  <section class="pane input-pane">
+    <div class="pane-head">Исходник <b>.tsl</b></div>
+    <div class="editor-wrap">
+      <pre class="line-numbers" id="input-numbers" aria-hidden="true">1</pre>
+      <div class="editor-stack">
+        <pre class="highlight" id="input-highlight" aria-hidden="true"></pre>
+        <textarea id="input" spellcheck="false" autocomplete="off" autocapitalize="off" placeholder="Напишите код на Typed BSL…"></textarea>
+      </div>
+    </div>
+  </section>
+
+  <section class="pane output-pane">
+    <div class="pane-head">
+      <span>Результат <b>.bsl</b></span>
+      <span class="status" id="status">…</span>
+    </div>
+    <div class="output-wrap" id="output-panel">
+      <pre class="output" id="output"></pre>
+    </div>
+  </section>
+</main>
+
+<section class="diagnostics-panel">
+  <div class="pane-head">Диагностика <span class="hint">— клик по строке переводит курсор в исходник</span></div>
+  <div id="diagnostics" class="diagnostics"></div>
+</section>
+
+<script type="module" src="bundle.js"></script>
+</body>
+</html>

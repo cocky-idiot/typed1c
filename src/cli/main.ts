@@ -3,9 +3,7 @@
 
 import { readFileSync, writeFileSync } from "node:fs";
 import { basename, extname, dirname, join } from "node:path";
-import { parse } from "../parser/parser.js";
-import { emit } from "../codegen/emitter.js";
-import { check } from "../checker/checker.js";
+import { compile } from "../compile.js";
 import { formatDiagnostic } from "../diagnostics.js";
 
 interface Args {
@@ -62,20 +60,17 @@ function main(): number {
     return 2;
   }
 
-  const { file, diagnostics } = parse(args.file, source);
+  const result = compile(source, { file: args.file, strict: args.strict });
 
-  if (!diagnostics.hasErrors) {
-    check(file, { strict: args.strict }, diagnostics);
-  }
-
-  if (diagnostics.items.length > 0) {
-    for (const d of diagnostics.items) {
+  if (result.diagnostics.length > 0) {
+    for (const d of result.diagnostics) {
       process.stderr.write(formatDiagnostic(d) + "\n");
     }
   }
 
-  if (diagnostics.hasErrors) {
-    process.stderr.write(`\nОшибок: ${diagnostics.errorCount}\n`);
+  if (result.hasErrors) {
+    const errorCount = result.diagnostics.filter((d) => d.severity === "error").length;
+    process.stderr.write(`\nОшибок: ${errorCount}\n`);
     return 1;
   }
 
@@ -84,19 +79,19 @@ function main(): number {
     return 0;
   }
 
-  const { bsl, lineMap } = emit(file);
   const outPath = args.out ?? defaultOutPath(args.file);
-  writeFileSync(outPath, bsl, "utf8");
+  writeFileSync(outPath, result.bsl, "utf8");
   process.stdout.write(`Сгенерировано: ${outPath}\n`);
 
   if (args.lineMap) {
     const mapPath = outPath + ".map.json";
-    writeFileSync(mapPath, JSON.stringify(lineMap, null, 2) + "\n", "utf8");
+    writeFileSync(mapPath, JSON.stringify(result.lineMap, null, 2) + "\n", "utf8");
     process.stdout.write(`Карта строк:   ${mapPath}\n`);
   }
 
-  if (diagnostics.items.length > 0) {
-    process.stdout.write(`Предупреждений: ${diagnostics.items.length}\n`);
+  const warnings = result.diagnostics.length;
+  if (warnings > 0) {
+    process.stdout.write(`Предупреждений: ${warnings}\n`);
   }
   return 0;
 }

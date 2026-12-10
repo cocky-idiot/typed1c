@@ -1,0 +1,57 @@
+// Single-call compilation API shared by the CLI and the browser playground.
+//
+// Pure over strings: no Node APIs, so it bundles for the browser as-is.
+
+import { parse } from "./parser/parser.js";
+import { check } from "./checker/checker.js";
+import { emit } from "./codegen/emitter.js";
+import { DiagnosticBag } from "./diagnostics.js";
+import type { Diagnostic } from "./diagnostics.js";
+import type { LineMapEntry } from "./codegen/emitter.js";
+
+export interface CompileOptions {
+  /** File name used in diagnostic spans (default `<playground>`). */
+  file?: string;
+  strict?: boolean;
+}
+
+export interface CompileResult {
+  /** Generated `.bsl` (empty when there are errors). */
+  bsl: string;
+  /** Source→BSL line map. */
+  lineMap: LineMapEntry[];
+  diagnostics: Diagnostic[];
+  hasErrors: boolean;
+}
+
+/**
+ * Parse, type-check and emit a `.tsl` source.
+ *
+ * Type checking only runs when parsing succeeds; the output is emitted only
+ * when there are no errors, so the playground can show either errors or the
+ * generated code with a consistent contract.
+ */
+export function compile(source: string, options: CompileOptions = {}): CompileResult {
+  const file = options.file ?? "<playground>";
+  const { file: ast, diagnostics } = parse(file, source);
+  if (!diagnostics.hasErrors) {
+    check(ast, { strict: options.strict ?? false }, diagnostics);
+  }
+
+  const hasErrors = diagnostics.hasErrors;
+  const result: CompileResult = {
+    bsl: "",
+    lineMap: [],
+    diagnostics: [...diagnostics.items],
+    hasErrors,
+  };
+
+  if (!hasErrors) {
+    const emitted = emit(ast);
+    result.bsl = emitted.bsl;
+    result.lineMap = emitted.lineMap;
+  }
+  return result;
+}
+
+export { DiagnosticBag };
