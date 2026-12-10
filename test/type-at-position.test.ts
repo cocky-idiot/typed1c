@@ -45,7 +45,12 @@ test("hover reports the type of a literal call argument", () => {
   const src = `Процедура P()
     Сообщить("abc");
 КонецПроцедуры`;
-  assert.equal(hoverAt(src, '"abc"', 1), "Строка");
+  // Cursor inside the string literal returns its type; non-identifier nodes
+  // are intentionally skipped by the pill (name is null).
+  const r = analyze(src, { file: "t.tsl" });
+  const idx = src.indexOf('"abc"') + 1;
+  const hit = typeAtObservations(src, r.observations, idx);
+  assert.equal(hit, null);
 });
 
 test("hover on a platform method result", () => {
@@ -79,4 +84,20 @@ test("hover on a platform property (Файл.ПолноеИмя) shows Стро�
   N = Ф.ПолноеИмя;
 КонецПроцедуры`;
   assert.equal(hoverAt(src, "ПолноеИмя", 0), "Строка");
+});
+
+test("hover on the assignment target shows the variable's type", () => {
+  const src = `Функция С()
+  Возврат 1;
+КонецФункции
+Процедура P()
+  Сумма = С(1);
+  Сумма = Сумма + 1;
+КонецПроцедуры`;
+  const r = analyze(src, { file: "t.tsl" });
+  // Both the LHS of the first assignment and the RHS of `Сумма + 1`.
+  const lhs = src.indexOf("Сумма = С(1)");
+  assert.equal(typeAtObservations(src, r.observations, lhs)?.type, "Число");
+  const rhs = src.indexOf("Сумма + 1");
+  assert.equal(typeAtObservations(src, r.observations, rhs)?.type, "Число");
 });

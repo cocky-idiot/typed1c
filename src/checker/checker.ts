@@ -549,6 +549,8 @@ export class Checker {
           b.type = declared ? declared : finalType;
           b.initialized = true;
           this.flow.vars.set(stmt.name.toLowerCase(), { type: finalType, assigned: true });
+          // Report the variable's type (the declaration span covers `Имя: Тип`).
+          this.options.onType?.(stmt.span, finalType);
           return;
         }
         const declType = declared ?? this.implicitAny(stmt.span, stmt.name);
@@ -799,8 +801,16 @@ export class Checker {
       const b = this.lookup(target.name);
       if (!b) {
         this.declare(target.name, valueType, true, target.span);
+        // Observe the freshly declared variable so hover works on the LHS.
+        this.options.onType?.(target.span, valueType);
       } else {
         this.ensureAssignable(valueType, b.type, target.span, `переменная "${target.name}"`);
+        // A bare `X = ...` may *retype* the variable (implicit declaration or
+        // an unannotated first assignment). Such a widening is what makes
+        // `Сумма = Неопределено; Сумма = Сумма + 1` catchable — report the
+        // target's post-assignment type.
+        const observed = this.flow.vars.get(target.name.toLowerCase())?.type ?? valueType;
+        this.options.onType?.(target.span, observed);
       }
       // Definite-assignment is tracked in the flow state, not the scope
       // binding: `b.initialized` must stay false for locals declared without an

@@ -69,6 +69,7 @@ export function typeAtObservations(
   }
   if (!best) return null;
   const name = identifierSpanText(source, best.span);
+  if (!name) return null;
   return { name, type: typeToString(best.type), span: best.span };
 }
 
