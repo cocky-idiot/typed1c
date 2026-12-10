@@ -526,6 +526,12 @@ export class Checker {
 
   private checkStatement(stmt: A.Statement): void {
     switch (stmt.kind) {
+      case "LocalTypeAlias":
+        this.typeAliases.set(stmt.name.toLowerCase(), {
+          decl: { kind: "TypeAliasDecl", name: stmt.name, typeParams: stmt.typeParams, type: stmt.type, span: stmt.span },
+          params: stmt.typeParams,
+        });
+        return;
       case "VarDeclStatement": {
         const declared = stmt.type ? this.resolveType(stmt.type) : null;
         if (stmt.init) {

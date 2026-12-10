@@ -98,6 +98,7 @@ export type ModuleItem = TypeAliasDecl | FunctionDecl | ProcedureDecl | Statemen
 // ===== Statements =====
 
 export type Statement =
+  | LocalTypeAlias
   | VarDeclStatement      // Имя: Тип [= Expr];  (no init => not emitted)
   | AssignStatement       // LValue = Expr;
   | LegacyVarDecl         // Перем X, Y;
@@ -110,6 +111,15 @@ export type Statement =
   | ReturnStatement
   | TryStatement
   | CallStatement;
+
+/** Локальный псевдоним типа внутри процедуры/функции: `Тип Имя<A,B> = ...;`. */
+export interface LocalTypeAlias {
+  kind: "LocalTypeAlias";
+  name: string;
+  typeParams: string[];
+  type: TypeExpr;
+  span: Span;
+}
 
 export interface VarDeclStatement {
   kind: "VarDeclStatement";

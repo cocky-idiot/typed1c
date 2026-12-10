@@ -89,6 +89,8 @@ class Emitter {
 
   private emitStatement(stmt: A.Statement, depth: number): void {
     switch (stmt.kind) {
+      case "LocalTypeAlias":
+        return; // тип стирается полностью
       case "VarDeclStatement": {
         // Decision A: declaration without initializer is not emitted at all.
         if (stmt.init === null) return;

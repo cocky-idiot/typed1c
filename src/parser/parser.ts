@@ -476,6 +476,18 @@ class Parser {
   }
 
   private parseStatement(): A.Statement {
+    // Локальный псевдоним типа (`Тип ИнлайнЧисло = Число;`) пишется внутри
+    // модуля, процедуры или функции; понижения не требует — тип стирается.
+    if (this.isKeyword("тип")) {
+      const alias = this.parseTypeAlias();
+      return {
+        kind: "LocalTypeAlias",
+        name: alias.name,
+        typeParams: alias.typeParams,
+        type: alias.type,
+        span: alias.span,
+      };
+    }
     if (this.isKeyword("перем")) return this.parseLegacyVarDecl();
     if (this.isKeyword("прервать")) return this.parseSimpleControl("BreakStatement", "прервать");
     if (this.isKeyword("продолжить")) return this.parseSimpleControl("ContinueStatement", "продолжить");
