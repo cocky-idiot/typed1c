@@ -80,10 +80,21 @@ export class Checker {
     this.routines.clear();
     this.typeAliases.clear();
     this.pushScope();
-    // Type aliases first.
+    // Type aliases first. Повторное объявление того же имени — ошибка:
+    // иначе второе молча затирает первое.
     for (const item of file.items) {
-      if (item.kind === "TypeAliasDecl")
-        this.typeAliases.set(item.name.toLowerCase(), { decl: item, params: item.typeParams });
+      if (item.kind !== "TypeAliasDecl") continue;
+      const key = item.name.toLowerCase();
+      const prev = this.typeAliases.get(key);
+      if (prev) {
+        this.diagnostics.error(
+          item.span,
+          `Повторное объявление типа "${item.name}" (уже объявлен на строке ${prev.decl.span.start.line})`,
+          "E3083",
+        );
+        continue;
+      }
+      this.typeAliases.set(key, { decl: item, params: item.typeParams });
     }
     // Hoist routine signatures.
     const seenRoutines = new Map<string, A.FunctionDecl | A.ProcedureDecl>();
@@ -724,12 +735,23 @@ export class Checker {
         this.checkRoutine(d);
         return;
       }
-      case "LocalTypeAlias":
-        this.typeAliases.set(stmt.name.toLowerCase(), {
+      case "LocalTypeAlias": {
+        const key = stmt.name.toLowerCase();
+        const prev = this.typeAliases.get(key);
+        if (prev) {
+          this.diagnostics.error(
+            stmt.span,
+            `Повторное объявление типа "${stmt.name}" (уже объявлен на строке ${prev.decl.span.start.line})`,
+            "E3083",
+          );
+          return;
+        }
+        this.typeAliases.set(key, {
           decl: { kind: "TypeAliasDecl", name: stmt.name, typeParams: stmt.typeParams, type: stmt.type, span: stmt.span },
           params: stmt.typeParams,
         });
         return;
+      }
       case "VarDeclStatement": {
         const declared = stmt.type ? this.resolveType(stmt.type) : null;
         if (stmt.init) {

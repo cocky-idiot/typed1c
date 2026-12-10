@@ -71,3 +71,21 @@ test("тип возврата выводится, если тело исполь
     d.items.map((x) => x.message).join(" | "),
   );
 });
+
+test("повторное объявление типа на уровне модуля — ошибка E3083", () => {
+  const src = `Тип Заказ = Массив<Число>;
+Тип Заказ = Число;`;
+  const { file, diagnostics } = parse("t.tsl", src);
+  check(file, { strict: false }, diagnostics);
+  assert.ok(diagnostics.items.some((d) => d.code === "E3083"));
+});
+
+test("повторный локальный псевдоним типа — ошибка E3083", () => {
+  const src = `Процедура P()
+	Тип Л = Число;
+	Тип Л = Строка;
+КонецПроцедуры`;
+  const { file, diagnostics } = parse("t.tsl", src);
+  check(file, { strict: false }, diagnostics);
+  assert.ok(diagnostics.items.some((d) => d.code === "E3083"));
+});
