@@ -229,7 +229,8 @@ export type Expr =
   | NewExpression
   | UnaryExpression
   | BinaryExpression
-  | TernaryExpression;
+  | TernaryExpression
+  | NullishExpression;
 
 export interface NumberLiteral {
   kind: "NumberLiteral";
@@ -330,6 +331,17 @@ export interface TernaryExpression {
   condition: Expr;
   thenExpr: Expr;
   elseExpr: Expr;
+  span: Span;
+}
+
+/**
+ * Оператор coalesce `.tsl`: `A ?? B` — значение `A`, если оно не
+ * `Неопределено`, иначе `B`. Понижается в `?(A = Неопределено, B, A)`.
+ */
+export interface NullishExpression {
+  kind: "NullishExpression";
+  left: Expr;
+  right: Expr;
   span: Span;
 }
 

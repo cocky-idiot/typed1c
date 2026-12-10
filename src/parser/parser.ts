@@ -741,11 +741,32 @@ class Parser {
   }
 
   private parseOr(): A.Expr {
-    let left = this.parseAnd();
+    let left = this.parseNullish();
     while (this.isKeyword("или")) {
       this.pos++;
-      const right = this.parseAnd();
+      const right = this.parseNullish();
       left = bin("Или", left, right);
+    }
+    return left;
+  }
+
+  /**
+   * `A ?? B` — coalesce: берётся `A`, если оно не `Неопределено`, иначе `B`.
+   * Левоассоциативно (`A ?? B ?? C` = `(A ?? B) ?? C`).
+   */
+  private parseNullish(): A.Expr {
+    let left = this.parseAnd();
+    while (this.isOperator("??")) {
+      const opTok = this.cur();
+      this.pos++;
+      const right = this.parseAnd();
+      left = {
+        kind: "NullishExpression",
+        left,
+        right,
+        span: join(left.span, right.span),
+      };
+      void opTok;
     }
     return left;
   }

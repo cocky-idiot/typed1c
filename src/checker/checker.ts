@@ -448,6 +448,12 @@ export class Checker {
       }
       case "TernaryExpression":
         return T.union([this.inferExprType(e.thenExpr), this.inferExprType(e.elseExpr)]);
+      case "NullishExpression": {
+        // Результат — `left` без `Неопределено`, объединённый с `right`.
+        const lt = removeUndefined(this.inferExprType(e.left));
+        const rt = this.inferExprType(e.right);
+        return T.union([lt, rt]);
+      }
     }
   }
 
@@ -816,6 +822,21 @@ export class Checker {
     return state;
   }
 
+  /**
+   * Поток, суженный условием `expr = Неопределено` (negate=false) или
+   * `expr <> Неопределено` (negate=true). Используется коалесценцией.
+   */
+  private narrowStateByUndefined(expr: A.Expr, nonUndefined: boolean): FlowState {
+    const undefinedCond: A.Expr = {
+      kind: "BinaryExpression",
+      operator: "=",
+      left: expr,
+      right: { kind: "UndefinedLiteral", span: expr.span },
+      span: expr.span,
+    };
+    return this.narrowState(undefinedCond, !nonUndefined);
+  }
+
   /** Тип пути `Объект.Свойство` в текущем потоке (без сужения). */
   private pathType(path: string): T.Type | undefined {
     const state = this.flow.paths?.get(path);
@@ -1099,6 +1120,16 @@ export class Checker {
         const t1 = this.withFlow(this.narrowState(e.condition, false), () => this.checkExpr(e.thenExpr));
         const t2 = this.withFlow(this.narrowState(e.condition, true), () => this.checkExpr(e.elseExpr));
         return T.union([t1, t2]);
+      }
+      case "NullishExpression": {
+        // `A ?? B` ≡ `?(A = Неопределено, B, A)`: в «ветке B» A сужено до
+        // non-undefined, в «ветке A» — как есть.
+        const lt = this.checkExpr(e.left);
+        const rightT = this.withFlow(this.narrowStateByUndefined(e.left, true), () =>
+          this.checkExpr(e.right),
+        );
+        const leftT = removeUndefined(lt);
+        return T.union([leftT, rightT]);
       }
     }
   }

@@ -211,6 +211,11 @@ class Emitter {
         return `${this.emitExpr(e.left)} ${e.operator} ${this.emitExpr(e.right)}`;
       case "TernaryExpression":
         return `?(${this.emitExpr(e.condition)}, ${this.emitExpr(e.thenExpr)}, ${this.emitExpr(e.elseExpr)})`;
+      case "NullishExpression": {
+        // `A ?? B` → `?(A = Неопределено, B, A)`. Выражения понижаются
+        // безопасно: в BSL `A` вычисляется повторно, как и в тернарнике.
+        return `?(${this.emitExpr(e.left)} = Неопределено, ${this.emitExpr(e.right)}, ${this.emitExpr(e.left)})`;
+      }
     }
   }
 }
