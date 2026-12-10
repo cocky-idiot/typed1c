@@ -525,7 +525,56 @@ export class Checker {
 
   // ===== routines =====
 
+  /**
+   * Проверяет, что вложенная функция не «захватывает» внешние имена
+   * (вариант A: без замыканий). Разрешены: собственные параметры, локальные
+   * объявления/вложенные функции тела и глобальные функции/переменные платформы.
+   * TODO(lambdas): снять ограничение (захват через скрытый параметр).
+   */
+  private checkNoCapture(decl: A.FunctionDecl | A.ProcedureDecl): void {
+    const allowed = new Set<string>();
+    for (const p of decl.params) allowed.add(p.name.toLowerCase());
+    for (const name of declaredNamesOf(decl.body)) allowed.add(name);
+    const declaredInside = decl.typeParams.map((t) => t.toLowerCase());
+    for (const t of declaredInside) allowed.add(t);
+
+    const visit = (node: unknown): void => {
+      if (!node || typeof node !== "object") return;
+      const n = node as Record<string, unknown>;
+      if (n["kind"] === "NameExpression") {
+        const name = String(n["name"] ?? "");
+        const key = name.toLowerCase();
+        const span = n["span"] as Span | undefined;
+        if (
+          span &&
+          key.length > 0 &&
+          !allowed.has(key) &&
+          !GLOBALS.has(key) &&
+          !this.routines.has(key) &&
+          this.lookup(key) !== undefined
+        ) {
+          this.diagnostics.error(
+            span,
+            `Вложенная функция использует внешнюю переменную "${name}" — захват не поддерживается`,
+            "E3070",
+          );
+        }
+      }
+      for (const value of Object.values(n)) {
+        if (Array.isArray(value)) for (const v of value) visit(v);
+        else if (value && typeof value === "object") visit(value);
+      }
+    };
+    visit(decl.body);
+  }
+
   private checkRoutine(decl: A.FunctionDecl | A.ProcedureDecl): void {
+    // Состояние потока и контекста возврата — на всё время проверки этой
+    // routine (важно для вложенных функций: наружу ничего не должно утечь).
+    const savedFlow = this.flow;
+    const savedReturnType = this.currentReturnType;
+    const savedIsFunction = this.currentIsFunction;
+    const savedRoutines = new Map(this.routines);
     this.pushScope();
     // Establish the routine's type-parameter environment.
     const savedTypeParams = this.typeParams;
@@ -559,6 +608,11 @@ export class Checker {
     }
     this.popScope();
     this.typeParams = savedTypeParams;
+    this.flow = savedFlow;
+    this.currentReturnType = savedReturnType;
+    this.currentIsFunction = savedIsFunction;
+    this.routines.clear();
+    for (const [k, v] of savedRoutines) this.routines.set(k, v);
   }
 
   /** Apply the return-coverage policy to a function with no return annotation. */
@@ -599,6 +653,24 @@ export class Checker {
 
   private checkStatement(stmt: A.Statement): void {
     switch (stmt.kind) {
+      case "NestedRoutine": {
+        // Выносится эмиттером на уровень модуля. Для проверки — регистрируем
+        // сигнатуру и проверяем тело; захват внешних имён запрещён (вариант A).
+        const d = stmt.routine;
+        this.routines.set(d.name.toLowerCase(), {
+          name: d.name,
+          params: this.resolveParamTypes(d.params, d.typeParams),
+          returnType:
+            d.kind === "FunctionDecl" ? (d.returnType ? this.resolveRoutineReturn(d) : undefined) : undefined,
+          isFunction: d.kind === "FunctionDecl",
+          typeParams: d.typeParams,
+          span: d.span,
+          decl: d,
+        });
+        this.checkNoCapture(d);
+        this.checkRoutine(d);
+        return;
+      }
       case "LocalTypeAlias":
         this.typeAliases.set(stmt.name.toLowerCase(), {
           decl: { kind: "TypeAliasDecl", name: stmt.name, typeParams: stmt.typeParams, type: stmt.type, span: stmt.span },
@@ -766,6 +838,12 @@ export class Checker {
   private checkBody(body: A.Statement[]): void {
     let reportedUnreachable = false;
     for (const s of body) {
+      // Объявления не «выполняются»: вложенная функция/тип не прерывает
+      // поток и не является недостижимым кодом.
+      if (s.kind === "NestedRoutine" || s.kind === "LocalTypeAlias") {
+        this.checkStatement(s);
+        continue;
+      }
       if (!this.flow.reachable) {
         if (!reportedUnreachable) {
           this.diagnostics.warning(s.span, "Недостижимый код", "W3060");
@@ -1502,6 +1580,38 @@ function bodyAlwaysReturns(body: A.Statement[]): boolean {
     }
   }
   return false;
+}
+
+/** Имена, объявленные внутри тела (параметры/переменные/вложенные функции). */
+function declaredNamesOf(body: A.Statement[]): Set<string> {
+  const out = new Set<string>();
+  const visit = (stmts: A.Statement[]): void => {
+    for (const s of stmts) {
+      if (s.kind === "VarDeclStatement") out.add(s.name.toLowerCase());
+      else if (s.kind === "LegacyVarDecl") for (const n of s.names) out.add(n.toLowerCase());
+      else if (s.kind === "AssignStatement" && s.target.kind === "NameExpression") {
+        out.add(s.target.name.toLowerCase());
+      } else if (s.kind === "NestedRoutine") out.add(s.routine.name.toLowerCase());
+      else if (s.kind === "IfStatement") {
+        for (const b of s.branches) visit(b.body);
+        if (s.elseBody) visit(s.elseBody);
+      } else if (s.kind === "TryStatement") {
+        visit(s.tryBody);
+        visit(s.catchBody);
+      } else if (
+        s.kind === "WhileStatement" ||
+        s.kind === "ForStatement" ||
+        s.kind === "ForEachStatement"
+      ) {
+        if (s.kind === "ForStatement" || s.kind === "ForEachStatement") {
+          out.add(s.variable.toLowerCase());
+        }
+        visit(s.body);
+      }
+    }
+  };
+  visit(body);
+  return out;
 }
 
 /** Whether the body contains at least one `Возврат` (any depth). */

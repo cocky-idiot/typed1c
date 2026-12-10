@@ -25,6 +25,14 @@ class Emitter {
   private readonly indentUnit: string;
   /** Счётчик уникальных «временных» имён для развёртки функциональных методов. */
   private tempCounter = 0;
+  /**
+   * Функции, вынесенные из тел (вложенные): печатаются после модуля.
+   * Имя — `<Внешняя>_<Вложенная>`.
+   */
+  private readonly hoisted: { fn: A.FunctionDecl | A.ProcedureDecl; name: string; depth: number }[] = [];
+  private currentOuter = "";
+  /** Вложенные функции: исходное имя → вынесенное (`Внешняя_Вложенная`). */
+  private readonly hoistedNames = new Map<string, string>();
 
   constructor(options: EmitOptions = {}) {
     this.indentUnit = options.indent ?? "\t";
@@ -33,6 +41,16 @@ class Emitter {
   emit(file: A.SourceFile): EmitResult {
     for (const item of file.items) {
       this.emitModuleItem(item, 0);
+    }
+    // Вложенные функции выносятся на уровень модуля: платформа 1С не умеет
+    // объявлять функцию внутри функции. Имя уникализировано внешним именем.
+    let i = 0;
+    while (i < this.hoisted.length) {
+      const entry = this.hoisted[i]!;
+      i++;
+      if (this.lines.length > 0) this.lines.push("");
+      if (entry.fn.kind === "FunctionDecl") this.emitFunctionNamed(entry.fn, entry.name, 0);
+      else this.emitProcedureNamed(entry.fn, entry.name, 0);
     }
     const bsl = this.lines.join("\n") + "\n";
     return { bsl, lineMap: this.lineMap };
@@ -64,19 +82,33 @@ class Emitter {
   }
 
   private emitFunction(fn: A.FunctionDecl, depth: number): void {
-    const params = fn.params.map((p) => this.emitParam(p)).join(", ");
-    const exportKw = fn.export ? " Экспорт" : "";
-    this.emitLine(`Функция ${fn.name}(${params})${exportKw}`, fn.span.start.line, depth);
-    this.emitBody(fn.body, depth + 1);
-    this.emitLine("КонецФункции", null, depth);
+    this.emitFunctionNamed(fn, fn.name, depth);
   }
 
   private emitProcedure(fn: A.ProcedureDecl, depth: number): void {
+    this.emitProcedureNamed(fn, fn.name, depth);
+  }
+
+  private emitFunctionNamed(fn: A.FunctionDecl, name: string, depth: number): void {
     const params = fn.params.map((p) => this.emitParam(p)).join(", ");
     const exportKw = fn.export ? " Экспорт" : "";
-    this.emitLine(`Процедура ${fn.name}(${params})${exportKw}`, fn.span.start.line, depth);
+    const savedOuter = this.currentOuter;
+    this.currentOuter = name;
+    this.emitLine(`Функция ${name}(${params})${exportKw}`, fn.span.start.line, depth);
+    this.emitBody(fn.body, depth + 1);
+    this.emitLine("КонецФункции", null, depth);
+    this.currentOuter = savedOuter;
+  }
+
+  private emitProcedureNamed(fn: A.ProcedureDecl, name: string, depth: number): void {
+    const params = fn.params.map((p) => this.emitParam(p)).join(", ");
+    const exportKw = fn.export ? " Экспорт" : "";
+    const savedOuter = this.currentOuter;
+    this.currentOuter = name;
+    this.emitLine(`Процедура ${name}(${params})${exportKw}`, fn.span.start.line, depth);
     this.emitBody(fn.body, depth + 1);
     this.emitLine("КонецПроцедуры", null, depth);
+    this.currentOuter = savedOuter;
   }
 
   private emitParam(p: A.Param): string {
@@ -86,11 +118,33 @@ class Emitter {
   }
 
   private emitBody(body: A.Statement[], depth: number): void {
-    for (const s of body) this.emitStatement(s, depth);
+    // Сначала регистрируем вложенные функции ИМЕННО этого тела: ссылки в нём
+    // должны эмититься уже вынесенными именами. Карта имён привязана к телу,
+    // чтобы одинаковые имена в разных внешних функциях не «перетекали».
+    const savedNames = new Map(this.hoistedNames);
+    for (const s of body) {
+      if (s.kind === "NestedRoutine") {
+        const key = s.routine.name.toLowerCase();
+        if (this.hoistedNames.has(key)) continue;
+        const name = this.hoistedName(s.routine.name);
+        this.hoistedNames.set(key, name);
+        this.hoisted.push({ fn: s.routine, name, depth: 0 });
+      }
+    }
+    for (const s of body) {
+      if (s.kind === "NestedRoutine") continue;
+      this.emitStatement(s, depth);
+    }
+    this.hoistedNames.clear();
+    for (const [k, v] of savedNames) this.hoistedNames.set(k, v);
   }
 
   private emitStatement(stmt: A.Statement, depth: number): void {
     switch (stmt.kind) {
+      case "NestedRoutine":
+        // Вынос вложенных функций делается в `emitBody` заранее; здесь —
+        // на случай прямого вызова (например, из другого контекста).
+        return;
       case "LocalTypeAlias":
         return; // тип стирается полностью
       case "VarDeclStatement": {
@@ -205,7 +259,8 @@ class Emitter {
     if (!fm) return false;
     const item = this.nextTempName();
     const collection = this.emitExpr(fm.collection);
-    const fnName = fm.fn.kind === "NameExpression" ? fm.fn.name : this.emitExpr(fm.fn);
+    // Имя функции-шага: для вложенной — уже вынесенное имя.
+    const fnName = this.emitExpr(fm.fn);
 
     if (fm.method === "свернуть") {
       this.emitLine(`${target} = ${this.emitExpr(fm.init!)};`, sourceLine, depth);
@@ -226,6 +281,19 @@ class Emitter {
     }
     this.emitLine("КонецЦикла;", null, depth);
     return true;
+  }
+
+  /** `Внешняя_Вложенная`, с уникализацией при повторе. */
+  private hoistedName(localName: string): string {
+    const base = this.currentOuter ? `${this.currentOuter}_${localName}` : localName;
+    const taken = new Set(this.hoisted.map((h) => h.name.toLowerCase()));
+    let candidate = base;
+    let n = 2;
+    while (taken.has(candidate.toLowerCase())) {
+      candidate = `${base}_${n}`;
+      n++;
+    }
+    return candidate;
   }
 
   private nextTempName(): string {
@@ -266,7 +334,8 @@ class Emitter {
       case "NullLiteral":
         return "NULL";
       case "NameExpression":
-        return e.name;
+        // Ссылка на вложенную функцию заменяется её вынесенным именем.
+        return this.hoistedNames.get(e.name.toLowerCase()) ?? e.name;
       case "PropertyAccessExpression":
         return `${this.emitExpr(e.object)}.${e.property}`;
       case "IndexAccessExpression":

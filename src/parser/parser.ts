@@ -478,6 +478,16 @@ class Parser {
   private parseStatement(): A.Statement {
     // Локальный псевдоним типа (`Тип ИнлайнЧисло = Число;`) пишется внутри
     // модуля, процедуры или функции; понижения не требует — тип стирается.
+    if (this.isKeyword("функция") || this.isKeyword("процедура")) {
+      const start = this.cur().span;
+      const routine =
+        this.cur().key === "функция" ? this.parseFunction() : this.parseProcedure();
+      return {
+        kind: "NestedRoutine",
+        routine,
+        span: this.joinSpan(start, routine.span),
+      };
+    }
     if (this.isKeyword("тип")) {
       const alias = this.parseTypeAlias();
       return {

@@ -98,6 +98,7 @@ export type ModuleItem = TypeAliasDecl | FunctionDecl | ProcedureDecl | Statemen
 // ===== Statements =====
 
 export type Statement =
+  | NestedRoutine
   | LocalTypeAlias
   | VarDeclStatement      // Имя: Тип [= Expr];  (no init => not emitted)
   | AssignStatement       // LValue = Expr;
@@ -111,6 +112,17 @@ export type Statement =
   | ReturnStatement
   | TryStatement
   | CallStatement;
+
+/**
+ * Вложенная функция/процедура: `Функция Имя(…) … КонецФункции` внутри тела.
+ * Компилятор выносит её на уровень модуля под именем
+ * `<Внешняя>_<Вложенная>`; захват внешних переменных запрещён.
+ */
+export interface NestedRoutine {
+  kind: "NestedRoutine";
+  routine: FunctionDecl | ProcedureDecl;
+  span: Span;
+}
 
 /** Локальный псевдоним типа внутри процедуры/функции: `Тип Имя<A,B> = ...;`. */
 export interface LocalTypeAlias {
