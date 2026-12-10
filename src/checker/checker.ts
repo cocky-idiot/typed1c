@@ -300,7 +300,14 @@ export class Checker {
     };
     scan(body);
     if (sawBareReturn) types.push(T.UNDEFINED);
-    if (types.length === 0) return T.ANY;
+    // No `Возврат` at all: the function falls off its end and yields
+    // `Неопределено` — it does NOT mean "unknown". Reporting `Любой` here
+    // would silently silence arithmetic and assignment checks on the result.
+    if (types.length === 0) return T.UNDEFINED;
+    // Control may reach the end without executing any `Возврат` (e.g. a
+    // non-exhaustive `Если`, or the function has no return statements), so
+    // `Неопределено` is part of the result either way.
+    if (!bodyAlwaysReturns(body)) types.push(T.UNDEFINED);
     return T.union(types);
   }
 

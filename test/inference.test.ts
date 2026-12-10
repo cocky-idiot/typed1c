@@ -134,3 +134,49 @@ test("bare generic return surfaces as the type variable (documented limitation)"
 КонецПроцедуры`;
   assert.deepEqual(errors(src), []);
 });
+
+test("function without Возврат infers Неопределено, not ЛЮБОЙ", () => {
+  const src = `
+Функция СуммаЗаказа(Заказ: Массив<Число>)
+  Результат = 0;
+  Для Каждого Строка Из Заказ Цикл
+    Результат = Результат + Строка;
+  КонецЦикла;
+КонецФункции
+Процедура P()
+  Сумма = СуммаЗаказа(Новый Массив);
+  Сумма = Сумма + 1;
+КонецПроцедуры`;
+  const e = errors(src);
+  assert.ok(e.some((m) => m.includes("оператор '+'") && m.includes("Неопределено")), e.join("\n"));
+});
+
+test("non-exhaustive function returns T | Неопределено", () => {
+  const src = `
+Функция Частичная(X: Булево)
+  Если X Тогда
+    Возврат 1;
+  КонецЕсли;
+КонецФункции
+Процедура P()
+  B: Число = Частичная(Истина);
+КонецПроцедуры`;
+  const e = errors(src);
+  assert.equal(e.length, 1);
+  assert.match(e[0]!, /Число \| Неопределено/);
+});
+
+test("exhaustive function keeps its exact return type", () => {
+  const src = `
+Функция Полная(X: Булево)
+  Если X Тогда
+    Возврат 1;
+  Иначе
+    Возврат 2;
+  КонецЕсли;
+КонецФункции
+Процедура P()
+  A: Число = Полная(Истина);
+КонецПроцедуры`;
+  assert.deepEqual(errors(src), []);
+});
