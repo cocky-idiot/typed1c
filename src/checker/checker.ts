@@ -1466,8 +1466,16 @@ export class Checker {
     }
     // У `Неопределено` доступы допустимы в защитном стиле.
     if (recv.kind === "Undefined") return;
-    // «Открытые» объекты (выборка запроса) содержат незнакомые поля (колонки).
-    if ((recv.kind === "Collection" || recv.kind === "Generic") && isOpenObject(recv.name)) return;
+    // «Открытые» объекты (выборка запроса) содержат незнакомые поля (колонки):
+    // это не ошибка, но и не тишина — предупреждаем, что член не проверен.
+    if ((recv.kind === "Collection" || recv.kind === "Generic") && isOpenObject(recv.name)) {
+      this.diagnostics.warning(
+        span,
+        `Тип ${T.typeToString(recv)} «открыт»: ${what} "${member}" не проверен`,
+        "W3081",
+      );
+      return;
+    }
     this.diagnostics.error(
       span,
       `Тип ${T.typeToString(recv)} не содержит ${what} "${member}"`,
