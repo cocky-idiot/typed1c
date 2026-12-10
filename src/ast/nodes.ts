@@ -54,6 +54,8 @@ export interface TableSchema {
 export interface TypeAliasDecl {
   kind: "TypeAliasDecl";
   name: string;
+  /** Declared type parameters, e.g. `Тип Пары<A, B> = ...`. */
+  typeParams: string[];
   type: TypeExpr;
   span: Span;
 }
@@ -61,6 +63,8 @@ export interface TypeAliasDecl {
 export interface Param {
   name: string;
   type: TypeExpr | null;
+  /** When set, the parameter is a type variable (`П: Тип = <T>`). */
+  typeParam?: string | null;
   defaultValue: Expr | null;
   span: Span;
 }
@@ -68,6 +72,8 @@ export interface Param {
 export interface FunctionDecl {
   kind: "FunctionDecl";
   name: string;
+  /** Declared type parameters, e.g. `Функция Первый<T>(...)`. */
+  typeParams: string[];
   params: Param[];
   returnType: TypeExpr | null;
   export: boolean;
@@ -78,6 +84,7 @@ export interface FunctionDecl {
 export interface ProcedureDecl {
   kind: "ProcedureDecl";
   name: string;
+  typeParams: string[];
   params: Param[];
   export: boolean;
   body: Statement[];

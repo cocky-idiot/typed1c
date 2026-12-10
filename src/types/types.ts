@@ -12,7 +12,8 @@ export type Type =
   | TypeRefType
   | NullableNullType
   | UndefinedType
-  | NeverType;
+  | NeverType
+  | TypeParamType;
 
 export interface PrimitiveType {
   kind: "Primitive";
@@ -53,6 +54,12 @@ export interface GenericType {
   args: Type[];
 }
 
+/** A user-declared type variable (from `Функция F<T>(...)` / `Тип X<T> = ...`). */
+export interface TypeParamType {
+  kind: "TypeParam";
+  name: string;
+}
+
 export interface CollectionType {
   kind: "Collection";
   name: string;
@@ -83,6 +90,8 @@ export interface FunctionType {
   /** `null` means variadic: any number/type of arguments. */
   params: Type[] | null;
   returnType: Type;
+  /** Declared type parameters of a generic routine (e.g. `<T>`). */
+  typeParams?: string[];
 }
 
 // ===== constructors =====
@@ -98,8 +107,7 @@ export const UNDEFINED: UndefinedType = { kind: "Undefined" };
 export const NULL: NullableNullType = { kind: "Null" };
 export const NEVER: NeverType = { kind: "Never" };
 
-export function union(members: Type[]): Type {
-  const flat: Type[] = [];
+export function union(members: Type[]): Type {  const flat: Type[] = [];
   for (const m of members) {
     if (m.kind === "Union") flat.push(...m.members);
     else flat.push(m);
@@ -150,18 +158,22 @@ export function equalTypes(a: Type, b: Type): boolean {
     }
     case "Function": {
       const f = b as FunctionType;
-      const sameParams =
-        a.params === null || f.params === null
+      const sameParams =        a.params === null || f.params === null
           ? a.params === f.params
           : a.params.length === f.params.length && a.params.every((t, i) => equalTypes(t, f.params![i]!));
       return sameParams && equalTypes(a.returnType, f.returnType);
     }
+    case "TypeParam":
+      return a.name.toLowerCase() === (b as TypeParamType).name.toLowerCase();
     default:
       return true;
   }
 }
 
 export function isAssignable(source: Type, target: Type): boolean {
+  // Type parameters are resolved by substitution before compatibility checks;
+  // an unresolved one behaves as a universal type variable.
+  if (source.kind === "TypeParam" || target.kind === "TypeParam") return true;
   if (target.kind === "Any" || source.kind === "Any") return true;
   if (source.kind === "Never") return true;
   if (source.kind === "Unknown") {
@@ -182,6 +194,11 @@ export function isAssignable(source: Type, target: Type): boolean {
     // Bare `Новый Массив` / `Новый Соответствие` is refined by the declared
     // generic annotation: `X: Массив<Строка> = Новый Массив`.
     return source.name.toLowerCase() === target.name.toLowerCase();
+  }
+  if (source.kind === "Collection" && target.kind === "Struct") {
+    // `Новый Структура(...)` is checked against the target structural type by
+    // the checker (field/arg matching); here it is structurally compatible.
+    return true;
   }
   if (source.kind === "Generic" && target.kind === "Generic") {
     return (
@@ -240,5 +257,7 @@ export function typeToString(t: Type): string {
       return t.members.map(typeToString).join(" | ");
     case "Function":
       return `(${t.params === null ? "..." : t.params.map(typeToString).join(", ")}) => ${typeToString(t.returnType)}`;
+    case "TypeParam":
+      return t.name;
   }
 }

@@ -25,6 +25,7 @@ interface RoutineInfo {
   /** `undefined` when the routine is a procedure (no return value). */
   returnType: T.Type | undefined;
   isFunction: boolean;
+  typeParams: string[];
   span: Span;
 }
 
@@ -35,9 +36,11 @@ export interface CheckOptions {
 export class Checker {
   private readonly scopes: Map<string, Binding>[] = [];
   private readonly routines = new Map<string, RoutineInfo>();
-  private readonly typeAliases = new Map<string, A.TypeExpr>();
   private currentReturnType: T.Type = T.ANY;
   private currentIsFunction = false;
+  /** Active type-parameter environment for the routine being checked. */
+  private typeParams = new Map<string, T.TypeParamType>();
+  private readonly typeAliases = new Map<string, { decl: A.TypeAliasDecl; params: string[] }>();
 
   constructor(
     private readonly diagnostics: DiagnosticBag,
@@ -48,26 +51,27 @@ export class Checker {
     this.pushScope();
     // Type aliases first.
     for (const item of file.items) {
-      if (item.kind === "TypeAliasDecl") this.typeAliases.set(item.name.toLowerCase(), item.type);
+      if (item.kind === "TypeAliasDecl")
+        this.typeAliases.set(item.name.toLowerCase(), { decl: item, params: item.typeParams });
     }
     // Hoist routine signatures.
     for (const item of file.items) {
       if (item.kind === "FunctionDecl") {
         this.routines.set(item.name.toLowerCase(), {
           name: item.name,
-          params: item.params.map((p) => (p.type ? this.resolveType(p.type) : T.ANY)),
-          returnType: item.returnType
-            ? this.resolveType(item.returnType)
-            : this.inferReturnType(item.body),
+          params: this.resolveParamTypes(item.params, item.typeParams),
+          returnType: this.resolveRoutineReturn(item),
           isFunction: true,
+          typeParams: item.typeParams,
           span: item.span,
         });
       } else if (item.kind === "ProcedureDecl") {
         this.routines.set(item.name.toLowerCase(), {
           name: item.name,
-          params: item.params.map((p) => (p.type ? this.resolveType(p.type) : T.ANY)),
+          params: this.resolveParamTypes(item.params, item.typeParams),
           returnType: undefined,
           isFunction: false,
+          typeParams: item.typeParams,
           span: item.span,
         });
       }
@@ -131,13 +135,37 @@ export class Checker {
             this.diagnostics.warning(te.span, "Явный тип \"Любой\" в строгом режиме — используйте осознанно", "W3050");
           }
         }
+        // A type variable from the enclosing routine/alias declaration.
+        if (te.parts.length === 1) {
+          const tp = this.typeParams.get(name);
+          if (tp) return tp;
+        }
         const alias = this.resolveAlias(te.parts);
-        if (alias) return this.resolveType(alias);
+        if (alias) return this.resolveType(alias.decl.type);
         return resolveTypeName(te.parts);
       }
       case "GenericType": {
-        const args = te.args.map((a) => this.resolveType(a));
         const base = resolveTypeName(te.name.parts);
+        // Generic user type alias: `Тип Пары<A, B> = ...` used as `Пары<Число, Строка>`.
+        if (te.name.parts.length === 1) {
+          const alias = this.typeAliases.get(te.name.parts[0]!.toLowerCase());
+          if (alias && alias.params.length > 0) {
+            const args = te.args.map((a) => this.resolveType(a));
+            const saved = this.typeParams;
+            const env = new Map(saved);
+            alias.params.forEach((p, i) => {
+              const argsType = args[i];
+              env.set(p.toLowerCase(), (argsType ?? T.ANY) as T.TypeParamType);
+            });
+            this.typeParams = env;
+            try {
+              return this.resolveType(alias.decl.type);
+            } finally {
+              this.typeParams = saved;
+            }
+          }
+        }
+        const args = te.args.map((a) => this.resolveType(a));
         if (base.kind === "Collection") {
           return { kind: "Generic", name: base.name, args };
         }
@@ -159,9 +187,37 @@ export class Checker {
     }
   }
 
-  private resolveAlias(parts: string[]): A.TypeExpr | undefined {
+  private resolveAlias(parts: string[]): { decl: A.TypeAliasDecl; params: string[] } | undefined {
     if (parts.length !== 1) return undefined;
     return this.typeAliases.get(parts[0]!.toLowerCase());
+  }
+
+  /**
+   * Instantiate a routine's parameter types. `typeParams` declares the
+   * routine's type variables; occurrences of those names resolve to the
+   * (uninstantiated) `TypeParam` type.
+   */
+  private resolveParamTypes(params: A.Param[], typeParams: string[]): T.Type[] {
+    const saved = this.typeParams;
+    this.typeParams = new Map();
+    for (const tp of typeParams) this.typeParams.set(tp.toLowerCase(), { kind: "TypeParam", name: tp });
+    try {
+      return params.map((p) => (p.type ? this.resolveType(p.type) : T.ANY));
+    } finally {
+      this.typeParams = saved;
+    }
+  }
+
+  private resolveRoutineReturn(decl: A.FunctionDecl): T.Type {
+    const saved = this.typeParams;
+    this.typeParams = new Map();
+    for (const tp of decl.typeParams) this.typeParams.set(tp.toLowerCase(), { kind: "TypeParam", name: tp });
+    try {
+      if (decl.returnType) return this.resolveType(decl.returnType);
+      return this.inferReturnType(decl.body);
+    } finally {
+      this.typeParams = saved;
+    }
   }
 
   /**
@@ -211,6 +267,9 @@ export class Checker {
 
   private checkRoutine(decl: A.FunctionDecl | A.ProcedureDecl): void {
     this.pushScope();
+    // Establish the routine's type-parameter environment.
+    const savedTypeParams = this.typeParams;
+    this.typeParams = this.makeTypeParamEnv(decl.typeParams);
     const declaredReturn: A.TypeExpr | null = decl.kind === "FunctionDecl" ? decl.returnType : null;
     this.currentReturnType =
       decl.kind === "FunctionDecl"
@@ -239,6 +298,13 @@ export class Checker {
       this.diagnostics.error(decl.span, `Функция "${decl.name}" не возвращает значение во всех ветках`, "E3010");
     }
     this.popScope();
+    this.typeParams = savedTypeParams;
+  }
+
+  private makeTypeParamEnv(names: string[]): Map<string, T.TypeParamType> {
+    const env = new Map<string, T.TypeParamType>();
+    for (const n of names) env.set(n.toLowerCase(), { kind: "TypeParam", name: n });
+    return env;
   }
 
 
@@ -469,7 +535,9 @@ export class Checker {
     const result = this.narrowState(cond, negate);
     this.flow = saved;
     return result;
-  }  /** Build a narrowed state from a condition evaluated in the current state. */
+  }
+
+  /** Build a narrowed state from a condition evaluated in the current state. */
   private narrowState(cond: A.Expr, negate: boolean): FlowState {
     const state = cloneState(this.flow);
     const env = new Map<string, T.Type>();
@@ -582,7 +650,12 @@ export class Checker {
         }
         const routine = this.routines.get(e.name.toLowerCase());
         if (routine && routine.returnType) {
-          return { kind: "Function", params: routine.params, returnType: routine.returnType };
+          return {
+            kind: "Function",
+            params: routine.params,
+            returnType: routine.returnType,
+            typeParams: routine.typeParams,
+          };
         }
         return T.ANY;
       }
@@ -591,6 +664,9 @@ export class Checker {
         const calleeT = this.checkExpr(e.callee);
 
         if (calleeT.kind === "Function") {
+          if (calleeT.typeParams && calleeT.typeParams.length > 0) {
+            return this.checkGenericCall(calleeT, argTypes, e.span);
+          }
           if (calleeT.params) this.checkCallArgs(calleeT.params, argTypes, e.span);
           return calleeT.returnType;
         }
@@ -702,6 +778,98 @@ export class Checker {
         const t2 = this.checkExpr(e.elseExpr);
         return T.union([t1, t2]);
       }
+    }
+  }
+
+  /**
+   * Instantiate a generic routine at a call site: unify parameter type
+   * variables against argument types, then substitute into the return type.
+   * Unresolved parameters fall back to `Любой`.
+   */
+  private checkGenericCall(
+    callee: T.FunctionType & { typeParams?: string[] },
+    argTypes: T.Type[],
+    span: Span,
+  ): T.Type {
+    const env = new Map<string, T.Type>();
+    const params = callee.params ?? [];
+    if (argTypes.length !== params.length) {
+      this.diagnostics.error(
+        span,
+        `Ожидалось аргументов: ${params.length}, передано: ${argTypes.length}`,
+        "E3050",
+      );
+    } else {
+      for (let i = 0; i < params.length; i++) {
+        this.unifyTypeVars(params[i]!, argTypes[i]!, env);
+      }
+    }
+    // Validate each argument against the substituted parameter type.
+    for (let i = 0; i < Math.min(params.length, argTypes.length); i++) {
+      const substituted = this.substituteTypeVars(params[i]!, env);
+      this.ensureAssignable(argTypes[i]!, substituted, span, `аргумент ${i + 1}`);
+    }
+    return this.substituteTypeVars(callee.returnType, env);
+  }
+
+  /** Structural unification: bind type variables found in `pattern`. */
+  private unifyTypeVars(pattern: T.Type, actual: T.Type, env: Map<string, T.Type>): void {
+    if (pattern.kind === "TypeParam") {
+      if (!env.has(pattern.name.toLowerCase())) env.set(pattern.name.toLowerCase(), actual);
+      return;
+    }
+    if (pattern.kind === "Generic" && actual.kind === "Generic" && pattern.name.toLowerCase() === actual.name.toLowerCase()) {
+      for (let i = 0; i < Math.min(pattern.args.length, actual.args.length); i++) {
+        this.unifyTypeVars(pattern.args[i]!, actual.args[i]!, env);
+      }
+      return;
+    }
+    if (pattern.kind === "Collection" && (actual.kind === "Collection" || actual.kind === "Generic")) {
+      if (pattern.element) this.unifyTypeVars(pattern.element, this.elementOf(actual), env);
+      return;
+    }
+    if (pattern.kind === "Union") {
+      for (const m of pattern.members) this.unifyTypeVars(m, actual, env);
+      return;
+    }
+    if (pattern.kind === "Struct" && actual.kind === "Struct") {
+      for (const [k, f] of pattern.fields) {
+        const af = actual.fields.get(k);
+        if (af) this.unifyTypeVars(f.type, af.type, env);
+      }
+    }
+  }
+
+  private elementOf(t: T.Type): T.Type {
+    if (t.kind === "Generic") return t.args[0] ?? T.ANY;
+    if (t.kind === "Collection") return t.element ?? T.ANY;
+    return T.ANY;
+  }
+
+  /** Replace type variables with their inferred binds (or `Любой`). */
+  private substituteTypeVars(t: T.Type, env: Map<string, T.Type>): T.Type {
+    switch (t.kind) {
+      case "TypeParam":
+        return env.get(t.name.toLowerCase()) ?? T.ANY;
+      case "Generic":
+        return { kind: "Generic", name: t.name, args: t.args.map((a) => this.substituteTypeVars(a, env)) };
+      case "Collection":
+        return t.element ? { kind: "Collection", name: t.name, element: this.substituteTypeVars(t.element, env) } : t;
+      case "Union":
+        return T.union(t.members.map((m) => this.substituteTypeVars(m, env)));
+      case "Struct": {
+        const fields = new Map<string, T.StructField>();
+        for (const [k, f] of t.fields) fields.set(k, { ...f, type: this.substituteTypeVars(f.type, env) });
+        return { kind: "Struct", fields };
+      }
+      case "Function":
+        return {
+          kind: "Function",
+          params: t.params ? t.params.map((p) => this.substituteTypeVars(p, env)) : null,
+          returnType: this.substituteTypeVars(t.returnType, env),
+        };
+      default:
+        return t;
     }
   }
 

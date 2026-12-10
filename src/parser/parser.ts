@@ -190,18 +190,25 @@ class Parser {
   private parseTypeAlias(): A.TypeAliasDecl {
     const start = this.startOf(this.expectKeyword("тип"));
     const name = this.expectIdent();
+    const typeParams = this.parseTypeParamNames();
     this.expectOperator("=");
     const type = this.parseTypeExpr();
     this.expectPunct(";");
     return {
       kind: "TypeAliasDecl",
       name: name.lexeme,
+      typeParams,
       type,
       span: this.joinSpan(start, this.tokens[this.pos - 1]!.span),
     };
   }
 
   private parseTypeExpr(): A.TypeExpr {
+    // An empty slot before `>` (e.g. `Тип<A|>`) means an unconstrained type
+    // parameter.
+    if (this.isToken("|") && this.peek(1).type === "operator" && this.peek(1).lexeme === ">") {
+      return { kind: "NamedType", parts: ["__empty"], span: this.cur().span };
+    }
     const first = this.parsePrimaryType();
     if (!this.isToken("|")) return first;
     const members: A.TypeExpr[] = [first];
@@ -318,6 +325,7 @@ class Parser {
   private parseFunction(): A.FunctionDecl {
     const start = this.startOf(this.expectKeyword("функция"));
     const nameTok = this.expectIdent();
+    const typeParams = this.parseTypeParamNames();
     const params = this.parseParamList();
     let returnType: A.TypeExpr | null = null;
     if (this.eatPunct(":")) {
@@ -330,6 +338,7 @@ class Parser {
     return {
       kind: "FunctionDecl",
       name: nameTok.lexeme,
+      typeParams,
       params,
       returnType,
       export: exportKw,
@@ -341,6 +350,7 @@ class Parser {
   private parseProcedure(): A.ProcedureDecl {
     const start = this.startOf(this.expectKeyword("процедура"));
     const nameTok = this.expectIdent();
+    const typeParams = this.parseTypeParamNames();
     const params = this.parseParamList();
     const exportKw = this.eatKeyword("экспорт");
     const body = this.parseStatementList(["конецпроцедуры"]);
@@ -349,11 +359,22 @@ class Parser {
     return {
       kind: "ProcedureDecl",
       name: nameTok.lexeme,
+      typeParams,
       params,
       export: exportKw,
       body,
       span: this.joinSpan(start, this.tokens[this.pos - 1]!.span),
     };
+  }
+
+  /** `<T, U>` type-parameter list; returns [] when absent. */
+  private parseTypeParamNames(): string[] {
+    if (!(this.isOperator("<") && this.peek(1).type === "ident")) return [];
+    this.pos++;
+    const names: string[] = [this.expectIdent().lexeme];
+    while (this.eatPunct(",")) names.push(this.expectIdent().lexeme);
+    this.expectOperator(">");
+    return names;
   }
 
   private parseParamList(): A.Param[] {
@@ -374,6 +395,19 @@ class Parser {
     let type: A.TypeExpr | null = null;
     if (this.eatPunct(":")) type = this.parseTypeExpr();
     let defaultValue: A.Expr | null = null;
+    // `Параметр: Тип` (return/out) or `Параметр: Тип = <T>` (type parameter).
+    if (this.isOperator("=") && this.peek(1).type === "operator" && this.peek(1).lexeme === "<") {
+      this.pos += 2;
+      const tname = this.expectIdent();
+      this.expectOperator(">");
+      return {
+        name: nameTok.lexeme,
+        type,
+        typeParam: tname.lexeme,
+        defaultValue: null,
+        span: this.joinSpan(nameTok.span, this.tokens[this.pos - 1]!.span),
+      };
+    }
     // 1C default parameter value: `Параметр = Значение` (also `Параметр = Неопределено`).
     if (this.eatOperator("=")) {
       this.suppressComparison = true;
