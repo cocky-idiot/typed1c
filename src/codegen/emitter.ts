@@ -143,13 +143,22 @@ class Emitter {
         this.emitBody(stmt.body, depth + 1);
         this.emitLine("КонецЦикла;", null, depth);
         return;
-      case "ReturnStatement":
+      case "ReturnStatement": {
+        if (stmt.value && stmt.value.kind === "CallExpression" && this.functionalMethod(stmt.value)) {
+          // `Возврат X.Свернуть(Ф, Н)` разворачивается в цикл с временной
+          // переменной, затем `Возврат <временная>`.
+          const tmp = this.nextTempName();
+          this.emitFunctionalAssignment(tmp, stmt.value, stmt.span.start.line, depth);
+          this.emitLine(`Возврат ${tmp};`, null, depth);
+          return;
+        }
         this.emitLine(
           stmt.value ? `Возврат ${this.emitExpr(stmt.value)};` : "Возврат;",
           stmt.span.start.line,
           depth,
         );
         return;
+      }
       case "TryStatement":
         this.emitLine("Попытка", stmt.span.start.line, depth);
         this.emitBody(stmt.tryBody, depth + 1);

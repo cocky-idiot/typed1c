@@ -103,3 +103,15 @@ test("уникальные имена цикловых переменных в �
   assert.match(bsl, /_tsl_1/);
   assert.match(bsl, /_tsl_2/);
 });
+
+test("возврат функционального метода разворачивается через временную переменную", () => {
+  const src = `${FUNCS}Функция Сумма(Числа: Массив<Число>): Число
+	Возврат Числа.Свернуть(Сложить, 0);
+КонецФункции`;
+  assert.deepEqual(errors(src), []);
+  const bsl = compile(src).bsl;
+  assert.match(bsl, /_tsl_1 = 0;/);
+  assert.match(bsl, /Для Каждого _tsl_2 Из Числа Цикл/);
+  assert.match(bsl, /_tsl_1 = Сложить\(_tsl_1, _tsl_2\);/);
+  assert.match(bsl, /Возврат _tsl_1;/);
+});
