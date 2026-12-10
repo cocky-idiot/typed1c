@@ -128,6 +128,10 @@ export function methodsFor(base: Type): Map<string, MethodSig> {
         return initial ?? T.ANY;
       },
     });
+    // Англоязычные алиасы (те же сигнатуры и разворот).
+    m.set("map", m.get("отобразить")!);
+    m.set("filter", m.get("отфильтровать")!);
+    m.set("reduce", m.get("свернуть")!);
     return m;
   }
   if (name === "соответствие") {

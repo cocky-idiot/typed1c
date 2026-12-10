@@ -5,7 +5,7 @@ import type { Span } from "../ast/span.js";
 import { DiagnosticBag } from "../diagnostics.js";
 import * as T from "../types/types.js";
 import { GLOBALS, methodsFor, resolveTypeName, collectionName, isPropertySig } from "./platform.js";
-import { newObjectType } from "./platform-objects.js";
+import { newObjectType, isOpenObject } from "./platform-objects.js";
 import {
   cloneState,
   makeState,
@@ -1121,7 +1121,13 @@ export class Checker {
         return T.ANY;
       }
       case "CallExpression": {
-        const calleeT = this.checkExpr(e.callee);
+        this.calleeStack.push(e.callee);
+        let calleeT: T.Type;
+        try {
+          calleeT = this.checkExpr(e.callee);
+        } finally {
+          this.calleeStack.pop();
+        }
         // Подсказки для лямбда-аргументов вычисляются по приёмнику вызова
         // до проверки аргументов (нужен тип коллекции).
         this.hintLambdaArgs(e, calleeT);
@@ -1145,7 +1151,9 @@ export class Checker {
             return meth.returnType;
           }
           if (meth) {
-            if (meth.specialize && e.callee.property.toLowerCase() === "отобразить") {
+            const prop = e.callee.property.toLowerCase();
+            const canon = prop === "map" ? "отобразить" : prop === "filter" ? "отфильтровать" : prop === "reduce" ? "свернуть" : prop;
+            if (meth.specialize && canon === "отобразить") {
               this.checkMapFunctionArg(argTypes, e.span);
             }
             if (meth.params) this.checkCallArgs(meth.params, argTypes, e.span);
@@ -1163,16 +1171,17 @@ export class Checker {
             }
             return meth.returnType;
           }
-          // Unknown method on a known struct is an error.
-          if (recvT.kind === "Struct") {
-            this.diagnostics.error(e.span, `Структура не содержит поля/метода "${e.callee.property}"`, "E3031");
-          }
+          // Неизвестный член у известного типа — ошибка; у `Любой` —
+          // предупреждение (динамика: метод может существовать в рантайме).
+          this.reportUnknownMember(recvT, e.callee.property, e.span, true);
           return T.ANY;
         }
         return T.ANY;
       }
       case "PropertyAccessExpression": {
         const objT = this.checkExpr(e.object);
+        // Если это callee вызова (…), диагностику выдаст CallExpression.
+        if (this.isCalleeOfCall(e)) return this.propertyTypeFor(objT, e.property) ?? T.ANY;
         // `Неопределено.Поле` допустим в защитном стиле: значение не читается,
         // сам доступ не является ошибкой (тип — `Неопределено`).
         if (objT.kind === "Undefined") {
@@ -1180,11 +1189,17 @@ export class Checker {
           return T.UNDEFINED;
         }
         const fieldType = this.propertyTypeFor(objT, e.property);
-        if (objT.kind === "Struct" && fieldType === null) {
-          this.diagnostics.error(e.span, `Структура не содержит поля "${e.property}"`, "E3032");
+        if (fieldType === null) {
+          // В 1С `Строка.Длина` — это свойство/метод-значение; методы платформы
+          // считаем доступными и через доступ к свойству.
+          const member = methodsFor(objT).get(e.property.toLowerCase());
+          if (member) {
+            this.options.onType?.(propertySpan(e.span, e.property), member.returnType);
+            return member.returnType;
+          }
+          this.reportUnknownMember(objT, e.property, e.span, false);
           return T.ANY;
         }
-        if (fieldType === null) return T.ANY;
         // Сужение по пути из условия (`Если С.Скидка <> Неопределено …`).
         const path = propertyPathOf(e);
         const narrowedPath = path ? this.flow.paths?.get(path) : undefined;
@@ -1412,7 +1427,8 @@ export class Checker {
   private hintLambdaArgs(call: A.CallExpression, calleeT: T.Type): void {
     void calleeT;
     if (call.callee.kind !== "PropertyAccessExpression") return;
-    const method = call.callee.property.toLowerCase();
+    const raw = call.callee.property.toLowerCase();
+    const method = raw === "map" ? "отобразить" : raw === "filter" ? "отфильтровать" : raw === "reduce" ? "свернуть" : raw;
     if (method !== "отобразить" && method !== "отфильтровать" && method !== "свернуть") return;
     const lam = call.args[0];
     if (!lam || lam.kind !== "ArrowFunctionExpression") return;
@@ -1424,6 +1440,47 @@ export class Checker {
       this.lambdaHints.set(lam, [elem]);
     }
   }
+
+  /**
+   * Неизвестный член (`Метод`/`Свойство`) у известного типа.
+   * `Любой`/`Неизвестный` — предупреждение (динамика), остальные — ошибка.
+   */
+  private reportUnknownMember(
+    recv: T.Type,
+    member: string,
+    span: Span,
+    isCall: boolean,
+  ): void {
+    const what = isCall ? "метода" : "свойства";
+    if (recv.kind === "Any" || recv.kind === "Unknown") {
+      this.diagnostics.warning(span, `Тип "Любой": ${what} "${member}" не проверен`, "W3080");
+      return;
+    }
+    if (recv.kind === "Struct") {
+      this.diagnostics.error(
+        span,
+        `Структура не содержит поля/метода "${member}"`,
+        isCall ? "E3031" : "E3032",
+      );
+      return;
+    }
+    // У `Неопределено` доступы допустимы в защитном стиле.
+    if (recv.kind === "Undefined") return;
+    // «Открытые» объекты (выборка запроса) содержат незнакомые поля (колонки).
+    if ((recv.kind === "Collection" || recv.kind === "Generic") && isOpenObject(recv.name)) return;
+    this.diagnostics.error(
+      span,
+      `Тип ${T.typeToString(recv)} не содержит ${what} "${member}"`,
+      "E3033",
+    );
+  }
+
+  /** Является ли выражение вызываемым (`e(...)`)? */
+  private isCalleeOfCall(e: A.Expr): boolean {
+    return this.calleeStack.length > 0 && this.calleeStack[this.calleeStack.length - 1] === e;
+  }
+
+  private readonly calleeStack: A.Expr[] = [];
 
   private checkMapFunctionArg(argTypes: T.Type[], span: Span): void {
     const fn = argTypes[0];

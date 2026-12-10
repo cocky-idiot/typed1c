@@ -65,10 +65,10 @@ test("number methods infer correct return type", () => {
   assert.deepEqual(errors(src), []);
 });
 
-test("unknown method on a primitive falls back to ЛЮБОЙ without errors", () => {
+test("неизвестный метод у известного типа — ошибка", () => {
   const src = `
 Процедура P(s: Строка)
   X = s.НесуществующийМетод();
 КонецПроцедуры`;
-  assert.deepEqual(errors(src), []);
+  assert.ok(errors(src).some((m) => m.includes("не содержит метода")));
 });

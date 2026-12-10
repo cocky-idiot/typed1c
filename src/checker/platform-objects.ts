@@ -19,6 +19,8 @@ export interface ObjectDef {
   /** Canonical Russian name as written by authors (`Запрос`). */
   name: string;
   methods: Map<string, MethodSig>;
+  /** Тип «открытый»: набор членов не закрыт (например, выборка запроса). */
+  open?: boolean;
 }
 
 const STR = T.STRING;
@@ -141,6 +143,7 @@ export const OBJECT_DEFS: Map<string, ObjectDef> = new Map(
         "выборкаизрезультатазапроса",
         {
           name: "ВыборкаИзРезультатаЗапроса",
+          open: true,
           methods: m([
             ["следующий", { returnType: BOOL }],
             ["колонки", { returnType: anyObj("Массив") }],
@@ -164,6 +167,50 @@ export const OBJECT_DEFS: Map<string, ObjectDef> = new Map(
         },
       ],
       [
+        "коллекцияколонок",
+        {
+          name: "КоллекцияКолонок",
+          open: true,
+          methods: m([
+            ["колонки", { returnType: anyObj("КоллекцияКолонок") }],
+            ["количество", { returnType: NUM }],
+            ["очистить", { returnType: UNDEF }],
+          ]),
+        },
+      ],
+      [
+        "индексколлекции",
+        {
+          name: "ИндексКоллекции",
+          open: true,
+          methods: m([
+            ["количество", { returnType: NUM }],
+          ]),
+        },
+      ],
+      [
+        "коллекциястрокдерева",
+        {
+          name: "КоллекцияСтрокДерева",
+          open: true,
+          methods: m([
+            ["количество", { returnType: NUM }],
+          ]),
+        },
+      ],
+      [
+        "строкадеревазначений",
+        {
+          name: "СтрокаДереваЗначений",
+          open: true,
+          methods: m([
+            ["вставить", { returnType: UNDEF, variadic: true }],
+            ["получить", { returnType: ANY, params: [STR] }],
+            ["удалить", { returnType: UNDEF, params: [STR] }],
+          ]),
+        },
+      ],
+      [
         "дерево", // internal helper name
         {
           name: "Дерево",
@@ -181,6 +228,11 @@ function anyObj(name: string): Type {
 /** Concrete platform object type for `Новый <Объект>`. */
 export function objectType(name: string): Type {
   return { kind: "Collection", name };
+}
+
+/** Может ли у объекта быть член, которого нет в нашей таблице. */
+export function isOpenObject(name: string): boolean {
+  return OBJECT_DEFS.get(name.toLowerCase())?.open === true;
 }
 
 /** Methods for a platform object by canonical name. */

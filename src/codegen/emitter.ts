@@ -229,7 +229,10 @@ class Emitter {
   /** Имя метода-шага, если вызов — `Коллекция.Отобразить/Отфильтровать/Свернуть`. */
   private functionalMethod(call: A.CallExpression): { method: string; collection: A.Expr; fn: A.Expr; init?: A.Expr } | null {
     if (call.callee.kind !== "PropertyAccessExpression") return null;
-    const method = call.callee.property.toLowerCase();
+    const raw = call.callee.property.toLowerCase();
+    // Русские имена и англоязычные алиасы.
+    const method =
+      raw === "map" ? "отобразить" : raw === "filter" ? "отфильтровать" : raw === "reduce" ? "свернуть" : raw;
     if (method !== "отобразить" && method !== "отфильтровать" && method !== "свернуть") return null;
     if (call.args.length === 0) return null;
     const fn = call.args[0]!;
