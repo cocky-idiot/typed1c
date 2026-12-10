@@ -568,6 +568,14 @@ class Parser {
   private parseVarDeclOrAssignOrCall(): A.Statement {
     const startTok = this.cur();
 
+    // Сахар-функция без `Функция`: `Имя = (p: T) => expr;` или
+    // `Имя = (p: T): U => expr;`. Отличается от присваивания наличием `=>`
+    // после списка параметров.
+    if (this.peek().type === "ident" && this.looksLikeArrowAssignment()) {
+      const fn = this.parseBareArrowFunction();
+      return { kind: "NestedRoutine", routine: fn, span: fn.span };
+    }
+
     // Typed declaration: Ident ":" TypeExpr [ "=" Expr ] ";"
     if (this.peek().type === "ident" && this.peek(1).type === "punct" && this.peek(1).lexeme === ":") {
       const nameTok = this.expectIdent();
@@ -622,6 +630,69 @@ class Parser {
    * assignment: a lvalue followed by a top-level `=`. Parentheses/brackets are
    * balanced; the scan stops at `;` or at a routine/block terminator.
    */
+  /**
+   * `Имя = ( … ) [: Тип] => …` — стрелочная функция без ключевого слова
+   * `Функция`. Проверяет токены, не разбирая: `ident`, `=`, `(`, баланс
+   * скобок, затем необязательный `: Тип`, затем `=>`.
+   */
+  private looksLikeArrowAssignment(): boolean {
+    if (this.peek(1).type !== "operator" || this.peek(1).lexeme !== "=") return false;
+    if (this.peek(2).type !== "punct" || this.peek(2).lexeme !== "(") return false;
+    let depth = 0;
+    for (let i = this.pos + 2; i < this.tokens.length; i++) {
+      const t = this.tokens[i]!;
+      if (t.type === "eof") return false;
+      if (t.type === "punct") {
+        if (t.lexeme === "(" || t.lexeme === "[" || t.lexeme === "{") depth++;
+        else if (t.lexeme === ")" || t.lexeme === "]" || t.lexeme === "}") {
+          depth--;
+          if (depth === 0) {
+            // После `)` — либо `=>`, либо `: Тип =>`.
+            let j = i + 1;
+            if (this.tokens[j]?.type === "punct" && this.tokens[j]?.lexeme === ":") {
+              // Пропускаем TypeExpr до `=>` (без вложенных `=>`).
+              j++;
+              while (j < this.tokens.length) {
+                const tj = this.tokens[j]!;
+                if (tj.type === "operator" && tj.lexeme === "=>") return true;
+                if (tj.type === "operator" && tj.lexeme === "=") return false;
+                if (tj.type === "punct" && tj.lexeme === ";") return false;
+                j++;
+              }
+              return false;
+            }
+            return this.tokens[j]?.type === "operator" && this.tokens[j]?.lexeme === "=>";
+          }
+        }
+      }
+    }
+    return false;
+  }
+
+  /** Разбор `Имя = (p: T) [: U] => expr;` в FunctionDecl (эквивалент `Функция`). */
+  private parseBareArrowFunction(): A.FunctionDecl {
+    const start = this.cur().span;
+    const nameTok = this.expectIdent();
+    this.expectOperator("=");
+    const params = this.parseParamList();
+    let returnType: A.TypeExpr | null = null;
+    if (this.eatPunct(":")) returnType = this.parseTypeExpr();
+    this.expectOperator("=>");
+    const expr = this.parseExpr();
+    const semi = this.expectPunct(";");
+    return {
+      kind: "FunctionDecl",
+      name: nameTok.lexeme,
+      arrow: true,
+      typeParams: [],
+      params,
+      returnType,
+      export: false,
+      body: [{ kind: "ReturnStatement", value: expr, span: expr.span }],
+      span: this.joinSpan(start, semi.span),
+    };
+  }
+
   private looksLikeAssignment(): boolean {
     let depth = 0;
     for (let i = this.pos; ; i++) {
