@@ -247,7 +247,8 @@ export type Expr =
   | UnaryExpression
   | BinaryExpression
   | TernaryExpression
-  | NullishExpression;
+  | NullishExpression
+  | ArrowFunctionExpression;
 
 export interface NumberLiteral {
   kind: "NumberLiteral";
@@ -288,6 +289,19 @@ export interface NullLiteral {
 export interface NameExpression {
   kind: "NameExpression";
   name: string;
+  span: Span;
+}
+
+/**
+ * Безымянная стрелочная функция-значение: `(p: T) => expr`.
+ * Работает только как аргумент `Отобразить/Отфильтровать/Свернуть`
+ * (компилятор разворачивает вызов в цикл). TODO(lambdas): как значение повсюду.
+ */
+export interface ArrowFunctionExpression {
+  kind: "ArrowFunctionExpression";
+  params: Param[];
+  returnType: TypeExpr | null;
+  body: Expr;
   span: Span;
 }
 

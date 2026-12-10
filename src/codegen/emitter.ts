@@ -233,8 +233,8 @@ class Emitter {
     if (method !== "отобразить" && method !== "отфильтровать" && method !== "свернуть") return null;
     if (call.args.length === 0) return null;
     const fn = call.args[0]!;
-    // Аргумент-функция должен быть именем функции (не строкой и не вызовом).
-    if (fn.kind !== "NameExpression") return null;
+    // Аргумент-функция: имя функции либо безымянная стрелочная (лямбда).
+    if (fn.kind !== "NameExpression" && fn.kind !== "ArrowFunctionExpression") return null;
     if (method === "свернуть") {
       if (call.args.length !== 2) return null;
       return { method, collection: call.callee.object, fn, init: call.args[1]! };
@@ -259,13 +259,14 @@ class Emitter {
     if (!fm) return false;
     const item = this.nextTempName();
     const collection = this.emitExpr(fm.collection);
-    // Имя функции-шага: для вложенной — уже вынесенное имя.
-    const fnName = this.emitExpr(fm.fn);
+    // Шаг может быть лямбдой: её тело подставляется прямо в развёртку.
+    const lambda = fm.fn.kind === "ArrowFunctionExpression" ? fm.fn : null;
+    const fnName = lambda ? "" : this.emitExpr(fm.fn);
 
     if (fm.method === "свернуть") {
       this.emitLine(`${target} = ${this.emitExpr(fm.init!)};`, sourceLine, depth);
       this.emitLine(`Для Каждого ${item} Из ${collection} Цикл`, null, depth);
-      this.emitLine(`${target} = ${fnName}(${target}, ${item});`, null, depth + 1);
+      this.emitLine(`${target} = ${this.callStep(lambda, fnName, [target, item])};`, null, depth + 1);
       this.emitLine("КонецЦикла;", null, depth);
       return true;
     }
@@ -273,9 +274,9 @@ class Emitter {
     this.emitLine(`${target} = Новый Массив;`, sourceLine, depth);
     this.emitLine(`Для Каждого ${item} Из ${collection} Цикл`, null, depth);
     if (fm.method === "отобразить") {
-      this.emitLine(`${target}.Добавить(${fnName}(${item}));`, null, depth + 1);
+      this.emitLine(`${target}.Добавить(${this.callStep(lambda, fnName, [item])});`, null, depth + 1);
     } else {
-      this.emitLine(`Если ${fnName}(${item}) Тогда`, null, depth + 1);
+      this.emitLine(`Если ${this.callStep(lambda, fnName, [item])} Тогда`, null, depth + 1);
       this.emitLine(`${target}.Добавить(${item});`, null, depth + 2);
       this.emitLine("КонецЕсли;", null, depth + 1);
     }
@@ -297,6 +298,60 @@ class Emitter {
       n++;
     }
     return candidate;
+  }
+
+  /**
+   * Вызов шага: для именованной функции — `Ф(a, b)`; для лямбды тело
+   * подставляется с заменой параметров на фактические аргументы.
+   */
+  private callStep(
+    lambda: A.ArrowFunctionExpression | null,
+    fnName: string,
+    args: string[],
+  ): string {
+    if (!lambda) return `${fnName}(${args.join(", ")})`;
+    return this.substituteLambda(lambda, args);
+  }
+
+  /** Подставляет аргументы в тело лямбды (текстовая замена по параметрам). */
+  private substituteLambda(lambda: A.ArrowFunctionExpression, args: string[]): string {
+    const renames = new Map<string, string>();
+    lambda.params.forEach((p, i) => renames.set(p.name.toLowerCase(), args[i] ?? ""));
+    return this.emitExprWithRenames(lambda.body, renames);
+  }
+
+  /** `emitExpr` с переименованием листовых NameExpression. */
+  private emitExprWithRenames(e: A.Expr, renames: Map<string, string>): string {
+    if (e.kind === "NameExpression") {
+      const r = renames.get(e.name.toLowerCase());
+      return r ?? this.emitExpr(e);
+    }
+    if (e.kind === "BinaryExpression") {
+      return `${this.emitExprWithRenames(e.left, renames)} ${e.operator} ${this.emitExprWithRenames(e.right, renames)}`;
+    }
+    if (e.kind === "UnaryExpression") {
+      return e.operator === "Не"
+        ? `Не ${this.emitExprWithRenames(e.operand, renames)}`
+        : `${e.operator}${this.emitExprWithRenames(e.operand, renames)}`;
+    }
+    if (e.kind === "TernaryExpression") {
+      return `?(${this.emitExprWithRenames(e.condition, renames)}, ${this.emitExprWithRenames(e.thenExpr, renames)}, ${this.emitExprWithRenames(e.elseExpr, renames)})`;
+    }
+    if (e.kind === "NullishExpression") {
+      const l = this.emitExprWithRenames(e.left, renames);
+      return `?(${l} = Неопределено, ${this.emitExprWithRenames(e.right, renames)}, ${l})`;
+    }
+    if (e.kind === "CallExpression") {
+      const args = e.args.map((a) => this.emitExprWithRenames(a, renames)).join(", ");
+      return `${this.emitExprWithRenames(e.callee, renames)}(${args})`;
+    }
+    if (e.kind === "PropertyAccessExpression") {
+      return `${this.emitExprWithRenames(e.object, renames)}.${e.property}`;
+    }
+    if (e.kind === "IndexAccessExpression") {
+      return `${this.emitExprWithRenames(e.object, renames)}[${this.emitExprWithRenames(e.index, renames)}]`;
+    }
+    return this.emitExpr(e);
   }
 
   private nextTempName(): string {
@@ -362,6 +417,11 @@ class Emitter {
         return `${this.emitExpr(e.left)} ${e.operator} ${this.emitExpr(e.right)}`;
       case "TernaryExpression":
         return `?(${this.emitExpr(e.condition)}, ${this.emitExpr(e.thenExpr)}, ${this.emitExpr(e.elseExpr)})`;
+      case "ArrowFunctionExpression":
+        // Лямбда вне функционального метода как значение не понижается
+        // (TODO(lambdas)). В развёртке `Свернуть/Отобразить` сюда не попадаем:
+        // тело подставляется через substituteLambda.
+        return `/* лямбда не поддерживается как значение */`;
       case "NullishExpression": {
         // `A ?? B` → `?(A = Неопределено, B, A)`. Выражения понижаются
         // безопасно: в BSL `A` вычисляется повторно, как и в тернарнике.

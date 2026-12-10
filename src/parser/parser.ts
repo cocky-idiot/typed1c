@@ -184,6 +184,11 @@ class Parser {
     if (this.isKeyword("тип")) return this.parseTypeAlias();
     if (this.isKeyword("функция")) return this.parseFunction();
     if (this.isKeyword("процедура")) return this.parseProcedure();
+    // Голая стрелочная форма на уровне модуля: `Имя = (p) => expr;`. Здесь это
+    // однозначно объявление функции (не присваивание), т.к. виден `=>`.
+    if (this.peek().type === "ident" && this.looksLikeArrowAssignment()) {
+      return this.parseBareArrowFunction();
+    }
     return this.parseStatement();
   }
 
@@ -1009,11 +1014,68 @@ class Parser {
     this.expectPunct("(");
     const args: A.Expr[] = [];
     if (!this.isPunct(")")) {
-      args.push(this.parseExpr());
-      while (this.eatPunct(",")) args.push(this.parseExpr());
+      args.push(this.parseArgument());
+      while (this.eatPunct(",")) args.push(this.parseArgument());
     }
     this.expectPunct(")");
     return args;
+  }
+
+  /**
+   * Аргумент вызова. `( … ) [: Тип] => expr` — безымянная стрелочная
+   * функция-значение (лямбда), иначе обычное выражение.
+   */
+  private parseArgument(): A.Expr {
+    if (this.isPunct("(") && this.looksLikeLambda()) return this.parseLambda();
+    return this.parseExpr();
+  }
+
+  /** Проверка префикса `( … )` с последующим `=>` (или `: Тип =>`). */
+  private looksLikeLambda(): boolean {
+    let depth = 0;
+    for (let i = this.pos; i < this.tokens.length; i++) {
+      const t = this.tokens[i]!;
+      if (t.type === "eof") return false;
+      if (t.type === "punct") {
+        if (t.lexeme === "(") depth++;
+        else if (t.lexeme === ")") {
+          depth--;
+          if (depth === 0) {
+            let j = i + 1;
+            const after = this.tokens[j];
+            if (after?.type === "punct" && after?.lexeme === ":") {
+              j++;
+              while (j < this.tokens.length) {
+                const tj = this.tokens[j]!;
+                if (tj.type === "operator" && tj.lexeme === "=>") return true;
+                if (tj.type === "punct" && (tj.lexeme === "," || tj.lexeme === ")" || tj.lexeme === ";")) return false;
+                j++;
+              }
+              return false;
+            }
+            return after?.type === "operator" && after?.lexeme === "=>";
+          }
+        }
+      }
+    }
+    return false;
+  }
+
+  /** `(params) [: Тип] => expr` */
+  private parseLambda(): A.ArrowFunctionExpression {
+    const start = this.cur().span;
+    const params = this.parseParamList();
+    let returnType: A.TypeExpr | null = null;
+    if (this.eatPunct(":")) returnType = this.parseTypeExpr();
+    this.expectOperator("=>");
+    const body = this.parseExpr();
+    return {
+      kind: "ArrowFunctionExpression",
+      params,
+      returnType,
+      body,
+      span: this.joinSpan(start, body.span),
+    };
   }
 
   private parsePrimary(): A.Expr {

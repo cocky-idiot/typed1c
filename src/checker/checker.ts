@@ -496,6 +496,13 @@ export class Checker {
         const rt = this.inferExprType(e.right);
         return T.union([lt, rt]);
       }
+      case "ArrowFunctionExpression": {
+        return {
+          kind: "Function",
+          params: e.params.map((p) => (p.type ? this.resolveType(p.type) : T.ANY)),
+          returnType: e.returnType ? this.resolveType(e.returnType) : this.inferExprType(e.body),
+        };
+      }
     }
   }
 
@@ -1255,6 +1262,26 @@ export class Checker {
         const t1 = this.withFlow(this.narrowState(e.condition, false), () => this.checkExpr(e.thenExpr));
         const t2 = this.withFlow(this.narrowState(e.condition, true), () => this.checkExpr(e.elseExpr));
         return T.union([t1, t2]);
+      }
+      case "ArrowFunctionExpression": {
+        // Лямбда: отдельная область с параметрами; захват не проверяем здесь —
+        // ограничение «без захвата» действует через запрет внешних имён
+        // только для объявленных функций; лямбды пока допускаем только в
+        // функциональных методах, где вызов разворачивается в цикл.
+        this.pushScope();
+        try {
+          const params = e.params.map((p) => {
+            const pt = p.type ? this.resolveType(p.type) : T.ANY;
+            this.declare(p.name, pt, true, p.span);
+            return pt;
+          });
+          const bodyT = this.checkExpr(e.body);
+          const declaredRet = e.returnType ? this.resolveType(e.returnType) : null;
+          if (declaredRet) this.ensureAssignable(bodyT, declaredRet, e.body.span, "возвращаемое значение лямбды");
+          return { kind: "Function", params, returnType: declaredRet ?? bodyT };
+        } finally {
+          this.popScope();
+        }
       }
       case "NullishExpression": {
         // `A ?? B` ≡ `?(A = Неопределено, B, A)`: в «ветке B» A сужено до
