@@ -405,6 +405,14 @@ export interface RenderOptions {
 export function renderDeclarations(objects: ObjectDecl[], options: RenderOptions = {}): string {
   const managerAliases = options.managerAliases !== false;
   const notes = options.notes !== false;
+  // Одноимённые объекты бывают в разных видах (справочник и перечисление):
+  // при коллизии псевдонимов добавляем вид к имени.
+  knownObjectNames = new Set(objects.map((o) => o.name.toLowerCase()));
+  const aliasCount = new Map<string, number>();
+  for (const o of objects) {
+    const k = o.name.toLowerCase();
+    aliasCount.set(k, (aliasCount.get(k) ?? 0) + 1);
+  }
   const out: string[] = [
     "// Сгенерировано Typed BSL (tsl decls) из выгрузки метаданных конфигурации.",
     "// Не редактировать вручную — перегенерируется.",
@@ -412,7 +420,14 @@ export function renderDeclarations(objects: ObjectDecl[], options: RenderOptions
   ];
   for (const obj of objects) {
     out.push(`// ${obj.kind}.${obj.name}${notes ? ` — ${obj.synonyms.ru}` : ""}`);
-    if (managerAliases) out.push(`Тип ${obj.name}Менеджер = ${obj.name}.Менеджер;`);
+    // 1. Структура-ссылка (реквизиты) и привязка платформенного имени.
+    const refStructs = renderReferenceStructs(obj);
+    if (refStructs) {
+      out.push(refStructs.types);
+      out.push(refStructs.maps);
+    }
+    const aliasBase = (aliasCount.get(obj.name.toLowerCase()) ?? 0) > 1 ? `${obj.name}${kindSuffix(obj.kind)}` : obj.name;
+    if (managerAliases) out.push(`Тип ${aliasBase}Менеджер = ${obj.name}.Менеджер;`);
     if (notes && obj.attributes.length > 0) {
       const sample = obj.attributes
         .slice(0, 6)
@@ -433,6 +448,97 @@ export function renderDeclarations(objects: ObjectDecl[], options: RenderOptions
     if (managerAliases || obj.routines.length > 0 || obj.parameterStructs.length > 0) out.push("");
   }
   return out.join("\n");
+}
+
+/**
+ * Декларации типов для ссылок/объектов объекта метаданных и привязки
+ * платформенных имён (`#1c СправочникСсылка.X = …`).
+ */
+/** Имена объектов, для которых генерируются структуры (в нижнем регистре). */
+let knownObjectNames = new Set<string>();
+
+function renderReferenceStructs(obj: ObjectDecl): { types: string; maps: string } | null {
+  const refParts = platformRefParts(obj.kind);
+  if (!refParts) return null;
+  // Поля структуры разделяются запятыми (как в синтаксисе структуры).
+  const fields = obj.attributes.map((a) => `\t${safeFieldName(a.name)}: ${renderRefType(a.type)}`);
+  if (fields.length === 0) return null;
+  const baseName = `${obj.name}${refParts.suffix}`;
+  const structName = `${baseName}Данные`;
+  // Алиас `XСсылка` — сама структура реквизитов; `XСсылкаДанные` оставлен для
+  // ссылочных полей внутри структур.
+  const struct =
+    `Тип ${baseName} = Структура<{\n${fields.join(",\n")}\n}>;\n` +
+    `Тип ${structName} = ${baseName};`;
+  const maps = [
+    `#1c ${refParts.prefix}.${obj.name} = ${baseName};`,
+    `#1c ${refParts.objectPrefix}.${obj.name} = ${baseName};`,
+  ].join("\n");
+  return { types: struct, maps };
+}
+
+/** Суффикс вида метаданных для уникализации одноимённых объектов. */
+function kindSuffix(kind: string): string {
+  switch (kind.toLowerCase()) {
+    case "catalogs":
+      return "Справочник";
+    case "documents":
+      return "Документ";
+    case "exchangeplans":
+      return "ПланОбмена";
+    case "chartofcharacteristictypes":
+      return "ПланВидовХарактеристик";
+    case "enums":
+      return "Перечисление";
+    default:
+      return kind;
+  }
+}
+
+/** Префиксы платформенных типов для вида метаданных. */
+function platformRefParts(kind: string): { prefix: string; objectPrefix: string; suffix: string } | null {
+  switch (kind.toLowerCase()) {
+    case "catalogs":
+      return { prefix: "СправочникСсылка", objectPrefix: "СправочникОбъект", suffix: "Ссылка" };
+    case "documents":
+      return { prefix: "ДокументСсылка", objectPrefix: "ДокументОбъект", suffix: "Ссылка" };
+    case "exchangeplans":
+      return { prefix: "ПланОбменаСсылка", objectPrefix: "ПланОбменаОбъект", suffix: "Ссылка" };
+    case "chartofcharacteristictypes":
+      return { prefix: "ПланВидовХарактеристикСсылка", objectPrefix: "ПланВидовХарактеристикОбъект", suffix: "Ссылка" };
+    case "enums":
+      return { prefix: "ПеречислениеСсылка", objectPrefix: "Перечисление", suffix: "Значение" };
+    default:
+      return null;
+  }
+}
+
+/**
+ * Тип реквизита в объявлении. Ссылки на другие объекты записываются именем их
+ * сгенерированного типа (`НоменклатураСсылка`), чтобы поля проверялись.
+ */
+function renderRefType(spec: TypeSpec): string {
+  if (spec.kind === "ref") {
+    const m = spec.ref.match(/^([A-Za-zА-Яа-яЁё]+)\.(.+)$/);
+    if (m) {
+      const kind = m[1]!.toLowerCase();
+      const name = m[2]!;
+      // Если тип объекта не объявлен в этом наборе — оставляем платформенное имя.
+      if (!knownObjectNames.has(name.toLowerCase())) return spec.ref;
+      if (kind === "catalog" || kind === "document" || kind === "exchangeplan" || kind === "chartofcharacteristictypes") {
+        return `${name}СсылкаДанные`;
+      }
+      if (kind === "enum") return `${name}ЗначениеДанные`;
+    }
+    return spec.ref;
+  }
+  if (spec.kind === "union") return spec.members.map(renderRefType).join(" | ");
+  return renderType(spec);
+}
+
+/** Имена полей структуры: пробелы и знаки недопустимы — заменяем подчёркиванием. */
+function safeFieldName(name: string): string {
+  return /^[A-Za-zА-Яа-яЁё_][A-Za-zА-Яа-яЁё0-9_]*$/.test(name) ? name : name.replace(/[^A-Za-zА-Яа-яЁё0-9_]/g, "_");
 }
 
 function renderRoutine(owner: string, r: RoutineDecl): string {

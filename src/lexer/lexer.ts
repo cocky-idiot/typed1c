@@ -148,7 +148,7 @@ export function lex(file: string, source: string): LexResult {
       continue;
     }
 
-    if ("+-*/%=<>|?()[],;:{}.".includes(ch)) {
+    if ("+-*/%=<>|?()[],;:{}.#".includes(ch)) {
       advance();
       const type = "+-*/%=<>".includes(ch) ? "operator" : "punct";
       push({ type, lexeme: ch, key: ch }, start);

@@ -181,6 +181,8 @@ class Parser {
   }
 
   private parseModuleItem(): A.ModuleItem {
+    // Директива привязки платформенного типа: `#1c X = Y;`
+    if (this.isPunct("#")) return this.parsePlatformTypeMap();
     if (this.isKeyword("тип")) return this.parseTypeAlias();
     if (this.isKeyword("функция")) return this.parseFunction();
     if (this.isKeyword("процедура")) return this.parseProcedure();
@@ -190,6 +192,29 @@ class Parser {
       return this.parseBareArrowFunction();
     }
     return this.parseStatement();
+  }
+
+  /** `#1c СправочникСсылка.Номенклатура = НоменклатураСсылка;` */
+  private parsePlatformTypeMap(): A.PlatformTypeMap {
+    const start = this.cur().span;
+    this.pos++; // '#'
+    // Лексер разбивает `1c` на число `1` и идентификатор `c`.
+    const is1 = this.cur().type === "number" && this.cur().lexeme === "1";
+    const isC = this.peek(1).type === "ident" && this.peek(1).lexeme.toLowerCase() === "c";
+    if (!is1 || !isC) {
+      this.fail(this.cur(), "Ожидалось '#1c <ПлатформенныйТип> = <ИмяТипа>;'");
+    }
+    this.pos += 2;
+    const platformName = this.expectIdent().lexeme;
+    this.expectOperator("=");
+    const aliasName = this.expectIdent().lexeme;
+    const semi = this.expectPunct(";");
+    return {
+      kind: "PlatformTypeMap",
+      platformName,
+      aliasName,
+      span: this.joinSpan(start, semi.span),
+    };
   }
 
   // ===== type aliases & types =====

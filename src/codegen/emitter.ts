@@ -71,7 +71,8 @@ class Emitter {
   private emitModuleItem(item: A.ModuleItem, depth: number): void {
     switch (item.kind) {
       case "TypeAliasDecl":
-        return; // fully erased
+      case "PlatformTypeMap":
+        return; // стирается полностью
       case "FunctionDecl":
         return this.emitFunction(item, depth);
       case "ProcedureDecl":

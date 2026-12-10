@@ -63,6 +63,11 @@ export interface TableSchema {
 export interface TypeAliasDecl {
   kind: "TypeAliasDecl";
   name: string;
+  /**
+   * Платформенное имя, к которому привязан псевдоним (декларации из
+   * конфигурации): `СправочникСсылка.Номенклатура` и т.п.
+   */
+  maps?: string;
   /** Declared type parameters, e.g. `Тип Пары<A, B> = ...`. */
   typeParams: string[];
   type: TypeExpr;
@@ -109,7 +114,23 @@ export interface ProcedureDecl {
   span: Span;
 }
 
-export type ModuleItem = TypeAliasDecl | FunctionDecl | ProcedureDecl | Statement;
+/**
+ * Привязка платформенного типа к объявленному псевдониму:
+ * `#1c СправочникСсылка.Номенклатура = НоменклатураСсылка;`.
+ */
+export interface PlatformTypeMap {
+  kind: "PlatformTypeMap";
+  platformName: string;
+  aliasName: string;
+  span: Span;
+}
+
+export type ModuleItem =
+  | TypeAliasDecl
+  | PlatformTypeMap
+  | FunctionDecl
+  | ProcedureDecl
+  | Statement;
 
 // ===== Statements =====
 

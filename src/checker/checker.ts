@@ -69,6 +69,8 @@ export class Checker {
   /** Active type-parameter environment for the routine being checked. */
   private typeParams = new Map<string, T.TypeParamType>();
   private readonly typeAliases = new Map<string, { decl: A.TypeAliasDecl; params: string[] }>();
+  /** Платформенное имя (в нижнем регистре) → имя объявленного типа. */
+  private readonly platformTypeMap = new Map<string, string>();
 
   constructor(
     private readonly diagnostics: DiagnosticBag,
@@ -79,7 +81,14 @@ export class Checker {
     this.scopes.length = 0;
     this.routines.clear();
     this.typeAliases.clear();
+    this.platformTypeMap.clear();
     this.pushScope();
+    // Привязки платформенных типов (`#1c СправочникСсылка.X = Имя;`).
+    for (const item of file.items) {
+      if (item.kind === "PlatformTypeMap") {
+        this.platformTypeMap.set(item.platformName.toLowerCase(), item.aliasName);
+      }
+    }
     // Type aliases first. Повторное объявление того же имени — ошибка:
     // иначе второе молча затирает первое.
     for (const item of file.items) {
@@ -139,6 +148,7 @@ export class Checker {
     for (const item of file.items) {
       switch (item.kind) {
         case "TypeAliasDecl":
+        case "PlatformTypeMap":
           break;
         case "FunctionDecl":
           this.checkRoutine(item);
@@ -183,6 +193,65 @@ export class Checker {
 
   // ===== types =====
 
+  /** Стек разрешаемых имён типов — защита от циклов (A = B, B = A). */
+  private readonly resolvingTypes = new Set<string>();
+
+  /**
+   * Разрешение псевдонима с кэшем. Рекурсивные структуры (`А = {П: А}`)
+   * получают «заглушку», которая достраивается по завершении — тип один и тот же
+   * объект, поэтому цикл не разворачивается бесконечно.
+   */
+  private resolveAliasCached(name: string, body: A.TypeExpr): T.Type {
+    const key = name.toLowerCase();
+    const cached = this.resolvedAliasCache.get(key);
+    if (cached) return cached;
+
+    const placeholder = this.aliasPlaceholders.get(key);
+    if (placeholder) return placeholder;
+
+    const hole: T.StructType = { kind: "Struct", fields: new Map() };
+    this.aliasPlaceholders.set(key, hole);
+    try {
+      const resolved = this.resolveType(body);
+      if (resolved.kind === "Struct" && resolved !== hole) {
+        // Заполняем заглушку ссылками на поля — все циклы увидят полный тип.
+        for (const [k, f] of resolved.fields) hole.fields.set(k, f);
+        this.resolvedAliasCache.set(key, hole);
+        return hole;
+      }
+      this.resolvedAliasCache.set(key, resolved);
+      return resolved;
+    } finally {
+      this.aliasPlaceholders.delete(key);
+    }
+  }
+
+  private resolveTypeNameGuarded(
+    name: string,
+    te: A.TypeExpr,
+    resolve: () => T.Type,
+  ): T.Type {
+    const key = name.toLowerCase();
+    if (this.resolvingTypes.has(key)) {
+      // Циклический псевдоним/привязка: разрываем, считаем динамикой.
+      return T.ANY;
+    }
+    this.resolvingTypes.add(key);
+    try {
+      return resolve();
+    } finally {
+      this.resolvingTypes.delete(key);
+    }
+  }
+
+  /**
+   * Кэш разрешённых псевдонимов/привязок: без него рекурсивные ссылки между
+   * структурами (Номенклатура → Упаковки → …) раскрываются экспоненциально.
+   */
+  private readonly resolvedAliasCache = new Map<string, T.Type>();
+  /** Тип в процессе вычисления (для рекурсивных структур — «ленивая» ссылка). */
+  private readonly aliasPlaceholders = new Map<string, T.StructType>();
+
   private resolveType(te: A.TypeExpr): T.Type {
     switch (te.kind) {
       case "UnionType": {
@@ -201,7 +270,15 @@ export class Checker {
           if (tp) return tp;
         }
         const alias = this.resolveAlias(te.parts);
-        if (alias) return this.resolveType(alias.decl.type);
+        if (alias) {
+          return this.resolveAliasCached(alias.decl.name, alias.decl.type);
+        }
+        // Платформенное имя, для которого есть декларация из конфигурации.
+        const mapped = this.platformTypeMap.get(te.parts.join(".").toLowerCase());
+        if (mapped) {
+          const target = this.typeAliases.get(mapped.toLowerCase());
+          if (target) return this.resolveAliasCached(mapped, target.decl.type);
+        }
         const resolved = resolveTypeName(te.parts);
         // Квалифицированное платформенное имя — допустимая динамика.
         if (resolved.kind === "Unknown" && te.parts.length === 1) {
