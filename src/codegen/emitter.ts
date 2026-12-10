@@ -23,6 +23,8 @@ class Emitter {
   private lines: string[] = [];
   private lineMap: LineMapEntry[] = [];
   private readonly indentUnit: string;
+  /** Счётчик уникальных «временных» имён для развёртки функциональных методов. */
+  private tempCounter = 0;
 
   constructor(options: EmitOptions = {}) {
     this.indentUnit = options.indent ?? "\t";
@@ -94,10 +96,17 @@ class Emitter {
       case "VarDeclStatement": {
         // Decision A: declaration without initializer is not emitted at all.
         if (stmt.init === null) return;
+        if (this.emitFunctionalAssignment(stmt.name, stmt.init, stmt.span.start.line, depth)) return;
         this.emitLine(`${stmt.name} = ${this.emitExpr(stmt.init)};`, stmt.span.start.line, depth);
         return;
       }
       case "AssignStatement":
+        if (
+          stmt.target.kind === "NameExpression" &&
+          this.emitFunctionalAssignment(stmt.target.name, stmt.value, stmt.span.start.line, depth)
+        ) {
+          return;
+        }
         this.emitLine(`${this.emitLValue(stmt.target)} = ${this.emitExpr(stmt.value)};`, stmt.span.start.line, depth);
         return;
       case "LegacyVarDecl":
@@ -152,6 +161,67 @@ class Emitter {
         this.emitLine(`${this.emitExpr(stmt.call)};`, stmt.span.start.line, depth);
         return;
     }
+  }
+
+  /** Имя метода-шага, если вызов — `Коллекция.Отобразить/Отфильтровать/Свернуть`. */
+  private functionalMethod(call: A.CallExpression): { method: string; collection: A.Expr; fn: A.Expr; init?: A.Expr } | null {
+    if (call.callee.kind !== "PropertyAccessExpression") return null;
+    const method = call.callee.property.toLowerCase();
+    if (method !== "отобразить" && method !== "отфильтровать" && method !== "свернуть") return null;
+    if (call.args.length === 0) return null;
+    const fn = call.args[0]!;
+    // Аргумент-функция должен быть именем функции (не строкой и не вызовом).
+    if (fn.kind !== "NameExpression") return null;
+    if (method === "свернуть") {
+      if (call.args.length !== 2) return null;
+      return { method, collection: call.callee.object, fn, init: call.args[1]! };
+    }
+    if (call.args.length !== 1) return null;
+    return { method, collection: call.callee.object, fn };
+  }
+
+  /**
+   * Разворачивает `X = Коллекция.Отобразить(Ф)`, `…Отфильтровать(П)` и
+   * `…Свернуть(Ф, Нач)` в цикл с прямым вызовом. Возвращает true, если
+   * присваивание развёрнуто (тогда обычный эмит не нужен).
+   */
+  private emitFunctionalAssignment(
+    target: string,
+    value: A.Expr,
+    sourceLine: number,
+    depth: number,
+  ): boolean {
+    if (value.kind !== "CallExpression") return false;
+    const fm = this.functionalMethod(value);
+    if (!fm) return false;
+    const item = this.nextTempName();
+    const collection = this.emitExpr(fm.collection);
+    const fnName = fm.fn.kind === "NameExpression" ? fm.fn.name : this.emitExpr(fm.fn);
+
+    if (fm.method === "свернуть") {
+      this.emitLine(`${target} = ${this.emitExpr(fm.init!)};`, sourceLine, depth);
+      this.emitLine(`Для Каждого ${item} Из ${collection} Цикл`, null, depth);
+      this.emitLine(`${target} = ${fnName}(${target}, ${item});`, null, depth + 1);
+      this.emitLine("КонецЦикла;", null, depth);
+      return true;
+    }
+
+    this.emitLine(`${target} = Новый Массив;`, sourceLine, depth);
+    this.emitLine(`Для Каждого ${item} Из ${collection} Цикл`, null, depth);
+    if (fm.method === "отобразить") {
+      this.emitLine(`${target}.Добавить(${fnName}(${item}));`, null, depth + 1);
+    } else {
+      this.emitLine(`Если ${fnName}(${item}) Тогда`, null, depth + 1);
+      this.emitLine(`${target}.Добавить(${item});`, null, depth + 2);
+      this.emitLine("КонецЕсли;", null, depth + 1);
+    }
+    this.emitLine("КонецЦикла;", null, depth);
+    return true;
+  }
+
+  private nextTempName(): string {
+    this.tempCounter += 1;
+    return `_tsl_${this.tempCounter}`;
   }
 
   private emitIf(stmt: A.IfStatement, depth: number): void {

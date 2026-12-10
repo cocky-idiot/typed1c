@@ -29,6 +29,15 @@ export function isPropertySig(sig: MethodSig | undefined): boolean {
   return sig !== undefined && Array.isArray(sig.params) && sig.params.length === 0;
 }
 
+/** Тип результата `Массив.Отобразить`: `Массив<возврат функции>`. */
+function mapResultType(fn: Type | undefined): Type {
+  if (fn && fn.kind === "Function") {
+    const rt = fn.returnType;
+    return { kind: "Generic", name: "Массив", args: [rt] };
+  }
+  return { kind: "Collection", name: "Массив" };
+}
+
 function collectionElement(t: Type): Type {
   if (t.kind === "Generic") return t.args[0] ?? T.ANY;
   if (t.kind === "Collection") return t.element ?? T.ANY;
@@ -87,6 +96,38 @@ export function methodsFor(base: Type): Map<string, MethodSig> {
     m.set("получить", { returnType: elem, params: [T.NUMBER] });
     m.set("установить", { returnType: T.UNDEFINED, params: [T.NUMBER, elem] });
     m.set("очистить", { returnType: T.UNDEFINED });
+    // Функциональные методы: компилятор разворачивает их в цикл.
+    m.set("отобразить", {
+      returnType: { kind: "Collection", name: "Массив" },
+      params: [{ kind: "Function", params: [elem], returnType: T.ANY }],
+      specialize: (params) => mapResultType(params[0]),
+    });
+    m.set("отфильтровать", {
+      returnType: { kind: "Generic", name: "Массив", args: [elem] },
+      params: [{ kind: "Function", params: [elem], returnType: T.BOOLEAN }],
+      specialize: (params) => {
+        const pred = params[0];
+        // Предикат должен давать Булево.
+        if (pred && pred.kind === "Function" && pred.returnType.kind !== "Any") {
+          const rt = pred.returnType;
+          const ok = rt.kind === "Primitive" && rt.name === "Булево";
+          if (!ok) return null;
+        }
+        return { kind: "Generic", name: "Массив", args: [elem] };
+      },
+    });
+    m.set("свернуть", {
+      returnType: T.ANY,
+      params: [{ kind: "Function", params: [T.ANY, elem], returnType: T.ANY }, T.ANY],
+      specialize: (params) => {
+        const fn = params[0];
+        const initial = params[1];
+        if (fn && fn.kind === "Function" && fn.params && fn.params.length === 2) {
+          return fn.returnType;
+        }
+        return initial ?? T.ANY;
+      },
+    });
     return m;
   }
   if (name === "соответствие") {

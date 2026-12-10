@@ -13,6 +13,11 @@ export interface MethodSig {
   params?: Type[];
   /** If true, check arity but accept any argument types. */
   variadic?: boolean;
+  /**
+   * Дополнительные сигнатуры-шаблоны: тип результата зависит от типа
+   * functional-параметра (Отобразить/Отфильтровать/Свернуть).
+   */
+  specialize?: (params: Type[]) => Type | null;
 }
 
 export interface PlatformTypeDef {

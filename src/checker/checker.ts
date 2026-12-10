@@ -427,7 +427,13 @@ export class Checker {
         if (e.callee.kind === "PropertyAccessExpression") {
           const recvT = this.inferExprType(e.callee.object);
           const meth = methodsFor(recvT).get(e.callee.property.toLowerCase());
-          if (meth) return meth.returnType;
+          if (meth) {
+            if (meth.specialize) {
+              const argTypes = e.args.map((a) => this.inferExprType(a));
+              return meth.specialize(argTypes) ?? meth.returnType;
+            }
+            return meth.returnType;
+          }
         }
         return T.ANY;
       }
@@ -1045,7 +1051,22 @@ export class Checker {
             return meth.returnType;
           }
           if (meth) {
+            if (meth.specialize && e.callee.property.toLowerCase() === "отобразить") {
+              this.checkMapFunctionArg(argTypes, e.span);
+            }
             if (meth.params) this.checkCallArgs(meth.params, argTypes, e.span);
+            if (meth.specialize) {
+              const specialized = meth.specialize(argTypes);
+              if (specialized === null) {
+                this.diagnostics.error(
+                  e.span,
+                  `Некорректный аргумент-функция для "${e.callee.property}"`,
+                  "E3060",
+                );
+                return T.ANY;
+              }
+              return specialized;
+            }
             return meth.returnType;
           }
           // Unknown method on a known struct is an error.
@@ -1259,6 +1280,27 @@ export class Checker {
         };
       default:
         return t;
+    }
+  }
+
+  /**
+   * `Массив.Отобразить(Ф)` требует функцию ровно с одним параметром; тип
+   * параметра и результата выводится из сигнатуры (T) => U.
+   */
+  private checkMapFunctionArg(argTypes: T.Type[], span: Span): void {
+    const fn = argTypes[0];
+    if (!fn) return;
+    if (fn.kind === "Any" || fn.kind === "Unknown") return;
+    if (fn.kind !== "Function") {
+      this.diagnostics.error(span, "Отобразить ожидает функцию, а не значение", "E3060");
+      return;
+    }
+    if (fn.params && fn.params.length !== 1) {
+      this.diagnostics.error(
+        span,
+        `Функция для "Отобразить" должна принимать один параметр, передано ${fn.params.length}`,
+        "E3061",
+      );
     }
   }
 

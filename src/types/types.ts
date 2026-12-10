@@ -213,6 +213,17 @@ export function isAssignable(source: Type, target: Type): boolean {
   if (source.kind === "Generic" && target.kind === "Collection") {
     return source.name.toLowerCase() === target.name.toLowerCase();
   }
+  if (source.kind === "Function" && target.kind === "Function") {
+    // Функциональная совместимость: параметры контравариантны, результат
+    // ковариантен; `Любой` — это «любой тип» в шаблоне сигнатуры.
+    if (source.params === null || target.params === null) return true;
+    if (source.params.length !== target.params.length) return false;
+    const paramsOk = source.params.every((sp, i) => {
+      const tp = target.params![i]!;
+      return tp.kind === "Any" || sp.kind === "Any" || isAssignable(tp, sp);
+    });
+    return paramsOk && isAssignable(source.returnType, target.returnType);
+  }
   if (source.kind === "Struct" && target.kind === "Struct") {
     for (const [k, tf] of target.fields) {
       const sf = source.fields.get(k);
