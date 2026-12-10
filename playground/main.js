@@ -107,6 +107,7 @@ const els = {
   typePill: document.getElementById("type-pill"),
   typeName: document.getElementById("type-name"),
   typeValue: document.getElementById("type-value"),
+  typeFullValue: document.getElementById("type-full-value"),
 };
 
 const editor = createEditor({
@@ -209,7 +210,10 @@ function updateTypePill() {
 
 function renderPill(hit) {
   els.typeName.textContent = hit.name ? hit.name : "выражение";
+  // Short type in the header (ellipsized if long) and the full one in tooltip.
   els.typeValue.textContent = hit.type;
+  const full = hit.name ? `${hit.name}: ${hit.type}` : hit.type;
+  els.typeFullValue.textContent = full;
   els.typePill.classList.remove("hidden");
 }
 

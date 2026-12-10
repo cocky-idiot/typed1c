@@ -27,8 +27,12 @@
   <section class="pane input-pane">
     <div class="pane-head">
       <span>Исходник <b>.tsl</b></span>
-      <span class="type-pill hidden" id="type-pill" title="Выведенный тип в позиции курсора">
+      <span class="type-pill hidden" id="type-pill">
         <span id="type-name"></span><span class="type-sep">:</span><span id="type-value"></span>
+        <span class="type-full" id="type-full" aria-hidden="true">
+          <span class="type-full-label">Выведенный тип</span>
+          <code id="type-full-value"></code>
+        </span>
       </span>
     </div>
     <div class="editor-wrap">

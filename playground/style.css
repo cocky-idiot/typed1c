@@ -93,6 +93,7 @@ main {
   display: flex;
   justify-content: space-between;
   align-items: center;
+  gap: 12px;
   padding: 8px 14px;
   font-size: 12px;
   text-transform: uppercase;
@@ -100,6 +101,8 @@ main {
   color: var(--muted);
   background: var(--panel);
   border-bottom: 1px solid var(--border);
+  position: relative;
+  z-index: 5;
 }
 .pane-head b { color: var(--text); font-family: var(--mono); text-transform: none; }
 .hint { text-transform: none; letter-spacing: 0; }
@@ -190,10 +193,13 @@ main {
 }
 .ln-code { white-space: pre; padding-right: 14px; }
 
+/* Type pill: compact in the header, full type in a tooltip on hover. */
 .type-pill {
   display: inline-flex;
   align-items: center;
   gap: 4px;
+  min-width: 0;
+  max-width: 55%;
   font-family: var(--mono);
   font-size: 12px;
   text-transform: none;
@@ -203,15 +209,46 @@ main {
   color: var(--text);
   padding: 2px 8px;
   border-radius: 999px;
-  max-width: 60%;
-  overflow: hidden;
-  text-overflow: ellipsis;
   white-space: nowrap;
+  position: relative;
+  cursor: help;
 }
 .type-pill.hidden { display: none; }
 .type-sep { color: var(--muted); }
 #type-name { color: var(--muted); }
-#type-value { color: var(--type); font-weight: 600; }
+#type-value {
+  color: var(--type);
+  font-weight: 600;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.type-full { display: none; }
+.type-pill:hover .type-full {
+  display: block;
+  position: absolute;
+  top: calc(100% + 6px);
+  right: 0;
+  z-index: 30;
+  width: max-content;
+  max-width: min(720px, 92vw);
+  padding: 10px 14px;
+  background: var(--panel-2);
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  box-shadow: 0 10px 28px rgba(0, 0, 0, 0.5);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  line-height: 1.5;
+  font-size: 12px;
+}
+.type-full-label {
+  display: block;
+  color: var(--muted);
+  font-size: 11px;
+  margin-bottom: 4px;
+}
+.type-full code { color: var(--type); }
 
 .status {
   font-family: var(--mono);
