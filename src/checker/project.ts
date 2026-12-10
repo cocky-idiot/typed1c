@@ -38,6 +38,8 @@ export interface ModuleInterface {
 export interface ProjectOptions {
   root: string;
   strict: boolean;
+  /** Return-coverage policy (defaults to warn; strict raises it to error). */
+  returnCheck?: "off" | "warn" | "error";
   /** Treat every module as reachable (no directory heuristic). */
   allowAllModules?: boolean;
 }
@@ -155,7 +157,7 @@ export function checkProject(opts: ProjectOptions): ProjectResult {
   // 1. Local checking per module.
   for (const file of files) {
     const { file: ast, diagnostics: local } = parse(file, readFileSync(file, "utf8"));
-    if (!local.hasErrors) check(ast, { strict: opts.strict }, local);
+    if (!local.hasErrors) check(ast, { strict: opts.strict, returnCheck: opts.returnCheck }, local);
     for (const d of local.items) {
       diagnostics.push({
         file,

@@ -13,6 +13,8 @@ export interface CompileOptions {
   /** File name used in diagnostic spans (default `<playground>`). */
   file?: string;
   strict?: boolean;
+  /** Return-coverage policy; defaults to `warn` (or `error` under strict). */
+  returnCheck?: "off" | "warn" | "error";
 }
 
 export interface CompileResult {
@@ -35,7 +37,7 @@ export function compile(source: string, options: CompileOptions = {}): CompileRe
   const file = options.file ?? "<playground>";
   const { file: ast, diagnostics } = parse(file, source);
   if (!diagnostics.hasErrors) {
-    check(ast, { strict: options.strict ?? false }, diagnostics);
+    check(ast, { strict: options.strict ?? false, returnCheck: options.returnCheck }, diagnostics);
   }
 
   const hasErrors = diagnostics.hasErrors;

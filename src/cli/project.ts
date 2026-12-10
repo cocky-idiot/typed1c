@@ -9,11 +9,12 @@ function usage(): string {
   return `tsl project — проверка проекта Typed BSL (.tsl) целиком
 
 Usage:
-  tsl project <dir> [--strict] [--allow-all-modules]
+  tsl project <dir> [--strict] [--allow-all-modules] [--return-check=off|warn|error]
 
 Options:
   --strict              строгая проверка каждого модуля
   --allow-all-modules   считать все модули проекта видимыми при вызове экспортов
+  --return-check        политика для функций без возврата: off | warn | error
 `;
 }
 
@@ -22,8 +23,13 @@ function main(): number {
   let root: string | null = null;
   let strict = false;
   let allowAll = false;
+  let returnCheck: "off" | "warn" | "error" | undefined;
   for (const a of argv) {
     if (a === "--strict") strict = true;
+    else if (a.startsWith("--return-check=")) {
+      const v = a.slice("--return-check=".length);
+      if (v === "off" || v === "warn" || v === "error") returnCheck = v;
+    }
     else if (a === "--allow-all-modules") allowAll = true;
     else if (a === "-h" || a === "--help") {
       process.stdout.write(usage());
@@ -44,7 +50,7 @@ function main(): number {
     return 2;
   }
 
-  const result = checkProject({ root: dir, strict, allowAllModules: allowAll });
+  const result = checkProject({ root: dir, strict, allowAllModules: allowAll, returnCheck });
   for (const d of result.diagnostics) {
     process.stderr.write(`${d.file}:${d.line}:${d.column}: ${d.severity} ${d.code}: ${d.message}\n`);
   }

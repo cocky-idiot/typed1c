@@ -12,14 +12,15 @@ interface Args {
   out: string | null;
   strict: boolean;
   lineMap: boolean;
+  returnCheck: "off" | "warn" | "error" | null;
 }
 
 function usage(): string {
   return `typed1c — компилятор Typed BSL (.tsl) в .bsl
 
 Usage:
-  typed1c check <file.tsl> [--strict]
-  typed1c build <file.tsl> [-o <file.bsl>] [--strict] [--no-linemap]
+  typed1c check <file.tsl> [--strict] [--return-check=off|warn|error]
+  typed1c build <file.tsl> [-o <file.bsl>] [--strict] [--no-linemap] [--return-check=…]
 
 Commands:
   check   проверить типы (без записи файла)
@@ -28,12 +29,16 @@ Commands:
 }
 
 function parseArgs(argv: string[]): Args {
-  const args: Args = { command: "help", file: null, out: null, strict: false, lineMap: true };
+  const args: Args = { command: "help", file: null, out: null, strict: false, lineMap: true, returnCheck: null };
   const rest: string[] = [];
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i]!;
     if (a === "--strict") args.strict = true;
     else if (a === "--no-linemap") args.lineMap = false;
+    else if (a.startsWith("--return-check=")) {
+      const v = a.slice("--return-check=".length);
+      if (v === "off" || v === "warn" || v === "error") args.returnCheck = v;
+    }
     else if (a === "-o" || a === "--out") {
       i++;
       args.out = argv[i] ?? null;
@@ -60,7 +65,11 @@ function main(): number {
     return 2;
   }
 
-  const result = compile(source, { file: args.file, strict: args.strict });
+  const result = compile(source, {
+    file: args.file,
+    strict: args.strict,
+    returnCheck: args.returnCheck ?? undefined,
+  });
 
   if (result.diagnostics.length > 0) {
     for (const d of result.diagnostics) {

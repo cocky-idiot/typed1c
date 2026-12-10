@@ -34,8 +34,15 @@ interface RoutineInfo {
   inferring?: boolean;
 }
 
+export type ReturnCheckPolicy = "off" | "warn" | "error";
+
 export interface CheckOptions {
   strict: boolean;
+  /**
+   * Policy for functions that do not return a value on every path.
+   * Defaults to "warn"; `strict` raises it to "error" unless set explicitly.
+   */
+  returnCheck?: ReturnCheckPolicy;
   /**
    * Called for every expression node with its inferred type. The type is the
    * *effective* one at that point (post-narrowing, post-substitution), so it
@@ -474,11 +481,40 @@ export class Checker {
 
     this.checkBody(decl.body);
 
-    if (this.options.strict && decl.kind === "FunctionDecl" && !bodyAlwaysReturns(decl.body)) {
-      this.diagnostics.error(decl.span, `Функция "${decl.name}" не возвращает значение во всех ветках`, "E3010");
+    if (decl.kind === "FunctionDecl") {
+      this.checkReturnPolicy(decl);
     }
     this.popScope();
     this.typeParams = savedTypeParams;
+  }
+
+  /** Apply the return-coverage policy to a function with no return annotation. */
+  private checkReturnPolicy(decl: A.FunctionDecl): void {
+    const policy: ReturnCheckPolicy = this.options.returnCheck ?? (this.options.strict ? "error" : "warn");
+    if (policy === "off") return;
+
+    const hasAnyReturn = bodyHasReturn(decl.body);
+    if (!hasAnyReturn) {
+      this.reportReturn(policy, decl.span, `Функция "${decl.name}" не содержит Возврат и возвращает Неопределено`, "W3010", "E3010");
+      return;
+    }
+    if (!bodyAlwaysReturns(decl.body)) {
+      this.reportReturn(
+        policy,
+        decl.span,
+        `Функция "${decl.name}" не возвращает значение во всех ветках`,
+        "W3011",
+        "E3011",
+      );
+    }
+  }
+
+  private reportReturn(policy: ReturnCheckPolicy, span: Span, message: string, warnCode: string, errCode: string): void {
+    if (policy === "error") {
+      this.diagnostics.error(span, message, errCode);
+    } else if (policy === "warn") {
+      this.diagnostics.warning(span, message, warnCode);
+    }
   }
 
   private makeTypeParamEnv(names: string[]): Map<string, T.TypeParamType> {
@@ -1267,6 +1303,22 @@ function bodyAlwaysReturns(body: A.Statement[]): boolean {
     if (s.kind === "TryStatement") {
       // Conservative: both try and catch must return.
       if (bodyAlwaysReturns(s.tryBody) && bodyAlwaysReturns(s.catchBody)) return true;
+    }
+  }
+  return false;
+}
+
+/** Whether the body contains at least one `Возврат` (any depth). */
+function bodyHasReturn(body: A.Statement[]): boolean {
+  for (const s of body) {
+    if (s.kind === "ReturnStatement") return true;
+    if (s.kind === "IfStatement") {
+      if (s.branches.some((b) => bodyHasReturn(b.body))) return true;
+      if (s.elseBody && bodyHasReturn(s.elseBody)) return true;
+    } else if (s.kind === "TryStatement") {
+      if (bodyHasReturn(s.tryBody) || bodyHasReturn(s.catchBody)) return true;
+    } else if (s.kind === "WhileStatement" || s.kind === "ForStatement" || s.kind === "ForEachStatement") {
+      if (bodyHasReturn(s.body)) return true;
     }
   }
   return false;
