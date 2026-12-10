@@ -798,23 +798,36 @@ export class Checker {
   private narrowState(cond: A.Expr, negate: boolean): FlowState {
     const state = cloneState(this.flow);
     const env = new Map<string, T.Type>();
+    const envPaths = new Map<string, T.Type>();
     // Narrow against the flow-narrowed type (not the declared type) so that
     // `ИначеЕсли` chains accumulate.
     const narrowedTypes = new Map<string, T.Type>();
     for (const [k, v] of state.vars) narrowedTypes.set(k, v.type);
-    this.narrowInto(cond, env, negate, narrowedTypes);
+    this.narrowInto(cond, env, negate, narrowedTypes, envPaths);
     for (const [k, t] of env) {
       const v = state.vars.get(k);
       if (v) state.vars.set(k, { type: t, assigned: v.assigned });
     }
+    if (envPaths.size > 0) {
+      const paths = new Map(state.paths ?? []);
+      for (const [k, t] of envPaths) paths.set(k, { type: t, assigned: true });
+      state.paths = paths;
+    }
     return state;
   }
 
-  private withFlow(state: FlowState, fn: () => void): void {
+  /** Тип пути `Объект.Свойство` в текущем потоке (без сужения). */
+  private pathType(path: string): T.Type | undefined {
+    const state = this.flow.paths?.get(path);
+    if (state) return state.type;
+    return undefined;
+  }
+
+  private withFlow<T>(state: FlowState, fn: () => T): T {
     const saved = this.flow;
     this.flow = state;
     try {
-      fn();
+      return fn();
     } finally {
       this.flow = saved;
     }
@@ -988,16 +1001,26 @@ export class Checker {
       }
       case "PropertyAccessExpression": {
         const objT = this.checkExpr(e.object);
+        // `Неопределено.Поле` допустим в защитном стиле: значение не читается,
+        // сам доступ не является ошибкой (тип — `Неопределено`).
+        if (objT.kind === "Undefined") {
+          this.options.onType?.(propertySpan(e.span, e.property), T.UNDEFINED);
+          return T.UNDEFINED;
+        }
         const fieldType = this.propertyTypeFor(objT, e.property);
         if (objT.kind === "Struct" && fieldType === null) {
           this.diagnostics.error(e.span, `Структура не содержит поля "${e.property}"`, "E3032");
           return T.ANY;
         }
         if (fieldType === null) return T.ANY;
+        // Сужение по пути из условия (`Если С.Скидка <> Неопределено …`).
+        const path = propertyPathOf(e);
+        const narrowedPath = path ? this.flow.paths?.get(path) : undefined;
+        const effective: T.Type = narrowedPath ? narrowedPath.type : fieldType;
         // Record the property's own range so hover shows `Поле: Тип`, not the
         // whole `Объект.Поле` expression with the object's type.
-        this.options.onType?.(propertySpan(e.span, e.property), fieldType);
-        return fieldType;
+        this.options.onType?.(propertySpan(e.span, e.property), effective);
+        return effective;
       }
       case "IndexAccessExpression": {
         const objT = this.checkExpr(e.object);
@@ -1072,8 +1095,9 @@ export class Checker {
       }
       case "TernaryExpression": {
         this.checkExpr(e.condition);
-        const t1 = this.checkExpr(e.thenExpr);
-        const t2 = this.checkExpr(e.elseExpr);
+        // Ветви тернарника проверяются в суженных окружениях, как в `Если`.
+        const t1 = this.withFlow(this.narrowState(e.condition, false), () => this.checkExpr(e.thenExpr));
+        const t2 = this.withFlow(this.narrowState(e.condition, true), () => this.checkExpr(e.elseExpr));
         return T.union([t1, t2]);
       }
     }
@@ -1204,36 +1228,58 @@ export class Checker {
     env: Map<string, T.Type>,
     negate = false,
     narrowed?: Map<string, T.Type>,
+    envPaths?: Map<string, T.Type>,
   ): void {
+    const paths = envPaths ?? new Map<string, T.Type>();
+    // Тип имени в условии. Только прямое имя (`x = Неопределено`); доступ к
+    // полю условия не сужаем (это отдельная задача — discriminant по полям).
     const baseType = (name: string): T.Type | undefined => {
       const narrowedType = narrowed?.get(name.toLowerCase());
       if (narrowedType) return narrowedType;
       return this.lookup(name)?.type;
     };
+    // Имя или путь `Объект.Свойство`, к которому применяется сужение.
+    const narrowableTarget = (expr: A.Expr): { name: string; path: string | null } | null => {
+      if (expr.kind === "NameExpression") return { name: expr.name, path: null };
+      const path = propertyPathOf(expr);
+      return path ? { name: path, path } : null;
+    };
+    const typeOfTarget = (t: { name: string; path: string | null }): T.Type | undefined => {
+      if (!t.path) return baseType(t.name);
+      // Уже сужено по пути — берём из потока; иначе берём объявленный тип поля.
+      const fromFlow = this.pathType(t.path);
+      if (fromFlow) return fromFlow;
+      const obj = t.name.split(".")[0]!;
+      const objType = baseType(obj);
+      return objType ? this.propertyTypeFor(objType, t.name.split(".")[1]!) ?? undefined : undefined;
+    };
+    const putTarget = (t: { name: string; path: string | null }, ty: T.Type): void => {
+      if (t.path) paths.set(t.path, ty);
+      else env.set(t.name.toLowerCase(), ty);
+    };
     if (cond.kind === "BinaryExpression" && (cond.operator === "И" || cond.operator === "Или")) {
       // For `И` in a true branch, narrow both sides; for `Или`, stop.
       if ((cond.operator === "И" && !negate) || (cond.operator === "Или" && negate)) {
-        this.narrowInto(cond.left, env, negate, narrowed);
-        this.narrowInto(cond.right, env, negate, narrowed);
+        this.narrowInto(cond.left, env, negate, narrowed, paths);
+        this.narrowInto(cond.right, env, negate, narrowed, paths);
       }
       return;
     }
     if (cond.kind === "UnaryExpression" && cond.operator === "Не") {
-      this.narrowInto(cond.operand, env, !negate, narrowed);
+      this.narrowInto(cond.operand, env, !negate, narrowed, paths);
       return;
     }
     // x <> Неопределено / x = Неопределено
       if (cond.kind === "BinaryExpression" && (cond.operator === "=" || cond.operator === "<>")) {
-        const target = cond.left.kind === "NameExpression" ? cond.left : cond.right.kind === "NameExpression" ? cond.right : null;
-        const other = cond.left.kind === "NameExpression" ? cond.right : cond.right.kind === "NameExpression" ? cond.left : null;
+        const leftT = narrowableTarget(cond.left);
+        const rightT = narrowableTarget(cond.right);
+        const target = leftT ?? rightT;
+        const other = leftT ? cond.right : rightT ? cond.left : null;
         if (target && other && other.kind === "UndefinedLiteral") {
           const nonUndef = cond.operator === "=" ? negate : !negate;
-          const bt = baseType(target.name);
+          const bt = typeOfTarget(target);
           if (bt !== undefined) {
-            env.set(
-              target.name.toLowerCase(),
-              nonUndef ? removeUndefined(bt) : addUndefined(bt),
-            );
+            putTarget(target, nonUndef ? removeUndefined(bt) : addUndefined(bt));
           }
           return;
         }
@@ -1363,6 +1409,14 @@ function bodyHasReturn(body: A.Statement[]): boolean {
     }
   }
   return false;
+}
+
+/** `Объект.Свойство` → "объект.свойство" (lowercase), либо null. */
+function propertyPathOf(expr: A.Expr): string | null {
+  if (expr.kind !== "PropertyAccessExpression") return null;
+  const obj = expr.object;
+  if (obj.kind !== "NameExpression") return null;
+  return `${obj.name.toLowerCase()}.${expr.property.toLowerCase()}`;
 }
 
 /** Range of the property part of `Объект.Свойство` (last segment). */

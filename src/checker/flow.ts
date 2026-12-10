@@ -18,13 +18,26 @@ export interface VarState {
 export interface FlowState {
   /** Keyed by lowercased variable name. */
   vars: Map<string, VarState>;
+  /**
+   * Уточнения по путям-свойствам (`Объект.Свойство`), собранные при сужении
+   * условий: ключ — «объект.свойство» в нижнем регистре.
+   */
+  paths?: Map<string, PropState>;
   reachable: boolean;
+}
+
+export interface PropState {
+  /** Тип свойства после сужения (например, без `Неопределено`). */
+  type: Type;
+  assigned: boolean;
 }
 
 export function cloneState(s: FlowState): FlowState {
   const vars = new Map<string, VarState>();
   for (const [k, v] of s.vars) vars.set(k, { type: v.type, assigned: v.assigned });
-  return { vars, reachable: s.reachable };
+  const paths = new Map<string, PropState>();
+  for (const [k, v] of s.paths ?? []) paths.set(k, { type: v.type, assigned: v.assigned });
+  return { vars, paths, reachable: s.reachable };
 }
 
 /**

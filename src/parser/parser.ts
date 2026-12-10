@@ -924,8 +924,8 @@ class Parser {
       return { kind: "BooleanLiteral", value: false, span: t.span };
     }
 
-    // 1C ternary: ?( cond, then, else )
-    if (this.isOperator("?")) {
+    // 1C ternary: ?( cond, then, else ). The `?` lexes as punctuation.
+    if (this.isToken("?")) {
       return this.parseTernary();
     }
 
