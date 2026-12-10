@@ -9,7 +9,7 @@
   "main": "./dist/index.js",
   "scripts": {
     "build": "tsc -p tsconfig.json",
-    "test": "node --test test/",
+    "test": "npm run build && node --test dist/test/",
     "dev": "tsc -p tsconfig.json --watch"
   },
   "engines": {

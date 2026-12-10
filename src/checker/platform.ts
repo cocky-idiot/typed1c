@@ -1,0 +1,153 @@
+// Platform declarations for the MVP: base types, constructors and a handful
+// of collection methods. §4 of the spec.
+
+import type { Type } from "../types/types.js";
+import * as T from "../types/types.js";
+
+export interface MethodSig {
+  returnType: Type;
+  params?: Type[];
+  /** If true, any number/type of args is accepted (platform variadic). */
+  variadic?: boolean;
+}
+
+export interface BuiltinValue {
+  type: Type;
+  methods: Map<string, MethodSig>;
+}
+
+export interface BuiltinFunction {
+  returnType: Type;
+  params?: Type[];
+  variadic?: boolean;
+}
+
+function collectionElement(t: Type): Type {
+  if (t.kind === "Generic") return t.args[0] ?? T.ANY;
+  if (t.kind === "Collection") return t.element ?? T.ANY;
+  if (t.kind === "Union") {
+    const parts = t.members
+      .filter((m) => m.kind === "Generic" || m.kind === "Collection")
+      .map(collectionElement);
+    return parts.length === 1 ? parts[0]! : T.ANY;
+  }
+  return T.ANY;
+}
+
+function collectionValue(t: Type): Type {
+  if (t.kind === "Generic") return t.args[1] ?? T.ANY;
+  if (t.kind === "Union") {
+    const parts = t.members
+      .filter((m) => m.kind === "Generic")
+      .map((m) => (m as T.GenericType).args[1] ?? T.ANY);
+    return parts.length === 1 ? parts[0]! : T.ANY;
+  }
+  return T.ANY;
+}
+
+/** Methods per collection name; element/value types are resolved lazily. */
+export function methodsFor(base: Type): Map<string, MethodSig> {
+  const m = new Map<string, MethodSig>();
+  // `collectionName` returns a lowercased key; compare canonicalized names.
+  const name = collectionName(base)?.toLowerCase() ?? "";
+  if (name === "массив") {
+    const elem = collectionElement(base);
+    m.set("добавить", { returnType: T.UNDEFINED, params: [elem] });
+    m.set("количество", { returnType: T.NUMBER });
+    m.set("получить", { returnType: elem, params: [T.NUMBER] });
+    m.set("установить", { returnType: T.UNDEFINED, params: [T.NUMBER, elem] });
+    m.set("очистить", { returnType: T.UNDEFINED });
+    return m;
+  }
+  if (name === "соответствие") {
+    const key = base.kind === "Generic" ? base.args[0] ?? T.ANY : T.ANY;
+    const val = collectionValue(base);
+    m.set("вставить", { returnType: T.UNDEFINED, params: [key, val] });
+    m.set("получить", { returnType: T.union([val, T.UNDEFINED]), params: [key] });
+    m.set("удалить", { returnType: T.UNDEFINED, params: [key] });
+    m.set("количество", { returnType: T.NUMBER });
+    return m;
+  }
+  if (name === "структура") {
+    if (base.kind === "Struct") {
+      for (const f of base.fields.values()) {
+        m.set(f.name.toLowerCase(), {
+          returnType: f.optional ? T.union([f.type, T.UNDEFINED]) : f.type,
+        });
+      }
+    }
+    m.set("вставить", { returnType: T.UNDEFINED, variadic: true });
+    m.set("свойство", { returnType: T.BOOLEAN, params: [T.STRING] });
+    return m;
+  }
+  if (name === "таблицазначений") {
+    m.set("добавить", { returnType: T.ANY });
+    m.set("количество", { returnType: T.NUMBER });
+    return m;
+  }
+  return m;
+}
+
+export function collectionName(t: Type): string | null {
+  if (t.kind === "Generic") return t.name.toLowerCase();
+  if (t.kind === "Collection") return t.name.toLowerCase();
+  if (t.kind === "Struct") return "структура";
+  return null;
+}
+
+/** Global functions known to the checker. */
+export const GLOBALS: Map<string, BuiltinFunction> = new Map(hashList([
+  ["типзнч", { returnType: T.TYPE_REF, params: [T.ANY] }],
+  ["значениезаполнено", { returnType: T.BOOLEAN, params: [T.ANY] }],
+  ["вычислить", { returnType: T.ANY, params: [T.STRING, T.ANY] }],
+  ["выполнить", { returnType: T.UNDEFINED, params: [T.STRING] }],
+  ["сообщить", { returnType: T.UNDEFINED, variadic: true }],
+  ["строка", { returnType: T.STRING, params: [T.ANY] }],
+  ["число", { returnType: T.NUMBER, params: [T.ANY] }],
+  ["булево", { returnType: T.BOOLEAN, params: [T.ANY] }],
+  ["дата", { returnType: T.DATE, variadic: true }],
+  ["тип", { returnType: T.TYPE_REF, params: [T.STRING] }],
+  ["новый", { returnType: T.ANY, variadic: true }],
+  ["пустаястрока", { returnType: T.STRING }],
+  ["неопределено", { returnType: T.UNDEFINED }],
+]));
+
+function hashList(entries: [string, BuiltinFunction][]): [string, BuiltinFunction][] {
+  return entries;
+}
+
+/** Type name resolution for annotations and `Новый`. */
+export function resolveTypeName(parts: string[]): Type {
+  const head = parts[0]!.toLowerCase();
+  switch (head) {
+    case "число":
+      return T.NUMBER;
+    case "строка":
+      return T.STRING;
+    case "булево":
+      return T.BOOLEAN;
+    case "дата":
+      return T.DATE;
+    case "неопределено":
+      return T.UNDEFINED;
+    case "null":
+      return T.NULL;
+    case "тип":
+      return T.TYPE_REF;
+    case "любой":
+      return T.ANY;
+    case "неизвестный":
+      return T.UNKNOWN;
+    case "массив":
+      return { kind: "Collection", name: "Массив" };
+    case "соответствие":
+      return { kind: "Collection", name: "Соответствие" };
+    case "таблицазначений":
+      return { kind: "Collection", name: "ТаблицаЗначений" };
+    case "структура":
+      return { kind: "Collection", name: "Структура" };
+    default:
+      // Unknown qualified name (e.g. СправочникСсылка.X) — treat as Any for MVP.
+      return T.ANY;
+  }
+}

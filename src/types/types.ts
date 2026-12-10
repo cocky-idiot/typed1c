@@ -1,0 +1,244 @@
+// Type model for Typed BSL (MVP, spec v3 §4).
+
+export type Type =
+  | PrimitiveType
+  | AnyType
+  | UnknownType
+  | GenericType
+  | StructType
+  | UnionType
+  | FunctionType
+  | CollectionType
+  | TypeRefType
+  | NullableNullType
+  | UndefinedType
+  | NeverType;
+
+export interface PrimitiveType {
+  kind: "Primitive";
+  name: "Число" | "Строка" | "Булево" | "Дата";
+}
+
+/** Explicit escape hatch: `Любой`. */
+export interface AnyType {
+  kind: "Any";
+}
+
+/** `Неизвестный`: safe top type, requires narrowing before use. */
+export interface UnknownType {
+  kind: "Unknown";
+}
+
+export interface TypeRefType {
+  kind: "TypeRef"; // значение `Тип`
+}
+
+export interface UndefinedType {
+  kind: "Undefined";
+}
+
+export interface NullableNullType {
+  kind: "Null";
+}
+
+/** Bottom type (unreachable / no value). */
+export interface NeverType {
+  kind: "Never";
+}
+
+export interface GenericType {
+  kind: "Generic";
+  /** Canonical collection name: Массив | Соответствие | ТаблицаЗначений */
+  name: string;
+  args: Type[];
+}
+
+export interface CollectionType {
+  kind: "Collection";
+  name: string;
+  /** Element type for inferred collections (e.g. Массив<Число>). */
+  element?: Type;
+}
+
+export interface StructField {
+  name: string;
+  /** Key used for case-insensitive lookup. */
+  key: string;
+  type: Type;
+  optional: boolean;
+}
+
+export interface StructType {
+  kind: "Struct";
+  fields: Map<string, StructField>;
+}
+
+export interface UnionType {
+  kind: "Union";
+  members: Type[];
+}
+
+export interface FunctionType {
+  kind: "Function";
+  /** `null` means variadic: any number/type of arguments. */
+  params: Type[] | null;
+  returnType: Type;
+}
+
+// ===== constructors =====
+
+export const NUMBER: PrimitiveType = { kind: "Primitive", name: "Число" };
+export const STRING: PrimitiveType = { kind: "Primitive", name: "Строка" };
+export const BOOLEAN: PrimitiveType = { kind: "Primitive", name: "Булево" };
+export const DATE: PrimitiveType = { kind: "Primitive", name: "Дата" };
+export const ANY: AnyType = { kind: "Any" };
+export const UNKNOWN: UnknownType = { kind: "Unknown" };
+export const TYPE_REF: TypeRefType = { kind: "TypeRef" };
+export const UNDEFINED: UndefinedType = { kind: "Undefined" };
+export const NULL: NullableNullType = { kind: "Null" };
+export const NEVER: NeverType = { kind: "Never" };
+
+export function union(members: Type[]): Type {
+  const flat: Type[] = [];
+  for (const m of members) {
+    if (m.kind === "Union") flat.push(...m.members);
+    else flat.push(m);
+  }
+  const unique: Type[] = [];
+  for (const m of flat) {
+    if (m.kind === "Never") continue;
+    if (!unique.some((u) => equalTypes(u, m))) unique.push(m);
+  }
+  if (unique.length === 0) return NEVER;
+  if (unique.length === 1) return unique[0]!;
+  return { kind: "Union", members: unique };
+}
+
+export function equalTypes(a: Type, b: Type): boolean {
+  if (a === b) return true;
+  if (a.kind !== b.kind) return false;
+  switch (a.kind) {
+    case "Primitive":
+      return a.name === (b as PrimitiveType).name;
+    case "Generic": {
+      const g = b as GenericType;
+      return (
+        a.name.toLowerCase() === g.name.toLowerCase() &&
+        a.args.length === g.args.length &&
+        a.args.every((t, i) => equalTypes(t, g.args[i]!))
+      );
+    }
+    case "Collection": {
+      const c = b as CollectionType;
+      return a.name.toLowerCase() === c.name.toLowerCase();
+    }
+    case "Struct": {
+      const s = b as StructType;
+      if (a.fields.size !== s.fields.size) return false;
+      for (const [k, f] of a.fields) {
+        const g = s.fields.get(k);
+        if (!g || g.optional !== f.optional || !equalTypes(f.type, g.type)) return false;
+      }
+      return true;
+    }
+    case "Union": {
+      const u = b as UnionType;
+      return (
+        a.members.length === u.members.length &&
+        a.members.every((t) => u.members.some((v) => equalTypes(t, v)))
+      );
+    }
+    case "Function": {
+      const f = b as FunctionType;
+      const sameParams =
+        a.params === null || f.params === null
+          ? a.params === f.params
+          : a.params.length === f.params.length && a.params.every((t, i) => equalTypes(t, f.params![i]!));
+      return sameParams && equalTypes(a.returnType, f.returnType);
+    }
+    default:
+      return true;
+  }
+}
+
+export function isAssignable(source: Type, target: Type): boolean {
+  if (target.kind === "Any" || source.kind === "Any") return true;
+  if (source.kind === "Never") return true;
+  if (source.kind === "Unknown") {
+    return target.kind === "Unknown";
+  }
+  if (target.kind === "Unknown") return true;
+  if (source.kind === "Union") {
+    return source.members.every((m) => isAssignable(m, target));
+  }
+  if (target.kind === "Union") {
+    return target.members.some((m) => isAssignable(source, m));
+  }
+  if (equalTypes(source, target)) return true;
+  if (source.kind === "Primitive" && target.kind === "Primitive") {
+    return source.name === target.name;
+  }
+  if (source.kind === "Collection" && target.kind === "Generic") {
+    // Bare `Новый Массив` / `Новый Соответствие` is refined by the declared
+    // generic annotation: `X: Массив<Строка> = Новый Массив`.
+    return source.name.toLowerCase() === target.name.toLowerCase();
+  }
+  if (source.kind === "Generic" && target.kind === "Generic") {
+    return (
+      source.name.toLowerCase() === target.name.toLowerCase() &&
+      source.args.length === target.args.length &&
+      source.args.every((t, i) => {
+        const tt = target.args[i]!;
+        return tt.kind === "Any" || isAssignable(t, tt);
+      })
+    );
+  }
+  if (source.kind === "Generic" && target.kind === "Collection") {
+    return source.name.toLowerCase() === target.name.toLowerCase();
+  }
+  if (source.kind === "Struct" && target.kind === "Struct") {
+    for (const [k, tf] of target.fields) {
+      const sf = source.fields.get(k);
+      if (!sf) {
+        if (tf.optional) continue;
+        return false;
+      }
+      if (!isAssignable(sf.type, tf.type)) return false;
+    }
+    return true;
+  }
+  return false;
+}
+
+export function typeToString(t: Type): string {
+  switch (t.kind) {
+    case "Primitive":
+      return t.name;
+    case "Any":
+      return "Любой";
+    case "Unknown":
+      return "Неизвестный";
+    case "TypeRef":
+      return "Тип";
+    case "Undefined":
+      return "Неопределено";
+    case "Null":
+      return "Null";
+    case "Never":
+      return "Никогда";
+    case "Generic":
+      return `${t.name}<${t.args.map(typeToString).join(", ")}>`;
+    case "Collection":
+      return t.element ? `${t.name}<${typeToString(t.element)}>` : t.name;
+    case "Struct": {
+      const fields = [...t.fields.values()]
+        .map((f) => `${f.name}${f.optional ? "?" : ""}: ${typeToString(f.type)}`)
+        .join(", ");
+      return `Структура<{ ${fields} }>`;
+    }
+    case "Union":
+      return t.members.map(typeToString).join(" | ");
+    case "Function":
+      return `(${t.params === null ? "..." : t.params.map(typeToString).join(", ")}) => ${typeToString(t.returnType)}`;
+  }
+}

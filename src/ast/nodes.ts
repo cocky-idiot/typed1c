@@ -1,0 +1,324 @@
+import type { Span } from "./span.js";
+
+// ===== Type expressions (.tsl), §3 =====
+
+export type TypeExpr =
+  | NamedType
+  | GenericType
+  | StructType
+  | UnionType;
+
+export interface NamedType {
+  kind: "NamedType";
+  /** Qualified identifier, e.g. "Строка" or "СправочникСсылка.Номенклатура" */
+  parts: string[];
+  span: Span;
+}
+
+/** Массив<T>, Соответствие<K, V> */
+export interface GenericType {
+  kind: "GenericType";
+  name: NamedType;
+  args: TypeExpr[];
+  span: Span;
+}
+
+/** Структура<{ Поле: Тип, Опц?: Тип }> */
+export interface StructType {
+  kind: "StructType";
+  fields: StructFieldType[];
+  span: Span;
+}
+
+export interface StructFieldType {
+  name: string;
+  optional: boolean;
+  type: TypeExpr;
+  span: Span;
+}
+
+/** A | B | C */
+export interface UnionType {
+  kind: "UnionType";
+  members: TypeExpr[];
+  span: Span;
+}
+
+/** Данные из ТаблицаЗначений<...> (MVP: schema is opaque, kept for future). */
+export interface TableSchema {
+  columns: StructFieldType[];
+}
+
+// ===== Declarations =====
+
+export interface TypeAliasDecl {
+  kind: "TypeAliasDecl";
+  name: string;
+  type: TypeExpr;
+  span: Span;
+}
+
+export interface Param {
+  name: string;
+  type: TypeExpr | null;
+  defaultValue: Expr | null;
+  span: Span;
+}
+
+export interface FunctionDecl {
+  kind: "FunctionDecl";
+  name: string;
+  params: Param[];
+  returnType: TypeExpr | null;
+  export: boolean;
+  body: Statement[];
+  span: Span;
+}
+
+export interface ProcedureDecl {
+  kind: "ProcedureDecl";
+  name: string;
+  params: Param[];
+  export: boolean;
+  body: Statement[];
+  span: Span;
+}
+
+export type ModuleItem = TypeAliasDecl | FunctionDecl | ProcedureDecl | Statement;
+
+// ===== Statements =====
+
+export type Statement =
+  | VarDeclStatement      // Имя: Тип [= Expr];  (no init => not emitted)
+  | AssignStatement       // LValue = Expr;
+  | LegacyVarDecl         // Перем X, Y;
+  | BreakStatement        // Прервать;
+  | ContinueStatement     // Продолжить;
+  | IfStatement
+  | WhileStatement
+  | ForStatement
+  | ForEachStatement
+  | ReturnStatement
+  | TryStatement
+  | CallStatement;
+
+export interface VarDeclStatement {
+  kind: "VarDeclStatement";
+  name: string;
+  type: TypeExpr | null;
+  init: Expr | null;
+  span: Span;
+}
+
+export interface AssignStatement {
+  kind: "AssignStatement";
+  target: LValue;
+  value: Expr;
+  span: Span;
+}
+
+export type LValue =
+  | NameExpression
+  | PropertyAccessExpression
+  | IndexAccessExpression;
+
+export interface LegacyVarDecl {
+  kind: "LegacyVarDecl";
+  names: string[];
+  span: Span;
+}
+
+export interface BreakStatement {
+  kind: "BreakStatement";
+  span: Span;
+}
+
+export interface ContinueStatement {
+  kind: "ContinueStatement";
+  span: Span;
+}
+
+export interface IfStatement {
+  kind: "IfStatement";
+  branches: IfBranch[];
+  elseBody: Statement[] | null;
+  span: Span;
+}
+
+export interface IfBranch {
+  condition: Expr;
+  body: Statement[];
+  span: Span;
+}
+
+export interface WhileStatement {
+  kind: "WhileStatement";
+  condition: Expr;
+  body: Statement[];
+  span: Span;
+}
+
+export interface ForStatement {
+  kind: "ForStatement";
+  variable: string;
+  from: Expr;
+  to: Expr;
+  body: Statement[];
+  span: Span;
+}
+
+export interface ForEachStatement {
+  kind: "ForEachStatement";
+  variable: string;
+  collection: Expr;
+  body: Statement[];
+  span: Span;
+}
+
+export interface ReturnStatement {
+  kind: "ReturnStatement";
+  value: Expr | null;
+  span: Span;
+}
+
+export interface TryStatement {
+  kind: "TryStatement";
+  tryBody: Statement[];
+  catchBody: Statement[];
+  span: Span;
+}
+
+export interface CallStatement {
+  kind: "CallStatement";
+  call: CallExpression;
+  span: Span;
+}
+
+// ===== Expressions =====
+
+export type Expr =
+  | NumberLiteral
+  | StringLiteral
+  | DateLiteral
+  | BooleanLiteral
+  | UndefinedLiteral
+  | NullLiteral
+  | NameExpression
+  | CallExpression
+  | PropertyAccessExpression
+  | IndexAccessExpression
+  | NewExpression
+  | UnaryExpression
+  | BinaryExpression
+  | TernaryExpression;
+
+export interface NumberLiteral {
+  kind: "NumberLiteral";
+  value: number;
+  raw: string;
+  span: Span;
+}
+
+export interface StringLiteral {
+  kind: "StringLiteral";
+  value: string;
+  raw: string;
+  span: Span;
+}
+
+export interface DateLiteral {
+  kind: "DateLiteral";
+  raw: string;
+  span: Span;
+}
+
+export interface BooleanLiteral {
+  kind: "BooleanLiteral";
+  value: boolean;
+  span: Span;
+}
+
+export interface UndefinedLiteral {
+  kind: "UndefinedLiteral";
+  span: Span;
+}
+
+export interface NullLiteral {
+  kind: "NullLiteral";
+  span: Span;
+}
+
+export interface NameExpression {
+  kind: "NameExpression";
+  name: string;
+  span: Span;
+}
+
+export interface CallExpression {
+  kind: "CallExpression";
+  callee: Expr;
+  args: Expr[];
+  span: Span;
+}
+
+export interface PropertyAccessExpression {
+  kind: "PropertyAccessExpression";
+  object: Expr;
+  property: string;
+  span: Span;
+}
+
+export interface IndexAccessExpression {
+  kind: "IndexAccessExpression";
+  object: Expr;
+  index: Expr;
+  span: Span;
+}
+
+export interface NewExpression {
+  kind: "NewExpression";
+  /** Qualified type name, e.g. "Массив", "Структура", "СправочникМенеджер.X" */
+  typeName: string[];
+  args: Expr[];
+  span: Span;
+}
+
+export type UnaryOperator = "+" | "-" | "Не";
+
+export interface UnaryExpression {
+  kind: "UnaryExpression";
+  operator: UnaryOperator;
+  operand: Expr;
+  span: Span;
+}
+
+export type BinaryOperator =
+  | "+" | "-" | "*" | "/" | "%"
+  | "=" | "<>" | "<" | "<=" | ">" | ">="
+  | "И" | "Или";
+
+export interface BinaryExpression {
+  kind: "BinaryExpression";
+  operator: BinaryOperator;
+  left: Expr;
+  right: Expr;
+  span: Span;
+}
+
+/** 1C ternary: ?(Condition, Then, Else) */
+export interface TernaryExpression {
+  kind: "TernaryExpression";
+  condition: Expr;
+  thenExpr: Expr;
+  elseExpr: Expr;
+  span: Span;
+}
+
+// ===== Module =====
+
+export interface SourceFile {
+  kind: "SourceFile";
+  file: string;
+  items: ModuleItem[];
+  span: Span;
+}

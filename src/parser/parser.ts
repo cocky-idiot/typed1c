@@ -1,0 +1,943 @@
+// Recursive descent parser for Typed BSL (.tsl), following spec v3 §3.
+
+import type * as A from "../ast/nodes.js";
+import type { Span } from "../ast/span.js";
+import { DiagnosticBag } from "../diagnostics.js";
+import type { Token } from "../lexer/token.js";
+import { lex } from "../lexer/lexer.js";
+
+export interface ParseResult {
+  file: A.SourceFile;
+  diagnostics: DiagnosticBag;
+}
+
+class Parser {
+  private pos = 0;
+
+  /**
+   * While parsing a 1C default parameter value, the first `=` is the default
+   * separator, so comparisons must not consume it.
+   */
+  private suppressComparison = false;
+
+  constructor(
+    private readonly tokens: Token[],
+    private readonly file: string,
+    private readonly diagnostics: DiagnosticBag,
+  ) {}
+
+  // ===== token helpers =====
+
+  private peek(offset = 0): Token {
+    return this.tokens[Math.min(this.pos + offset, this.tokens.length - 1)]!;
+  }
+
+  private atEof(): boolean {
+    return this.peek().type === "eof";
+  }
+
+  private cur(): Token {
+    return this.peek();
+  }
+
+  private isKeyword(word: string): boolean {
+    const t = this.cur();
+    return t.type === "keyword" && t.key === word.toLowerCase();
+  }
+
+  private eatKeyword(word: string): boolean {
+    if (this.isKeyword(word)) {
+      this.pos++;
+      return true;
+    }
+    return false;
+  }
+
+  private expectKeyword(word: string): Token {
+    const t = this.cur();
+    if (!this.eatKeyword(word)) {
+      this.fail(t, `Ожидалось ключевое слово "${word}"`);
+    }
+    return t;
+  }
+
+  private isPunct(text: string): boolean {
+    const t = this.cur();
+    return t.type === "punct" && t.lexeme === text;
+  }
+
+  /** Structural punctuation that lexes as an operator (`|`, `?`, `<`, `>`). */
+  private isToken(text: string): boolean {
+    const t = this.cur();
+    return t.lexeme === text && (t.type === "punct" || t.type === "operator");
+  }
+
+  private eatToken(text: string): boolean {
+    if (this.isToken(text)) {
+      this.pos++;
+      return true;
+    }
+    return false;
+  }
+
+  private eatPunct(text: string): boolean {
+    if (this.isPunct(text)) {
+      this.pos++;
+      return true;
+    }
+    return false;
+  }
+
+  private expectPunct(text: string): Token {
+    const t = this.cur();
+    if (!this.eatPunct(text)) this.fail(t, `Ожидался символ "${text}"`);
+    return t;
+  }
+
+  private isOperator(text: string): boolean {
+    const t = this.cur();
+    return t.type === "operator" && t.lexeme === text;
+  }
+
+  private eatOperator(text: string): boolean {
+    if (this.isOperator(text)) {
+      this.pos++;
+      return true;
+    }
+    return false;
+  }
+
+  private expectOperator(text: string): Token {
+    const t = this.cur();
+    if (!this.eatOperator(text)) this.fail(t, `Ожидался оператор "${text}"`);
+    return t;
+  }
+
+  private expectIdent(): Token {
+    const t = this.cur();
+    if (t.type !== "ident") this.fail(t, "Ожидался идентификатор");
+    this.pos++;
+    return t;
+  }
+
+  private fail(t: Token, message: string): never {
+    this.diagnostics.error(t.span, message, "E2001");
+    throw new ParseAbort();
+  }
+
+  private startOf(t: Token): Span {
+    return t.span;
+  }
+
+  private joinSpan(from: Span, to: Span): Span {
+    return { file: this.file, start: from.start, end: to.end };
+  }
+
+  // ===== module =====
+
+  parseModule(): A.SourceFile {
+    const startTok = this.cur();
+    const items: A.ModuleItem[] = [];
+    // Progress guard: every loop iteration must consume at least one token,
+    // otherwise error recovery would spin forever on malformed input.
+    let lastPos = -1;
+    while (!this.atEof()) {
+      if (this.pos === lastPos) this.pos++;
+      lastPos = this.pos;
+      if (this.atEof()) break;
+      try {
+        items.push(this.parseModuleItem());
+      } catch (e) {
+        if (e instanceof ParseAbort) {
+          this.recoverToModuleBoundary();
+        } else {
+          throw e;
+        }
+      }
+    }
+    const end = this.cur().span;
+    return {
+      kind: "SourceFile",
+      file: this.file,
+      items,
+      span: this.joinSpan(this.startOf(startTok), end),
+    };
+  }
+
+  private recoverToModuleBoundary(): void {
+    // Skip until we see a token that can start a module item or EOF.
+    while (!this.atEof()) {
+      const t = this.cur();
+      if (
+        t.type === "keyword" &&
+        ["функция", "процедура", "конецфункции", "конецпроцедуры", "тип"].includes(t.key)
+      ) {
+        return;
+      }
+      this.pos++;
+    }
+  }
+
+  private parseModuleItem(): A.ModuleItem {
+    if (this.isKeyword("тип")) return this.parseTypeAlias();
+    if (this.isKeyword("функция")) return this.parseFunction();
+    if (this.isKeyword("процедура")) return this.parseProcedure();
+    return this.parseStatement();
+  }
+
+  // ===== type aliases & types =====
+
+  private parseTypeAlias(): A.TypeAliasDecl {
+    const start = this.startOf(this.expectKeyword("тип"));
+    const name = this.expectIdent();
+    this.expectOperator("=");
+    const type = this.parseTypeExpr();
+    this.expectPunct(";");
+    return {
+      kind: "TypeAliasDecl",
+      name: name.lexeme,
+      type,
+      span: this.joinSpan(start, this.tokens[this.pos - 1]!.span),
+    };
+  }
+
+  private parseTypeExpr(): A.TypeExpr {
+    const first = this.parsePrimaryType();
+    if (!this.isToken("|")) return first;
+    const members: A.TypeExpr[] = [first];
+    while (this.eatToken("|")) {
+      members.push(this.parsePrimaryType());
+    }
+    return {
+      kind: "UnionType",
+      members,
+      span: this.joinSpan(first.span, members[members.length - 1]!.span),
+    };
+  }
+
+  private parsePrimaryType(): A.TypeExpr {
+    if (this.isStructKeyword()) {
+      return this.parseStructType();
+    }
+    if (this.eatPunct("(")) {
+      const inner = this.parseTypeExpr();
+      this.expectPunct(")");
+      return inner;
+    }
+    return this.parseNamedOrGenericType();
+  }
+
+  private isStructKeyword(): boolean {
+    const t = this.cur();
+    return t.type === "ident" && t.key === "структура" && this.peek(1).type === "operator" && this.peek(1).lexeme === "<";
+  }
+
+  private parseNamedOrGenericType(): A.TypeExpr {
+    const parts: string[] = [];
+    const startTok = this.cur().type === "ident" || this.cur().type === "keyword" ? this.cur() : null;
+    const first = this.cur();
+    if (first.type !== "ident" && !this.isTypeKeywordAsIdent()) {
+      this.fail(first, "Ожидалось имя типа");
+    }
+    parts.push(this.cur().lexeme);
+    this.pos++;
+    while (this.isPunct(".")) {
+      this.pos++;
+      parts.push(this.expectIdent().lexeme);
+    }
+    const named: A.NamedType = {
+      kind: "NamedType",
+      parts,
+      span: this.joinSpan(startTok!.span, this.tokens[this.pos - 1]!.span),
+    };
+    if (this.isOperator("<")) {
+      this.pos++;
+      const args: A.TypeExpr[] = [this.parseTypeExpr()];
+      while (this.eatPunct(",")) {
+        args.push(this.parseTypeExpr());
+      }
+      this.expectOperator(">");
+      return {
+        kind: "GenericType",
+        name: named,
+        args,
+        span: this.joinSpan(named.span, this.tokens[this.pos - 1]!.span),
+      };
+    }
+    return named;
+  }
+
+  /** Keywords like `Неопределено`, `Null`, `Тип`, `Истина` may appear as type names. */
+  private isTypeKeywordAsIdent(): boolean {
+    const t = this.cur();
+    if (t.type !== "keyword") return false;
+    return ["неопределено", "null", "тип", "строка", "число", "булево", "дата"].includes(t.key);
+  }
+
+  private parseStructType(): A.StructType {
+    const start = this.startOf(this.cur());
+    this.pos++; // `Структура`
+    this.expectOperator("<");
+    this.expectPunct("{");
+    const fields: A.StructFieldType[] = [];
+    if (!this.isPunct("}")) {
+      fields.push(this.parseStructField());
+      while (this.eatPunct(",")) {
+        if (this.isPunct("}")) break; // trailing comma
+        fields.push(this.parseStructField());
+      }
+    }
+    this.expectPunct("}");
+    this.expectOperator(">");
+    return {
+      kind: "StructType",
+      fields,
+      span: this.joinSpan(start, this.tokens[this.pos - 1]!.span),
+    };
+  }
+
+  private parseStructField(): A.StructFieldType {
+    const nameTok = this.cur();
+    if (nameTok.type !== "ident" && nameTok.type !== "keyword") {
+      this.fail(nameTok, "Ожидалось имя поля структуры");
+    }
+    this.pos++;
+    const optional = this.eatToken("?");
+    this.expectPunct(":");
+    const type = this.parseTypeExpr();
+    return {
+      name: nameTok.lexeme,
+      optional,
+      type,
+      span: this.joinSpan(nameTok.span, type.span),
+    };
+  }
+
+  // ===== routines =====
+
+  private parseFunction(): A.FunctionDecl {
+    const start = this.startOf(this.expectKeyword("функция"));
+    const nameTok = this.expectIdent();
+    const params = this.parseParamList();
+    let returnType: A.TypeExpr | null = null;
+    if (this.eatPunct(":")) {
+      returnType = this.parseTypeExpr();
+    }
+    const exportKw = this.eatKeyword("экспорт");
+    const body = this.parseStatementList(["конецфункции"]);
+    this.expectKeyword("конецфункции");
+    this.eatPunct(";");
+    return {
+      kind: "FunctionDecl",
+      name: nameTok.lexeme,
+      params,
+      returnType,
+      export: exportKw,
+      body,
+      span: this.joinSpan(start, this.tokens[this.pos - 1]!.span),
+    };
+  }
+
+  private parseProcedure(): A.ProcedureDecl {
+    const start = this.startOf(this.expectKeyword("процедура"));
+    const nameTok = this.expectIdent();
+    const params = this.parseParamList();
+    const exportKw = this.eatKeyword("экспорт");
+    const body = this.parseStatementList(["конецпроцедуры"]);
+    this.expectKeyword("конецпроцедуры");
+    this.eatPunct(";");
+    return {
+      kind: "ProcedureDecl",
+      name: nameTok.lexeme,
+      params,
+      export: exportKw,
+      body,
+      span: this.joinSpan(start, this.tokens[this.pos - 1]!.span),
+    };
+  }
+
+  private parseParamList(): A.Param[] {
+    this.expectPunct("(");
+    const params: A.Param[] = [];
+    if (!this.isPunct(")")) {
+      params.push(this.parseParam());
+      while (this.eatPunct(",")) {
+        params.push(this.parseParam());
+      }
+    }
+    this.expectPunct(")");
+    return params;
+  }
+
+  private parseParam(): A.Param {
+    const nameTok = this.expectIdent();
+    let type: A.TypeExpr | null = null;
+    if (this.eatPunct(":")) type = this.parseTypeExpr();
+    let defaultValue: A.Expr | null = null;
+    // 1C default parameter value: `Параметр = Значение` (also `Параметр = Неопределено`).
+    if (this.eatOperator("=")) {
+      this.suppressComparison = true;
+      defaultValue = this.parseExpr();
+      this.suppressComparison = false;
+    }
+    return {
+      name: nameTok.lexeme,
+      type,
+      defaultValue,
+      span: this.joinSpan(nameTok.span, this.tokens[this.pos - 1]!.span),
+    };
+  }
+
+  // ===== statements =====
+
+  private parseStatementList(terminators: string[]): A.Statement[] {
+    const out: A.Statement[] = [];
+    let lastPos = -1;
+    while (!this.atEof()) {
+      if (this.pos === lastPos) this.pos++;
+      lastPos = this.pos;
+      if (this.atEof()) break;
+      const t = this.cur();
+      if (t.type === "keyword" && terminators.includes(t.key)) break;
+      if (t.type === "keyword" && t.key === "конецфункции") break;
+      if (t.type === "keyword" && t.key === "конецпроцедуры") break;
+      try {
+        out.push(this.parseStatement());
+      } catch (e) {
+        if (e instanceof ParseAbort) {
+          this.skipStatement();
+        } else {
+          throw e;
+        }
+      }
+    }
+    return out;
+  }
+
+  private skipStatement(): void {
+    while (!this.atEof()) {
+      const t = this.cur();
+      if (t.type === "punct" && t.lexeme === ";") {
+        this.pos++;
+        return;
+      }
+      if (
+        t.type === "keyword" &&
+        ["конецфункции", "конецпроцедуры", "если", "пока", "для"].includes(t.key)
+      ) {
+        return;
+      }
+      this.pos++;
+    }
+  }
+
+  private parseStatement(): A.Statement {
+    if (this.isKeyword("перем")) return this.parseLegacyVarDecl();
+    if (this.isKeyword("прервать")) return this.parseSimpleControl("BreakStatement", "прервать");
+    if (this.isKeyword("продолжить")) return this.parseSimpleControl("ContinueStatement", "продолжить");
+    if (this.isKeyword("если")) return this.parseIf();
+    if (this.isKeyword("пока")) return this.parseWhile();
+    if (this.isKeyword("для")) return this.parseFor();
+    if (this.isKeyword("возврат")) return this.parseReturn();
+    if (this.isKeyword("попытка")) return this.parseTry();
+    return this.parseVarDeclOrAssignOrCall();
+  }
+
+  private parseSimpleControl(
+    kind: "BreakStatement" | "ContinueStatement",
+    word: string,
+  ): A.Statement {
+    const start = this.startOf(this.expectKeyword(word));
+    this.expectPunct(";");
+    return { kind, span: this.joinSpan(start, this.tokens[this.pos - 1]!.span) } as A.Statement;
+  }
+
+  private parseLegacyVarDecl(): A.LegacyVarDecl {
+    const start = this.startOf(this.expectKeyword("перем"));
+    const names = [this.expectIdent().lexeme];
+    while (this.eatPunct(",")) names.push(this.expectIdent().lexeme);
+    this.expectPunct(";");
+    return {
+      kind: "LegacyVarDecl",
+      names,
+      span: this.joinSpan(start, this.tokens[this.pos - 1]!.span),
+    };
+  }
+
+  private parseVarDeclOrAssignOrCall(): A.Statement {
+    const startTok = this.cur();
+
+    // Typed declaration: Ident ":" TypeExpr [ "=" Expr ] ";"
+    if (this.peek().type === "ident" && this.peek(1).type === "punct" && this.peek(1).lexeme === ":") {
+      const nameTok = this.expectIdent();
+      this.expectPunct(":");
+      const type = this.parseTypeExpr();
+      let init: A.Expr | null = null;
+      if (this.eatOperator("=")) init = this.parseExpr();
+      this.expectPunct(";");
+      return {
+        kind: "VarDeclStatement",
+        name: nameTok.lexeme,
+        type,
+        init,
+        span: this.joinSpan(startTok.span, this.tokens[this.pos - 1]!.span),
+      };
+    }
+
+    // Statement-level assignment: `LValue = Expr;`. We distinguish this from
+    // a comparison by attempting assignment first via backtracking: a line
+    // whose top-level `=` is not followed by a semicolon before EOF/`конец`
+    // is re-parsed as an expression statement.
+    if (this.looksLikeAssignment()) {
+      const target = this.parsePostfix();
+      if (!isLValue(target)) {
+        this.diagnostics.error(target.span, "Слева от '=' должно быть имя, свойство или индексация", "E2002");
+      }
+      this.expectOperator("=");
+      const value = this.parseExpr();
+      this.expectPunct(";");
+      return {
+        kind: "AssignStatement",
+        target: target as A.LValue,
+        value,
+        span: this.joinSpan(startTok.span, this.tokens[this.pos - 1]!.span),
+      };
+    }
+
+    const expr = this.parseExpr();
+    this.expectPunct(";");
+    if (expr.kind !== "CallExpression") {
+      this.diagnostics.error(expr.span, "Ожидался оператор вызова процедуры/функции", "E2003");
+    }
+    return {
+      kind: "CallStatement",
+      call: expr as A.CallExpression,
+      span: this.joinSpan(startTok.span, this.tokens[this.pos - 1]!.span),
+    };
+  }
+
+  /**
+   * Look ahead from the current token and decide whether the statement is an
+   * assignment: a lvalue followed by a top-level `=`. Parentheses/brackets are
+   * balanced; the scan stops at `;` or at a routine/block terminator.
+   */
+  private looksLikeAssignment(): boolean {
+    let depth = 0;
+    for (let i = this.pos; ; i++) {
+      const t = this.tokens[i];
+      if (!t || t.type === "eof") return false;
+      if (t.type === "punct") {
+        if (t.lexeme === "(" || t.lexeme === "[" || t.lexeme === "{") depth++;
+        else if (t.lexeme === ")" || t.lexeme === "]" || t.lexeme === "}") depth--;
+        else if (t.lexeme === ";" && depth === 0) return false;
+      }
+      if (t.type === "operator" && t.lexeme === "=" && depth === 0) {
+        const prev = this.tokens[i - 1];
+        if (!prev) return false;
+        return (
+          prev.type === "ident" ||
+          prev.type === "punct" && (prev.lexeme === "]" || prev.lexeme === ")")
+        );
+      }
+      if (
+        t.type === "keyword" &&
+        ["конецфункции", "конецпроцедуры", "конецесли", "конеццикла", "иначе", "тогда"].includes(t.key)
+      ) {
+        return false;
+      }
+    }
+  }
+
+  private parseIf(): A.IfStatement {
+    const start = this.startOf(this.expectKeyword("если"));
+    const branches: A.IfBranch[] = [];
+    const firstCond = this.parseExpr();
+    this.expectKeyword("тогда");
+    const firstBody = this.parseStatementList(["иначеесли", "иначе", "конецесли"]);
+    branches.push({
+      condition: firstCond,
+      body: firstBody,
+      span: this.joinSpan(firstCond.span, firstBody[firstBody.length - 1]?.span ?? firstCond.span),
+    });
+    while (this.isKeyword("иначеесли")) {
+      this.pos++;
+      const cond = this.parseExpr();
+      this.expectKeyword("тогда");
+      const body = this.parseStatementList(["иначеесли", "иначе", "конецесли"]);
+      branches.push({
+        condition: cond,
+        body,
+        span: this.joinSpan(cond.span, body[body.length - 1]?.span ?? cond.span),
+      });
+    }
+    let elseBody: A.Statement[] | null = null;
+    if (this.eatKeyword("иначе")) {
+      elseBody = this.parseStatementList(["конецесли"]);
+    }
+    this.expectKeyword("конецесли");
+    this.eatPunct(";");
+    return {
+      kind: "IfStatement",
+      branches,
+      elseBody,
+      span: this.joinSpan(start, this.tokens[this.pos - 1]!.span),
+    };
+  }
+
+  private parseWhile(): A.WhileStatement {
+    const start = this.startOf(this.expectKeyword("пока"));
+    const condition = this.parseExpr();
+    this.expectKeyword("цикл");
+    const body = this.parseStatementList(["конеццикла"]);
+    this.expectKeyword("конеццикла");
+    this.eatPunct(";");
+    return {
+      kind: "WhileStatement",
+      condition,
+      body,
+      span: this.joinSpan(start, this.tokens[this.pos - 1]!.span),
+    };
+  }
+
+  private parseFor(): A.ForStatement | A.ForEachStatement {
+    const start = this.startOf(this.expectKeyword("для"));
+    if (this.eatKeyword("каждого")) {
+      const variableTok = this.expectIdent();
+      this.expectKeyword("из");
+      const collection = this.parseExpr();
+      this.expectKeyword("цикл");
+      const body = this.parseStatementList(["конеццикла"]);
+      this.expectKeyword("конеццикла");
+      this.eatPunct(";");
+      return {
+        kind: "ForEachStatement",
+        variable: variableTok.lexeme,
+        collection,
+        body,
+        span: this.joinSpan(start, this.tokens[this.pos - 1]!.span),
+      };
+    }
+    const variableTok = this.cur();
+    if (variableTok.type !== "ident") {
+      this.fail(variableTok, "В цикле 'Для' допустима только простая переменная");
+    }
+    this.pos++;
+    this.expectOperator("=");
+    const from = this.parseExpr();
+    this.expectKeyword("по");
+    const to = this.parseExpr();
+    this.expectKeyword("цикл");
+    const body = this.parseStatementList(["конеццикла"]);
+    this.expectKeyword("конеццикла");
+    this.eatPunct(";");
+    return {
+      kind: "ForStatement",
+      variable: variableTok.lexeme,
+      from,
+      to,
+      body,
+      span: this.joinSpan(start, this.tokens[this.pos - 1]!.span),
+    };
+  }
+
+  private parseReturn(): A.ReturnStatement {
+    const start = this.startOf(this.expectKeyword("возврат"));
+    let value: A.Expr | null = null;
+    if (!this.isPunct(";")) value = this.parseExpr();
+    this.expectPunct(";");
+    return {
+      kind: "ReturnStatement",
+      value,
+      span: this.joinSpan(start, this.tokens[this.pos - 1]!.span),
+    };
+  }
+
+  private parseTry(): A.TryStatement {
+    const start = this.startOf(this.expectKeyword("попытка"));
+    const tryBody = this.parseStatementList(["исключение", "конецпопытки"]);
+    let catchBody: A.Statement[] = [];
+    if (this.eatKeyword("исключение")) {
+      catchBody = this.parseStatementList(["конецпопытки"]);
+    }
+    this.expectKeyword("конецпопытки");
+    this.eatPunct(";");
+    return {
+      kind: "TryStatement",
+      tryBody,
+      catchBody,
+      span: this.joinSpan(start, this.tokens[this.pos - 1]!.span),
+    };
+  }
+
+  // ===== expressions, precedence per §3 =====
+
+  private parseExpr(): A.Expr {
+    return this.parseOr();
+  }
+
+  private parseOr(): A.Expr {
+    let left = this.parseAnd();
+    while (this.isKeyword("или")) {
+      this.pos++;
+      const right = this.parseAnd();
+      left = bin("Или", left, right);
+    }
+    return left;
+  }
+
+  private parseAnd(): A.Expr {
+    let left = this.parseNot();
+    while (this.isKeyword("и")) {
+      this.pos++;
+      const right = this.parseNot();
+      left = bin("И", left, right);
+    }
+    return left;
+  }
+
+  private parseNot(): A.Expr {
+    if (this.isKeyword("не")) {
+      const start = this.cur().span;
+      this.pos++;
+      const operand = this.parseNot();
+      return { kind: "UnaryExpression", operator: "Не", operand, span: join(start, operand.span) };
+    }
+    return this.parseRel();
+  }
+
+  private parseRel(): A.Expr {
+    let left = this.parseAdd();
+    while (
+      !this.suppressComparison &&
+      (this.isOperator("=") ||
+        this.isOperator("<>") ||
+        this.isOperator("<") ||
+        this.isOperator("<=") ||
+        this.isOperator(">") ||
+        this.isOperator(">="))
+    ) {
+      const op = this.cur().lexeme as A.BinaryOperator;
+      this.pos++;
+      const right = this.parseAdd();
+      left = bin(op, left, right);
+    }
+    return left;
+  }
+
+  private parseAdd(): A.Expr {
+    let left = this.parseMul();
+    while (this.isOperator("+") || this.isOperator("-")) {
+      const op = this.cur().lexeme as A.BinaryOperator;
+      this.pos++;
+      const right = this.parseMul();
+      left = bin(op, left, right);
+    }
+    return left;
+  }
+
+  private parseMul(): A.Expr {
+    let left = this.parseUnary();
+    while (this.isOperator("*") || this.isOperator("/") || this.isOperator("%")) {
+      const op = this.cur().lexeme as A.BinaryOperator;
+      this.pos++;
+      const right = this.parseUnary();
+      left = bin(op, left, right);
+    }
+    return left;
+  }
+
+  private parseUnary(): A.Expr {
+    if (this.isOperator("+") || this.isOperator("-")) {
+      const opTok = this.cur();
+      this.pos++;
+      const operand = this.parseUnary();
+      return {
+        kind: "UnaryExpression",
+        operator: opTok.lexeme as A.UnaryOperator,
+        operand,
+        span: join(opTok.span, operand.span),
+      };
+    }
+    return this.parsePostfix();
+  }
+
+  private parsePostfix(): A.Expr {
+    let expr = this.parsePrimary();
+    for (;;) {
+      if (this.isPunct(".")) {
+        this.pos++;
+        const propTok = this.expectIdent();
+        expr = {
+          kind: "PropertyAccessExpression",
+          object: expr,
+          property: propTok.lexeme,
+          span: join(expr.span, propTok.span),
+        };
+        continue;
+      }
+      if (this.isPunct("[")) {
+        const open = this.cur().span;
+        this.pos++;
+        const index = this.parseExpr();
+        const close = this.expectPunct("]");
+        expr = { kind: "IndexAccessExpression", object: expr, index, span: join(expr.span, close.span) };
+        void open;
+        continue;
+      }
+      if (this.isPunct("(")) {
+        const args = this.parseArgList();
+        expr = {
+          kind: "CallExpression",
+          callee: expr,
+          args,
+          span: join(expr.span, this.tokens[this.pos - 1]!.span),
+        };
+        continue;
+      }
+      break;
+    }
+    return expr;
+  }
+
+  private parseArgList(): A.Expr[] {
+    this.expectPunct("(");
+    const args: A.Expr[] = [];
+    if (!this.isPunct(")")) {
+      args.push(this.parseExpr());
+      while (this.eatPunct(",")) args.push(this.parseExpr());
+    }
+    this.expectPunct(")");
+    return args;
+  }
+
+  private parsePrimary(): A.Expr {
+    const t = this.cur();
+
+    if (t.type === "number") {
+      this.pos++;
+      return { kind: "NumberLiteral", value: t.value as number, raw: t.lexeme, span: t.span };
+    }
+    if (t.type === "string") {
+      this.pos++;
+      return { kind: "StringLiteral", value: t.value as string, raw: t.lexeme, span: t.span };
+    }
+    if (t.type === "date") {
+      this.pos++;
+      return { kind: "DateLiteral", raw: t.lexeme, span: t.span };
+    }
+
+    if (this.isKeyword("новый")) return this.parseNew();
+    if (this.isKeyword("неопределено")) {
+      this.pos++;
+      return { kind: "UndefinedLiteral", span: t.span };
+    }
+    if (this.isKeyword("null")) {
+      this.pos++;
+      return { kind: "NullLiteral", span: t.span };
+    }
+    if (this.isKeyword("истина")) {
+      this.pos++;
+      return { kind: "BooleanLiteral", value: true, span: t.span };
+    }
+    if (this.isKeyword("ложь")) {
+      this.pos++;
+      return { kind: "BooleanLiteral", value: false, span: t.span };
+    }
+
+    // 1C ternary: ?( cond, then, else )
+    if (this.isOperator("?")) {
+      return this.parseTernary();
+    }
+
+    if (this.isPunct("(")) {
+      this.pos++;
+      const inner = this.parseExpr();
+      this.expectPunct(")");
+      return inner;
+    }
+
+    if (t.type === "ident") {
+      this.pos++;
+      if (t.lexeme.includes(".")) {
+        const parts = t.lexeme.split(".");
+        let expr: A.Expr = { kind: "NameExpression", name: parts[0]!, span: t.span };
+        for (let i = 1; i < parts.length; i++) {
+          expr = { kind: "PropertyAccessExpression", object: expr, property: parts[i]!, span: t.span };
+        }
+        return expr;
+      }
+      return { kind: "NameExpression", name: t.lexeme, span: t.span };
+    }
+
+    this.fail(t, "Ожидалось выражение");
+  }
+
+  private parseTernary(): A.TernaryExpression {
+    const start = this.cur().span;
+    this.pos++; // '?'
+    this.expectPunct("(");
+    const condition = this.parseExpr();
+    this.expectPunct(",");
+    const thenExpr = this.parseExpr();
+    this.expectPunct(",");
+    const elseExpr = this.parseExpr();
+    const close = this.expectPunct(")");
+    return {
+      kind: "TernaryExpression",
+      condition,
+      thenExpr,
+      elseExpr,
+      span: join(start, close.span),
+    };
+  }
+
+  private parseNew(): A.NewExpression {
+    const start = this.startOf(this.expectKeyword("новый"));
+    const typeName: string[] = [this.expectIdent().lexeme];
+    while (this.isPunct(".")) {
+      this.pos++;
+      typeName.push(this.expectIdent().lexeme);
+    }
+    let args: A.Expr[] = [];
+    if (this.isPunct("(")) args = this.parseArgList();
+    return {
+      kind: "NewExpression",
+      typeName,
+      args,
+      span: join(start, this.tokens[this.pos - 1]!.span),
+    };
+  }
+}
+
+class ParseAbort extends Error {}
+
+function join(a: Span, b: Span): Span {
+  return { file: a.file, start: a.start, end: b.end };
+}
+
+function bin(operator: A.BinaryOperator, left: A.Expr, right: A.Expr): A.BinaryExpression {
+  return { kind: "BinaryExpression", operator, left, right, span: join(left.span, right.span) };
+}
+
+function asLValue(e: A.Expr): A.LValue | null {
+  if (e.kind === "NameExpression") return e;
+  if (e.kind === "PropertyAccessExpression") return e;
+  if (e.kind === "IndexAccessExpression") return e;
+  return null;
+}
+
+function isLValue(e: A.Expr): e is A.LValue {
+  return asLValue(e) !== null;
+}
+
+export function parse(file: string, source: string): ParseResult {
+  const { tokens, diagnostics } = lex(file, source);
+  const parser = new Parser(tokens, file, diagnostics);
+  let fileNode: A.SourceFile;
+  try {
+    fileNode = parser.parseModule();
+  } catch {
+    fileNode = { kind: "SourceFile", file, items: [], span: { file, start: { line: 1, column: 1, offset: 0 }, end: { line: 1, column: 1, offset: 0 } } };
+  }
+  return { file: fileNode, diagnostics };
+}
