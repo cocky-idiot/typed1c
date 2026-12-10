@@ -63,3 +63,20 @@ test("hover on a variable inside a loop after narrowing by ТипЗнч", () => 
 КонецПроцедуры`;
   assert.equal(hoverAt(src, "Сообщить(Значение)", "Сообщить(".length), "Число");
 });
+
+test("hover on a struct property shows the field type, not the object type", () => {
+  const src = `Тип СтрокаЗаказа = Структура<{ Количество: Число, Скидка?: Число }>;
+Процедура P(С: СтрокаЗаказа)
+  X = С.Количество * С.Скидка;
+КонецПроцедуры`;
+  assert.equal(hoverAt(src, "Количество *", 0), "Число");
+  assert.equal(hoverAt(src, "Скидка;", 0), "Число | Неопределено");
+});
+
+test("hover on a platform property (Файл.ПолноеИмя) shows Строка", () => {
+  const src = `Процедура P()
+  Ф = Новый Файл("x");
+  N = Ф.ПолноеИмя;
+КонецПроцедуры`;
+  assert.equal(hoverAt(src, "ПолноеИмя", 0), "Строка");
+});

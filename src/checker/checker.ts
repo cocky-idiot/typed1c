@@ -419,8 +419,7 @@ export class Checker {
     }
   }
 
-  private elementOfType(t: T.Type): T.Type {
-    if (t.kind === "Generic") return t.args[0] ?? T.ANY;
+  private elementOfType(t: T.Type): T.Type {    if (t.kind === "Generic") return t.args[0] ?? T.ANY;
     if (t.kind === "Collection") return t.element ?? T.ANY;
     return T.ANY;
   }
@@ -788,6 +787,24 @@ export class Checker {
     return;
   }
 
+  /**
+   * Type of `obj.prop`, or `null` when the member is unknown. Struct fields
+   * and platform/built-in properties are supported.
+   */
+  private propertyTypeFor(objT: T.Type, prop: string): T.Type | null {
+    if (objT.kind === "Struct") {
+      const field = objT.fields.get(prop.toLowerCase());
+      if (!field) return null;
+      return field.optional ? T.union([field.type, T.UNDEFINED]) : field.type;
+    }
+    if (objT.kind === "Collection" || objT.kind === "Generic") {
+      const meth = methodsFor(objT).get(prop.toLowerCase());
+      if (meth && isPropertySig(meth)) return meth.returnType;
+      return null;
+    }
+    return null;
+  }
+
   private checkPropertyWrite(objT: T.Type, prop: string, valueType: T.Type, span: Span): void {
     if (objT.kind === "Struct") {
       const field = objT.fields.get(prop.toLowerCase());
@@ -894,19 +911,16 @@ export class Checker {
       }
       case "PropertyAccessExpression": {
         const objT = this.checkExpr(e.object);
-        if (objT.kind === "Struct") {
-          const field = objT.fields.get(e.property.toLowerCase());
-          if (!field) {
-            this.diagnostics.error(e.span, `Структура не содержит поля "${e.property}"`, "E3032");
-            return T.ANY;
-          }
-          return field.optional ? T.union([field.type, T.UNDEFINED]) : field.type;
+        const fieldType = this.propertyTypeFor(objT, e.property);
+        if (objT.kind === "Struct" && fieldType === null) {
+          this.diagnostics.error(e.span, `Структура не содержит поля "${e.property}"`, "E3032");
+          return T.ANY;
         }
-        if (objT.kind === "Collection" || objT.kind === "Generic") {
-          const meth = methodsFor(objT).get(e.property.toLowerCase());
-          if (meth && isPropertySig(meth)) return meth.returnType;
-        }
-        return T.ANY;
+        if (fieldType === null) return T.ANY;
+        // Record the property's own range so hover shows `Поле: Тип`, not the
+        // whole `Объект.Поле` expression with the object's type.
+        this.options.onType?.(propertySpan(e.span, e.property), fieldType);
+        return fieldType;
       }
       case "IndexAccessExpression": {
         const objT = this.checkExpr(e.object);
@@ -1256,6 +1270,12 @@ function bodyAlwaysReturns(body: A.Statement[]): boolean {
     }
   }
   return false;
+}
+
+/** Range of the property part of `Объект.Свойство` (last segment). */
+function propertySpan(span: Span, property: string): Span {
+  const start = { ...span.start, offset: span.end.offset - property.length, column: span.end.column - property.length };
+  return { file: span.file, start, end: span.end };
 }
 
 function addUndefined(t: T.Type): T.Type {
