@@ -197,6 +197,8 @@ export function typeText(te: A.TypeExpr): string {
         .join(", ")} }>`;
     case "UnionType":
       return te.members.map(typeText).join(" | ");
+    case "FuncType":
+      return `(${te.params.map(typeText).join(", ")}) => ${typeText(te.returnType)}`;
   }
 }
 

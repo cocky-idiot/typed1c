@@ -234,6 +234,13 @@ export class Checker {
         }
         return T.ANY;
       }
+      case "FuncType": {
+        return {
+          kind: "Function",
+          params: te.params.map((p) => this.resolveType(p)),
+          returnType: this.resolveType(te.returnType),
+        };
+      }
       case "StructType": {
         const fields = new Map<string, T.StructField>();
         for (const f of te.fields) {
@@ -1151,6 +1158,16 @@ export class Checker {
         }
         const routine = this.routines.get(e.name.toLowerCase());
         if (routine) {
+          // Процедура значения не возвращает: используем её в выражении нельзя
+          // (кроме случая, когда это callee вызова — это проверяет CallExpression).
+          if (!routine.isFunction && !this.isCalleeOfCall(e)) {
+            this.diagnostics.error(
+              e.span,
+              `"${e.name}" — процедура, а не функция: её нельзя использовать как значение`,
+              "E3082",
+            );
+            return T.ANY;
+          }
           const ret = this.ensureReturn(routine);
           if (ret) {
             return {
@@ -1171,10 +1188,29 @@ export class Checker {
         } finally {
           this.calleeStack.pop();
         }
+
         // Подсказки для лямбда-аргументов вычисляются по приёмнику вызова
         // до проверки аргументов (нужен тип коллекции).
         this.hintLambdaArgs(e, calleeT);
         const argTypes = e.args.map((a) => this.checkExpr(a));
+        // Вызов процедуры (её имя в callee): проверяем аргументы по сигнатуре.
+        if (e.callee.kind === "NameExpression") {
+          const proc = this.routines.get(e.callee.name.toLowerCase());
+          if (proc && !proc.isFunction) {
+            if (argTypes.length !== proc.params.length) {
+              this.diagnostics.error(
+                e.span,
+                `Ожидалось аргументов: ${proc.params.length}, передано: ${argTypes.length}`,
+                "E3050",
+              );
+            } else {
+              for (let i = 0; i < proc.params.length; i++) {
+                this.ensureAssignable(argTypes[i]!, proc.params[i]!, e.args[i]!.span, `аргумент ${i + 1}`);
+              }
+            }
+            return T.UNDEFINED;
+          }
+        }
 
         if (calleeT.kind === "Function") {
           if (calleeT.typeParams && calleeT.typeParams.length > 0) {

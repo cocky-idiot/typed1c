@@ -233,12 +233,67 @@ class Parser {
     if (this.isStructKeyword()) {
       return this.parseStructType();
     }
+    // Функциональный тип: `(А: Тип, Б: Тип) => Тип`.
+    if (this.isPunct("(") && this.looksLikeFuncType()) {
+      return this.parseFuncType();
+    }
     if (this.eatPunct("(")) {
       const inner = this.parseTypeExpr();
       this.expectPunct(")");
       return inner;
     }
     return this.parseNamedOrGenericType();
+  }
+
+  /**
+   * После `)` идёт `=>` — значит это тип функции, а не скобочная группа.
+   * Смотрим вперёд, балансируя скобки.
+   */
+  private looksLikeFuncType(): boolean {
+    let depth = 0;
+    for (let i = this.pos; i < this.tokens.length; i++) {
+      const t = this.tokens[i]!;
+      if (t.type === "eof") return false;
+      if (t.type === "punct") {
+        if (t.lexeme === "(") depth++;
+        else if (t.lexeme === ")") {
+          depth--;
+          if (depth === 0) {
+            const next = this.tokens[i + 1];
+            return next?.type === "operator" && next?.lexeme === "=>";
+          }
+        }
+      }
+    }
+    return false;
+  }
+
+  /** `(А: Тип, Б: Тип) => Тип` */
+  private parseFuncType(): A.FuncType {
+    const start = this.cur().span;
+    this.expectPunct("(");
+    const params: A.TypeExpr[] = [];
+    if (!this.isPunct(")")) {
+      params.push(this.parseFuncTypeParam());
+      while (this.eatPunct(",")) params.push(this.parseFuncTypeParam());
+    }
+    this.expectPunct(")");
+    this.expectOperator("=>");
+    const returnType = this.parseTypeExpr();
+    return {
+      kind: "FuncType",
+      params,
+      returnType,
+      span: this.joinSpan(start, returnType.span),
+    };
+  }
+
+  /** Параметр типа функции: `Имя: Тип`, `Тип` или пустой (`()`). */
+  private parseFuncTypeParam(): A.TypeExpr {
+    if (this.peek().type === "ident" && this.peek(1).type === "punct" && this.peek(1).lexeme === ":") {
+      this.pos += 2;
+    }
+    return this.parseTypeExpr();
   }
 
   private isStructKeyword(): boolean {

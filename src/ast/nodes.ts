@@ -6,7 +6,16 @@ export type TypeExpr =
   | NamedType
   | GenericType
   | StructType
+  | FuncType
   | UnionType;
+
+/** Тип функции в аннотации: `(А: Число, Б: Строка) => Булево`. */
+export interface FuncType {
+  kind: "FuncType";
+  params: TypeExpr[];
+  returnType: TypeExpr;
+  span: Span;
+}
 
 export interface NamedType {
   kind: "NamedType";
