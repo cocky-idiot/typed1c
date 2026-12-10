@@ -4,7 +4,9 @@
   "description": "TypeScript-like typed superset for the 1C:Enterprise language, compiling to valid .bsl",
   "type": "module",
   "bin": {
-    "tsl": "./dist/cli/main.js"
+    "tsl": "./dist/src/cli/main.js",
+    "tsl-decls": "./dist/src/cli/decls.js",
+    "tsl-project": "./dist/src/cli/project.js"
   },
   "main": "./dist/index.js",
   "scripts": {

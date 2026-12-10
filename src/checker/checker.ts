@@ -4,7 +4,8 @@ import type * as A from "../ast/nodes.js";
 import type { Span } from "../ast/span.js";
 import { DiagnosticBag } from "../diagnostics.js";
 import * as T from "../types/types.js";
-import { GLOBALS, methodsFor, resolveTypeName, collectionName } from "./platform.js";
+import { GLOBALS, methodsFor, resolveTypeName, collectionName, isPropertySig } from "./platform.js";
+import { newObjectType } from "./platform-objects.js";
 import {
   cloneState,
   makeState,
@@ -328,7 +329,9 @@ export class Checker {
           b.type = saved;
           const finalType = declared ? this.combineDeclared(declared, t) : t;
           if (declared) this.ensureAssignable(t, declared, stmt.init.span, `переменная "${stmt.name}"`);
-          b.type = finalType;
+          // For unannotated locals, the inferred (often more precise) type of
+          // the initializer is authoritative; annotations only validate.
+          b.type = declared ? declared : finalType;
           b.initialized = true;
           this.flow.vars.set(stmt.name.toLowerCase(), { type: finalType, assigned: true });
           return;
@@ -681,6 +684,11 @@ export class Checker {
         if (e.callee.kind === "PropertyAccessExpression") {
           const recvT = this.checkExpr(e.callee.object);
           const meth = methodsFor(recvT).get(e.callee.property.toLowerCase());
+          if (meth && isPropertySig(meth)) {
+            // A property accessed with a call: no arguments expected.
+            this.checkCallArgs([], argTypes, e.span);
+            return meth.returnType;
+          }
           if (meth) {
             if (meth.params) this.checkCallArgs(meth.params, argTypes, e.span);
             return meth.returnType;
@@ -705,7 +713,7 @@ export class Checker {
         }
         if (objT.kind === "Collection" || objT.kind === "Generic") {
           const meth = methodsFor(objT).get(e.property.toLowerCase());
-          if (meth) return meth.returnType;
+          if (meth && isPropertySig(meth)) return meth.returnType;
         }
         return T.ANY;
       }
@@ -734,6 +742,8 @@ export class Checker {
         if (typeName === "таблицазначений") {
           return { kind: "Collection", name: "ТаблицаЗначений" };
         }
+        const platformObj = newObjectType(e.typeName);
+        if (platformObj) return platformObj;
         if (typeName === "структура") {
           // `Новый Структура` is checked against a target struct only via
           // the annotation; here we accept any args (spec §5).

@@ -6,6 +6,7 @@ import * as T from "../types/types.js";
 import type { MethodSig } from "./platform-methods.js";
 export type { MethodSig } from "./platform-methods.js";
 import { builtinMethodsFor, SPECIAL_GLOBALS } from "./platform-methods.js";
+import { objectMethodsFor, objectKindOf, OBJECT_DEFS } from "./platform-objects.js";
 
 
 export interface BuiltinValue {
@@ -17,6 +18,15 @@ export interface BuiltinFunction {
   returnType: Type;
   params?: Type[];
   variadic?: boolean;
+}
+
+/**
+ * Whether a member is a property (accessed as `Obj.Свойство`) rather than a
+ * method: method signatures omit `params` when they take no arguments, while
+ * properties declare an explicit empty `params: []`.
+ */
+export function isPropertySig(sig: MethodSig | undefined): boolean {
+  return sig !== undefined && Array.isArray(sig.params) && sig.params.length === 0;
 }
 
 function collectionElement(t: Type): Type {
@@ -61,6 +71,12 @@ export function methodsFor(base: Type): Map<string, MethodSig> {
         returnType: f.optional ? T.union([f.type, T.UNDEFINED]) : f.type,
       });
     }
+  }
+  // Platform objects (Запрос, ТаблицаЗначений, ДеревоЗначений, Файл, ...).
+  const objKind = objectKindOf(base);
+  if (objKind) {
+    const objMethods = objectMethodsFor(objKind);
+    if (objMethods) return objMethods;
   }
   // `collectionName` returns a lowercased key; compare canonicalized names.
   const name = collectionName(base)?.toLowerCase() ?? "";
@@ -161,8 +177,12 @@ export function resolveTypeName(parts: string[]): Type {
       return { kind: "Collection", name: "ТаблицаЗначений" };
     case "структура":
       return { kind: "Collection", name: "Структура" };
-    default:
+    default: {
+      // Platform objects (Запрос, Файл, ТаблицаЗначений, ...) keep their kind.
+      const def = OBJECT_DEFS.get(head);
+      if (def) return { kind: "Collection", name: def.name };
       // Unknown qualified name (e.g. СправочникСсылка.X) — treat as Any for MVP.
       return T.ANY;
+    }
   }
 }

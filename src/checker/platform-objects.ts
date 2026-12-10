@@ -1,0 +1,199 @@
+// Declarations for 1C platform objects constructed via `Новый <Тип>(...)`
+// (Запрос, ТаблицаЗначений, ДеревоЗначений, ОписаниеТипов, Файл, ...).
+//
+// These objects are not collections with an element type; they carry a
+// "platform kind" so the checker can resolve their methods and properties.
+// Unknown kinds remain `Любой` in the caller.
+
+import type { Type } from "../types/types.js";
+import * as T from "../types/types.js";
+
+export interface MethodSig {
+  returnType: Type;
+  params?: Type[];
+  /** Accept any number/type of arguments (platform variadic). */
+  variadic?: boolean;
+}
+
+export interface ObjectDef {
+  /** Canonical Russian name as written by authors (`Запрос`). */
+  name: string;
+  methods: Map<string, MethodSig>;
+}
+
+const STR = T.STRING;
+const NUM = T.NUMBER;
+const BOOL = T.BOOLEAN;
+const DATE = T.DATE;
+const UNDEF = T.UNDEFINED;
+const ANY = T.ANY;
+
+/** Platform object receiver: a `Collection`/named type with own methods. */
+export function objectKindOf(t: Type): string | null {
+  if (t.kind === "Collection" || t.kind === "Generic") {
+    const n = t.name.toLowerCase();
+    if (OBJECT_DEFS.has(n)) return OBJECT_DEFS.get(n)!.name;
+  }
+  return null;
+}
+
+function m(entries: [string, MethodSig][]): Map<string, MethodSig> {
+  return new Map(entries.map(([k, v]) => [k.toLowerCase(), v]));
+}
+
+export const OBJECT_DEFS: Map<string, ObjectDef> = new Map(
+  (
+    [
+      [
+        "запрос",
+        {
+          name: "Запрос",
+          methods: m([
+            ["текст", { returnType: STR, params: [] }],
+            ["установитьпараметр", { returnType: UNDEF, params: [STR, ANY] }],
+            ["выполнить", { returnType: anyObj("РезультатЗапроса") }],
+            ["выполнитьпакет", { returnType: anyObj("РезультатЗапроса") }],
+            ["выполнитьпопакету", { returnType: anyObj("РезультатЗапроса") }],
+          ]),
+        },
+      ],
+      [
+        "таблицазначений",
+        {
+          name: "ТаблицаЗначений",
+          methods: m([
+            ["колонки", { returnType: anyObj("КоллекцияКолонок") }],
+            ["добавить", { returnType: anyObj("СтрокаТаблицыЗначений") }],
+            ["вставить", { returnType: anyObj("СтрокаТаблицыЗначений"), params: [NUM] }],
+            ["удалить", { returnType: UNDEF, params: [NUM] }],
+            ["очистить", { returnType: UNDEF }],
+            ["количество", { returnType: NUM }],
+            ["получить", { returnType: anyObj("СтрокаТаблицыЗначений"), params: [NUM] }],
+            ["найти", { returnType: anyObj("СтрокаТаблицыЗначений"), params: [ANY, STR, ANY] }],
+            ["найтистроки", { returnType: anyObj("Массив"), params: [ANY, STR] }],
+            ["выгрузить", { returnType: anyObj("Массив"), variadic: true }],
+            ["загрузить", { returnType: UNDEF, params: [anyObj("Массив")] }],
+            ["выгрузитьколонку", { returnType: anyObj("Массив"), params: [STR] }],
+            ["скопировать", { returnType: anyObj("ТаблицаЗначений") }],
+            ["индексы", { returnType: anyObj("ИндексКоллекции"), variadic: true }],
+          ]),
+        },
+      ],
+      [
+        "деревозначений",
+        {
+          name: "ДеревоЗначений",
+          methods: m([
+            ["строки", { returnType: anyObj("КоллекцияСтрокДерева") }],
+            ["колонки", { returnType: anyObj("КоллекцияКолонок") }],
+            ["количество", { returnType: NUM }],
+            ["найти", { returnType: anyObj("СтрокаДереваЗначений"), params: [ANY, STR, ANY] }],
+          ]),
+        },
+      ],
+      [
+        "описаниетипов",
+        {
+          name: "ОписаниеТипов",
+          methods: m([
+            ["типы", { returnType: anyObj("Массив") }],
+            ["квалификаторы", { returnType: anyObj("Массив") }],
+            ["привестизначение", { returnType: T.TYPE_REF, params: [ANY] }],
+            ["содержиттип", { returnType: BOOL, params: [T.TYPE_REF] }],
+            ["содержит", { returnType: BOOL, params: [ANY] }],
+          ]),
+        },
+      ],
+      [
+        "файл",
+        {
+          name: "Файл",
+          methods: m([
+            ["существует", { returnType: BOOL, params: [] }],
+            ["размер", { returnType: NUM, params: [] }],
+            ["полноеимя", { returnType: STR, params: [] }],
+            ["имя", { returnType: STR, params: [] }],
+            ["имябезрасширения", { returnType: STR, params: [] }],
+            ["расширение", { returnType: STR, params: [] }],
+            ["каталог", { returnType: STR, params: [] }],
+            ["получитьвремяизменения", { returnType: DATE, params: [] }],
+            ["создать", { returnType: UNDEF }],
+            ["удалить", { returnType: UNDEF }],
+            ["копировать", { returnType: UNDEF, params: [STR] }],
+            ["переместить", { returnType: UNDEF, params: [STR] }],
+            ["переименовать", { returnType: UNDEF, params: [STR] }],
+          ]),
+        },
+      ],
+      [
+        "результатзапроса",
+        {
+          name: "РезультатЗапроса",
+          methods: m([
+            ["выбрать", { returnType: anyObj("ВыборкаИзРезультатаЗапроса") }],
+            ["выгрузить", { returnType: anyObj("ТаблицаЗначений") }],
+            ["выгрузитьколонку", { returnType: anyObj("Массив"), params: [STR] }],
+            ["пустой", { returnType: BOOL }],
+          ]),
+        },
+      ],
+      [
+        "выборкаизрезультатазапроса",
+        {
+          name: "ВыборкаИзРезультатаЗапроса",
+          methods: m([
+            ["следующий", { returnType: BOOL }],
+            ["колонки", { returnType: anyObj("Массив") }],
+            ["количество", { returnType: NUM }],
+            ["найти", { returnType: ANY, params: [STR] }],
+            ["получить", { returnType: ANY, params: [NUM] }],
+            ["сбросить", { returnType: UNDEF }],
+          ]),
+        },
+      ],
+      [
+        "строкатаблицызначений",
+        {
+          name: "СтрокаТаблицыЗначений",
+          methods: m([
+            ["вставить", { returnType: UNDEF, variadic: true }],
+            ["получить", { returnType: ANY, params: [STR] }],
+            ["удалить", { returnType: UNDEF, params: [STR] }],
+            ["владелец", { returnType: ANY }],
+          ]),
+        },
+      ],
+      [
+        "дерево", // internal helper name
+        {
+          name: "Дерево",
+          methods: m([]),
+        },
+      ],
+    ] as [string, ObjectDef][]
+  ).map(([k, v]) => [k, v]),
+);
+
+function anyObj(name: string): Type {
+  return { kind: "Collection", name };
+}
+
+/** Concrete platform object type for `Новый <Объект>`. */
+export function objectType(name: string): Type {
+  return { kind: "Collection", name };
+}
+
+/** Methods for a platform object by canonical name. */
+export function objectMethodsFor(name: string): Map<string, MethodSig> | null {
+  const def = OBJECT_DEFS.get(name.toLowerCase());
+  return def ? def.methods : null;
+}
+
+/** `Новый <Имя>` result type. Unknown names remain `Любой` at the caller. */
+export function newObjectType(parts: string[]): Type | null {
+  const name = parts.join(".");
+  if (OBJECT_DEFS.has(name.toLowerCase())) {
+    return objectType(OBJECT_DEFS.get(name.toLowerCase())!.name);
+  }
+  return null;
+}
