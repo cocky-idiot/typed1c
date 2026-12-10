@@ -6,7 +6,8 @@
   "bin": {
     "tsl": "./dist/src/cli/main.js",
     "tsl-decls": "./dist/src/cli/decls.js",
-    "tsl-project": "./dist/src/cli/project.js"
+    "tsl-project": "./dist/src/cli/project.js",
+    "tsl-lsp": "./dist/src/cli/lsp.js"
   },
   "main": "./dist/index.js",
   "scripts": {
