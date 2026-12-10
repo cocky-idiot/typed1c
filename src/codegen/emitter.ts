@@ -261,13 +261,16 @@ class Emitter {
     const fm = this.functionalMethod(value);
     if (!fm) return false;
     const item = this.nextTempName();
-    const collection = this.emitExpr(fm.collection);
+    // Приёмник может быть цепочкой (`xs.map(...).reduce(...)`): если это тоже
+    // функциональный метод, сначала разворачиваем его во временную переменную.
+    const collection = this.emitCollectionOperand(fm.collection, depth);
     // Шаг может быть лямбдой: её тело подставляется прямо в развёртку.
     const lambda = fm.fn.kind === "ArrowFunctionExpression" ? fm.fn : null;
     const fnName = lambda ? "" : this.emitExpr(fm.fn);
 
     if (fm.method === "свернуть") {
       this.emitLine(`${target} = ${this.emitExpr(fm.init!)};`, sourceLine, depth);
+      // `target` уже инициализирован начальным значением.
       this.emitLine(`Для Каждого ${item} Из ${collection} Цикл`, null, depth);
       this.emitLine(`${target} = ${this.callStep(lambda, fnName, [target, item])};`, null, depth + 1);
       this.emitLine("КонецЦикла;", null, depth);
@@ -355,6 +358,20 @@ class Emitter {
       return `${this.emitExprWithRenames(e.object, renames)}[${this.emitExprWithRenames(e.index, renames)}]`;
     }
     return this.emitExpr(e);
+  }
+
+  /**
+   * Выражение-приёмник для `Для Каждого … Из`. Если это вложенный
+   * функциональный вызов (`xs.map(...)`), он разворачивается во временную
+   * переменную отдельным циклом до внешнего.
+   */
+  private emitCollectionOperand(expr: A.Expr, depth: number): string {
+    if (expr.kind !== "CallExpression" || !this.functionalMethod(expr)) {
+      return this.emitExpr(expr);
+    }
+    const tmp = this.nextTempName();
+    this.emitFunctionalAssignment(tmp, expr, 0, depth);
+    return tmp;
   }
 
   private nextTempName(): string {
