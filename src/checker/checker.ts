@@ -82,7 +82,21 @@ export class Checker {
         this.typeAliases.set(item.name.toLowerCase(), { decl: item, params: item.typeParams });
     }
     // Hoist routine signatures.
+    const seenRoutines = new Map<string, A.FunctionDecl | A.ProcedureDecl>();
     for (const item of file.items) {
+      if (item.kind === "FunctionDecl" || item.kind === "ProcedureDecl") {
+        const key = item.name.toLowerCase();
+        const prev = seenRoutines.get(key);
+        if (prev) {
+          this.diagnostics.error(
+            item.span,
+            `Повторное объявление "${item.name}" (уже объявлено как ${prev.kind === "FunctionDecl" ? "функция" : "процедура"} на строке ${prev.span.start.line})`,
+            "E3080",
+          );
+        } else {
+          seenRoutines.set(key, item);
+        }
+      }
       if (item.kind === "FunctionDecl") {
         this.routines.set(item.name.toLowerCase(), {
           name: item.name,
