@@ -115,7 +115,9 @@ class Parser {
 
   private expectIdent(): Token {
     const t = this.cur();
-    if (t.type !== "ident") this.fail(t, "Ожидался идентификатор");
+    // In expression/parameter positions, type keyword names (`Тип`, `Строка`,
+    // ...) may serve as ordinary identifiers (e.g. a parameter named `Тип`).
+    if (t.type !== "ident" && !this.isTypeKeywordAsIdent()) this.fail(t, "Ожидался идентификатор");
     this.pos++;
     return t;
   }
@@ -391,6 +393,9 @@ class Parser {
   }
 
   private parseParam(): A.Param {
+    // 1C by-value marker: `Знач Параметр`.
+    const byValue = this.isKeyword("знач");
+    if (byValue) this.pos++;
     const nameTok = this.expectIdent();
     let type: A.TypeExpr | null = null;
     if (this.eatPunct(":")) type = this.parseTypeExpr();
@@ -404,6 +409,7 @@ class Parser {
         name: nameTok.lexeme,
         type,
         typeParam: tname.lexeme,
+        byValue,
         defaultValue: null,
         span: this.joinSpan(nameTok.span, this.tokens[this.pos - 1]!.span),
       };
@@ -420,6 +426,7 @@ class Parser {
     return {
       name: nameTok.lexeme,
       type,
+      byValue,
       defaultValue,
       span: this.joinSpan(nameTok.span, this.tokens[this.pos - 1]!.span),
     };

@@ -70,6 +70,8 @@ export const KEYWORDS: ReadonlySet<string> = new Set(
     "и",
     "или",
     "не",
+    // by-value parameter marker
+    "знач",
   ].map((k) => k.toLowerCase()),
 );
 

@@ -65,6 +65,8 @@ export interface Param {
   type: TypeExpr | null;
   /** When set, the parameter is a type variable (`П: Тип = <T>`). */
   typeParam?: string | null;
+  /** 1C `Знач` parameter (passed by value). */
+  byValue?: boolean;
   defaultValue: Expr | null;
   span: Span;
 }
