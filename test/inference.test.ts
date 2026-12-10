@@ -93,7 +93,7 @@ test("inferred return flows through another bare function (transitively)", () =>
   assert.match(e[0]!, /"Y".*Число/);
 });
 
-test("mutual recursion does not hang and degrades to ЛЮБОЙ", () => {
+test("mutual recursion terminates and uses a Неопределено hypothesis", () => {
   const src = `
 Функция A()
   Возврат B();
@@ -104,8 +104,10 @@ test("mutual recursion does not hang and degrades to ЛЮБОЙ", () => {
 Процедура P()
   X: Число = A();
 КонецПроцедуры`;
-  // Any is assignable to Число, so no error; the important part is termination.
-  assert.deepEqual(errors(src), []);
+  // A пишет `Возврат B()`, и пока B считается, A — гипотеза `Неопределено`.
+  // Важно, что проверка завершается и не маскирует типы «Любым».
+  const e = errors(src);
+  assert.ok(e.some((m) => m.includes("Неопределено")), e.join(" | "));
 });
 
 test("explicit generic return substitutes the inferred argument", () => {
@@ -179,4 +181,25 @@ test("exhaustive function keeps its exact return type", () => {
   A: Число = Полная(Истина);
 КонецПроцедуры`;
   assert.deepEqual(errors(src), []);
+});
+
+test("тип возврата выводится, когда локальная переменная объявлена внутри цикла", () => {
+  const src = `Тип СтрокаЗаказа = Структура<{ Количество: Число, Цена: Число, Скидка?: Число }>;
+Тип Заказ = Массив<СтрокаЗаказа>;
+
+Функция СуммаЗаказа(Заказ: Заказ)
+	Итог = 0;
+	Для Каждого СтрокаЗаказа Из Заказ Цикл
+		Итог = Итог + СтрокаЗаказа.Количество * СтрокаЗаказа.Цена - (СтрокаЗаказа.Скидка ?? 0);
+	КонецЦикла;
+	Возврат Итог;
+КонецФункции
+
+Процедура P(Заказ: Заказ)
+	Плохо: Строка = СуммаЗаказа(Заказ);
+КонецПроцедуры`;
+  const e = errors(src);
+  assert.equal(e.length, 1, e.join(" | "));
+  assert.match(e[0]!, /Строка/);
+  assert.match(e[0]!, /Число/);
 });

@@ -66,6 +66,9 @@ export class Checker {
   ) {}
 
   checkModule(file: A.SourceFile): void {
+    this.scopes.length = 0;
+    this.routines.clear();
+    this.typeAliases.clear();
     this.pushScope();
     // Type aliases first.
     for (const item of file.items) {
@@ -249,17 +252,35 @@ export class Checker {
    */
   private ensureReturn(routine: RoutineInfo): T.Type | undefined {
     if (routine.returnType) return routine.returnType;
-    if (!routine.isFunction || !routine.decl || routine.inferring) return routine.returnType;
+    if (!routine.isFunction || !routine.decl) return routine.returnType;
+    // Взаимная рекурсия без аннотаций: пока тип одной функции вычисляется,
+    // другая получает гипотезу — функцию, завершающуюся без `Возврат`, то есть
+    // `Неопределено`. Это исключает зацикливание и не глушит проверки.
+    if (routine.inferring) return T.UNDEFINED;
+
+    // Пробный прогон тела над ЧИСТОЙ копией контекста: имена, псевдонимы и
+    // поток восстанавливаются после него. Область видимости не снимаем —
+    // withRouteScope сам закроет созданную им.
+    const aliasesSnapshot = new Map(this.typeAliases);
+    const flowSnapshot = this.flow;
+    const typeParamsSnapshot = this.typeParams;
+    const scopesBeforeRun = this.scopes.length;
+
     routine.inferring = true;
     let inferred: T.Type;
-    const savedTypeParams = this.typeParams;
     this.typeParams = this.makeTypeParamEnv(routine.typeParams);
     try {
       inferred = this.withRouteScope(routine, () => this.inferReturnType(routine.decl!.body));
     } finally {
-      this.typeParams = savedTypeParams;
+      this.typeParams = typeParamsSnapshot;
       routine.inferring = false;
+      // Снимаем только области, накопленные внутри прогона.
+      this.scopes.length = scopesBeforeRun;
+      this.typeAliases.clear();
+      for (const [k, v] of aliasesSnapshot) this.typeAliases.set(k, v);
+      this.flow = flowSnapshot;
     }
+
     routine.returnType = inferred;
     return inferred;
   }
@@ -270,31 +291,9 @@ export class Checker {
    */
   private withRouteScope<T>(routine: RoutineInfo, fn: () => T): T {
     this.pushScope();
-    // Тип-параметры routine-а видны в области и при инференсе возврата: без
-    // этого `Р: ИнлайнЧисло` (где `ИнлайнЧисло` — псевдоним типа) не резолвится.
-    if (routine.decl) {
-      for (const item of routine.decl.body) {
-        if (item.kind === "LocalTypeAlias") {
-          this.typeAliases.set(item.name.toLowerCase(), {
-            decl: {
-              kind: "TypeAliasDecl",
-              name: item.name,
-              typeParams: item.typeParams,
-              type: item.type,
-              span: item.span,
-            },
-            params: item.typeParams,
-          });
-        }
-        // Локальные объявления (`Р: ИнлайнЧисло = 0`) тоже видны: иначе
-        // `Возврат Р` не найдёт переменную при инференсе типа.
-        if (item.kind === "VarDeclStatement") {
-          this.declare(item.name, item.type ? this.resolveType(item.type) : T.ANY, true, item.span);
-        } else if (item.kind === "LegacyVarDecl") {
-          for (const n of item.names) this.declare(n, T.ANY, true, item.span);
-        }
-      }
-    }
+    // Имена, присвоенные в теле (неявная локальная декларация), видны при
+    // контекстно-независимом инференсе: `Возврат Р` должен найти `Р`.
+    if (routine.decl) this.declareAssignedNames(routine.decl.body);
     for (const p of routine.decl?.params ?? []) {
       const saved = routine.params[routine.decl?.params.indexOf(p) ?? -1] ?? T.ANY;
       this.declare(p.name, saved, true, p.span);
@@ -304,6 +303,43 @@ export class Checker {
     } finally {
       this.popScope();
     }
+  }
+
+  /**
+   * Declare (in the current scope) every name assigned anywhere in the body,
+   * for context-free return inference. Types start as `Любой`; the inference
+   * walk refines them via `checkExpr` only if it needs to, which is not the
+   * case for typed locals resolved from their annotations.
+   */
+  private declareAssignedNames(body: A.Statement[]): void {
+    const visit = (stmts: A.Statement[]): void => {
+      for (const s of stmts) {
+        if (s.kind === "VarDeclStatement") {
+          this.declare(s.name, s.type ? this.resolveType(s.type) : T.ANY, true, s.span);
+        } else if (s.kind === "LegacyVarDecl") {
+          for (const n of s.names) if (!this.lookup(n)) this.declare(n, T.ANY, true, s.span);
+        } else if (s.kind === "AssignStatement" && s.target.kind === "NameExpression") {
+          if (!this.lookup(s.target.name)) {
+            // Тип из второго прохода неизвестен; пробный прогон тела использует
+            // контекстно-независимый `inferExprType`, который обновит его.
+            this.declare(s.target.name, this.inferExprType(s.value), true, s.span);
+          }
+        } else if (s.kind === "IfStatement") {
+          for (const b of s.branches) visit(b.body);
+          if (s.elseBody) visit(s.elseBody);
+        } else if (s.kind === "TryStatement") {
+          visit(s.tryBody);
+          visit(s.catchBody);
+        } else if (
+          s.kind === "WhileStatement" ||
+          s.kind === "ForStatement" ||
+          s.kind === "ForEachStatement"
+        ) {
+          visit(s.body);
+        }
+      }
+    };
+    visit(body);
   }
 
   /**
@@ -865,7 +901,7 @@ export class Checker {
     if (target.kind === "NameExpression") {
       const b = this.lookup(target.name);
       if (!b) {
-        this.declare(target.name, valueType, true, target.span);
+            this.declare(target.name, valueType, true, target.span);
         // Observe the freshly declared variable so hover works on the LHS.
         this.options.onType?.(target.span, valueType);
       } else {
