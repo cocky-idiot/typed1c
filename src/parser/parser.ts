@@ -869,6 +869,13 @@ class Parser {
       return { kind: "NameExpression", name: t.lexeme, span: t.span };
     }
 
+    // Type names like `Тип("Строка")` and built-in values such as
+    // `Число`, `Строка`, `Булево` are keywords in 1C but are valid callees.
+    if (this.isTypeKeywordAsIdent()) {
+      this.pos++;
+      return { kind: "NameExpression", name: t.lexeme, span: t.span };
+    }
+
     this.fail(t, "Ожидалось выражение");
   }
 

@@ -112,10 +112,10 @@ test("narrowing by <> Неопределено allows safe use", () => {
   assert.equal(d.items.filter((x) => x.severity === "error" && x.code.startsWith("E1")).length, 0);
 });
 
-test("implicit any: warning by default, error in strict", () => {
+test("use before assignment: warning by default, error in strict", () => {
   const src = "Процедура P()\n  X: Число;\n  Сообщить(X);\nКонецПроцедуры";
-  assert.ok(warnings(src).some((m) => m.includes("до первой записи")));
-  assert.ok(errors(src, true).some((m) => m.includes("до первой записи")));
+  assert.ok(warnings(src).some((m) => m.includes("до присваивания")));
+  assert.ok(errors(src, true).some((m) => m.includes("до присваивания")));
 });
 
 test("strict flags missing return", () => {

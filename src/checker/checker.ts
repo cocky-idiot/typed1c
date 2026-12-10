@@ -5,6 +5,12 @@ import type { Span } from "../ast/span.js";
 import { DiagnosticBag } from "../diagnostics.js";
 import * as T from "../types/types.js";
 import { GLOBALS, methodsFor, resolveTypeName, collectionName } from "./platform.js";
+import {
+  cloneState,
+  makeState,
+  mergeStates,
+  type FlowState,
+} from "./flow.js";
 
 interface Binding {
   name: string;
@@ -213,6 +219,9 @@ export class Checker {
           : T.ANY
         : T.UNDEFINED;
     this.currentIsFunction = decl.kind === "FunctionDecl";
+    this.flow = makeState();
+    this.loopStack.length = 0;
+    this.loopDepth = 0;
 
     for (const p of decl.params) {
       const ptype = p.type ? this.resolveType(p.type) : this.implicitAny(p.span, p.name);
@@ -221,6 +230,7 @@ export class Checker {
         this.ensureAssignable(dt, ptype, p.defaultValue.span, `значение по умолчанию параметра "${p.name}"`);
       }
       this.declare(p.name, ptype, true, p.span);
+      this.flow.vars.set(p.name.toLowerCase(), { type: ptype, assigned: true });
     }
 
     this.checkBody(decl.body);
@@ -231,26 +241,14 @@ export class Checker {
     this.popScope();
   }
 
-  private checkBody(body: A.Statement[]): void {
-    for (const s of body) this.checkStatement(s);
-  }
-
-  // ===== statements =====
 
   private checkStatement(stmt: A.Statement): void {
     switch (stmt.kind) {
       case "VarDeclStatement": {
         const declared = stmt.type ? this.resolveType(stmt.type) : null;
         if (stmt.init) {
-          // Declare first with the annotated/unknown type so self-references
-          // and method calls inside the initializer see a binding; typed
-          // `Массив<T>` annotations are refined by the initializer type when
-          // the initializer is an unparameterized collection.
           const provisional = declared ?? T.ANY;
           this.declare(stmt.name, provisional, false, stmt.span);
-          // The initializer may refer to the variable itself (e.g. recursion is
-          // unusual, but method calls on the collection require element info).
-          // Evaluate the initializer into a temporary binding.
           const b = this.lookup(stmt.name)!;
           const saved = b.type;
           if (declared) b.type = declared;
@@ -260,53 +258,63 @@ export class Checker {
           if (declared) this.ensureAssignable(t, declared, stmt.init.span, `переменная "${stmt.name}"`);
           b.type = finalType;
           b.initialized = true;
+          this.flow.vars.set(stmt.name.toLowerCase(), { type: finalType, assigned: true });
           return;
-        } else {
-          if (!declared) {
-            this.declare(stmt.name, this.implicitAny(stmt.span, stmt.name), false, stmt.span);
-          } else {
-            this.declare(stmt.name, declared, false, stmt.span);
-          }
         }
+        const declType = declared ?? this.implicitAny(stmt.span, stmt.name);
+        this.declare(stmt.name, declType, false, stmt.span);
+        this.flow.vars.set(stmt.name.toLowerCase(), { type: declType, assigned: false });
         return;
       }
       case "AssignStatement": {
         const valueType = this.checkExpr(stmt.value);
         this.checkAssignmentTarget(stmt.target, valueType);
+        if (stmt.target.kind === "NameExpression") {
+          const key = stmt.target.name.toLowerCase();
+          const b = this.lookup(stmt.target.name)!;
+          this.flow.vars.set(key, { type: b.type, assigned: true });
+        }
         return;
       }
       case "LegacyVarDecl": {
-        for (const n of stmt.names) this.declare(n, T.ANY, true, stmt.span);
+        for (const n of stmt.names) {
+          this.declare(n, T.ANY, true, stmt.span);
+          this.flow.vars.set(n.toLowerCase(), { type: T.ANY, assigned: true });
+        }
         return;
       }
       case "BreakStatement":
       case "ContinueStatement":
-        // Loop-context validation is done in checkStatementList via a stack.
         if (this.loopDepth === 0) {
           this.diagnostics.error(stmt.span, "Оператор допустим только внутри цикла", "E3020");
         }
+        this.flow.reachable = false;
         return;
       case "IfStatement": {
-        // Broader branch first: evaluate and narrow the condition, then check
-        // both bodies in narrowed environments (true branch and else).
-        for (const branch of stmt.branches) {
-          const narrowed = this.narrowEnvironment(branch.condition);
-          this.checkExpr(branch.condition);
-          this.withEnvironment(narrowed, () => this.checkBody(branch.body));
-        }
-        if (stmt.elseBody) {
-          const elseEnv = new Map<string, T.Type>();
-          // Negation of the first condition narrows the else branch.
-          this.narrowInto(stmt.branches[0]!.condition, elseEnv, true);
-          this.withEnvironment(elseEnv, () => this.checkBody(stmt.elseBody!));
-        }
+        this.checkIf(stmt);
         return;
       }
       case "WhileStatement": {
-        this.checkExpr(stmt.condition);
+        const condType = this.checkExpr(stmt.condition);
+        this.ensureAssignable(condType, T.BOOLEAN, stmt.condition.span, "условие цикла");
+        const entry = cloneState(this.flow);
+        const bodyNarrow = this.narrowState(stmt.condition, false);
+        // Flow after the loop: either zero iterations (entry state) or one
+        // full iteration. Variables assigned only inside the body are not
+        // definitely assigned after the loop, which matches 1C semantics.
+        const bodyEntry = cloneState(bodyNarrow);
+        const saved = this.flow;
+        this.flow = bodyNarrow;
         this.loopDepth++;
+        this.loopStack.push({ canBreak: true, canContinue: true });
         this.checkBody(stmt.body);
+        this.loopStack.pop();
         this.loopDepth--;
+        const afterIter = this.flow.reachable ? this.flow : bodyEntry;
+        this.flow = saved;
+        const mergedWhile = mergeStates(entry, afterIter, T.union);
+        mergedWhile.reachable = true;
+        this.flow = mergedWhile;
         return;
       }
       case "ForStatement": {
@@ -316,10 +324,17 @@ export class Checker {
         this.ensureNumeric(toT, stmt.to.span, "конец цикла");
         this.pushScope();
         this.declare(stmt.variable, T.NUMBER, true, stmt.span);
+        const entry = cloneState(this.flow);
+        const bodyEntry = cloneState(this.flow);
         this.loopDepth++;
+        this.loopStack.push({ canBreak: true, canContinue: true });
         this.checkBody(stmt.body);
+        this.loopStack.pop();
         this.loopDepth--;
         this.popScope();
+        const afterIter = this.flow.reachable ? this.flow : bodyEntry;
+        this.flow = mergeStates(entry, afterIter, T.union);
+        this.flow.reachable = true;
         return;
       }
       case "ForEachStatement": {
@@ -327,27 +342,45 @@ export class Checker {
         const elem = this.elementType(collT);
         this.pushScope();
         this.declare(stmt.variable, elem, true, stmt.span);
+        const entry = cloneState(this.flow);
+        const bodyEntry = cloneState(this.flow);
         this.loopDepth++;
-        // A break/continue inside a loop is legal; continue past the not-found
-        // path is outside this loop's reachability.
+        this.loopStack.push({ canBreak: true, canContinue: true });
         this.checkBody(stmt.body);
+        this.loopStack.pop();
         this.loopDepth--;
         this.popScope();
+        const afterIter = this.flow.reachable ? this.flow : bodyEntry;
+        this.flow = mergeStates(entry, afterIter, T.union);
+        this.flow.reachable = true;
         return;
       }
       case "ReturnStatement": {
         if (!this.currentIsFunction) {
           if (stmt.value) this.diagnostics.error(stmt.span, "Процедура не может возвращать значение", "E3021");
+          this.flow.reachable = false;
           return;
         }
         const t = stmt.value ? this.checkExpr(stmt.value) : T.UNDEFINED;
         this.ensureAssignable(t, this.currentReturnType, stmt.span, "возвращаемое значение");
+        this.flow.reachable = false;
         return;
       }
-      case "TryStatement":
-        this.checkBody(stmt.tryBody);
-        this.checkBody(stmt.catchBody);
+      case "TryStatement": {
+        const entry = cloneState(this.flow);
+        this.withFlow(cloneState(entry), () => this.checkBody(stmt.tryBody));
+        const afterTry = this.flow;
+        this.withFlow(entry, () => this.checkBody(stmt.catchBody));
+        const afterCatch = this.flow;
+        // Merge: try may complete or throw into catch; both paths continue.
+        const merged = mergeStates(
+          { ...afterTry, reachable: true },
+          { ...afterCatch, reachable: true },
+          T.union,
+        );
+        this.flow = merged;
         return;
+      }
       case "CallStatement":
         this.checkExpr(stmt.call);
         return;
@@ -355,6 +388,112 @@ export class Checker {
   }
 
   private loopDepth = 0;
+  private flow: FlowState = makeState();
+  /** Loop stack: body-exit kinds relevant for flow merging. */
+  private readonly loopStack: { canBreak: boolean; canContinue: boolean }[] = [];
+
+  private checkBody(body: A.Statement[]): void {
+    let reportedUnreachable = false;
+    for (const s of body) {
+      if (!this.flow.reachable) {
+        if (!reportedUnreachable) {
+          this.diagnostics.warning(s.span, "Недостижимый код", "W3060");
+          reportedUnreachable = true;
+        }
+        continue;
+      }
+      this.checkStatement(s);
+    }
+  }
+
+  private checkIf(stmt: A.IfStatement): void {
+    interface BranchResult {
+      state: FlowState;
+      exits: boolean;
+      /** Name of the `Иначе` fall-through state (used for merge). */
+      fall: boolean;
+    }
+    const results: BranchResult[] = [];
+    let running = cloneState(this.flow);
+    let elseResult: FlowState | null = null;
+
+    for (let i = 0; i < stmt.branches.length; i++) {
+      const branch = stmt.branches[i]!;
+      const condState = this.narrowStateFrom(running, branch.condition, false);
+      this.withFlow(condState, () => this.checkExpr(branch.condition));
+
+      const saved = this.flow;
+      const bodyState = this.narrowStateFrom(running, branch.condition, false);
+      this.flow = bodyState;
+      const entry = cloneState(bodyState);
+      this.checkBody(branch.body);
+      if (this.flow.reachable) results.push({ state: this.flow, exits: false, fall: true });
+      else results.push({ state: entry, exits: true, fall: true });
+      this.flow = saved;
+
+      // The continuation of the `ИначеЕсли` chain is the cumulative
+      // conjunction of the negations of all preceding conditions. Apply each
+      // next condition's narrowing on top of the already-narrowed state.
+      running = this.narrowStateFrom(running, branch.condition, true);
+    }
+
+    if (stmt.elseBody) {
+      const saved = this.flow;
+      this.flow = cloneState(running);
+      this.checkBody(stmt.elseBody);
+      elseResult = this.flow.reachable ? this.flow : null;
+      this.flow = saved;
+    } else {
+      elseResult = running;
+    }
+
+    const falling = results.filter((r) => !r.exits).map((r) => r.state);
+    if (elseResult) falling.push(elseResult);
+
+    if (falling.length === 0) {
+      this.flow = { vars: new Map(), reachable: false };
+      return;
+    }
+    let merged = cloneState(falling[0]!);
+    for (let i = 1; i < falling.length; i++) {
+      merged = mergeStates(merged, falling[i]!, T.union);
+    }
+    merged.reachable = true;
+    this.flow = merged;
+  }
+
+  /** Narrow from an explicit base state (used for `ИначеЕсли` chains). */
+  private narrowStateFrom(base: FlowState, cond: A.Expr, negate: boolean): FlowState {
+    const saved = this.flow;
+    this.flow = cloneState(base);
+    const result = this.narrowState(cond, negate);
+    this.flow = saved;
+    return result;
+  }  /** Build a narrowed state from a condition evaluated in the current state. */
+  private narrowState(cond: A.Expr, negate: boolean): FlowState {
+    const state = cloneState(this.flow);
+    const env = new Map<string, T.Type>();
+    // Narrow against the flow-narrowed type (not the declared type) so that
+    // `ИначеЕсли` chains accumulate.
+    const narrowedTypes = new Map<string, T.Type>();
+    for (const [k, v] of state.vars) narrowedTypes.set(k, v.type);
+    this.narrowInto(cond, env, negate, narrowedTypes);
+    for (const [k, t] of env) {
+      const v = state.vars.get(k);
+      if (v) state.vars.set(k, { type: t, assigned: v.assigned });
+    }
+    return state;
+  }
+
+  private withFlow(state: FlowState, fn: () => void): void {
+    const saved = this.flow;
+    this.flow = state;
+    try {
+      fn();
+    } finally {
+      this.flow = saved;
+    }
+  }
 
   private withEnvironment(env: Map<string, T.Type>, fn: () => void): void {
     this.pushScope();
@@ -368,10 +507,15 @@ export class Checker {
       const b = this.lookup(target.name);
       if (!b) {
         this.declare(target.name, valueType, true, target.span);
-        return;
+      } else {
+        this.ensureAssignable(valueType, b.type, target.span, `переменная "${target.name}"`);
       }
-      this.ensureAssignable(valueType, b.type, target.span, `переменная "${target.name}"`);
-      b.initialized = true;
+      // Definite-assignment is tracked in the flow state, not the scope
+      // binding: `b.initialized` must stay false for locals declared without an
+      // initializer, otherwise the read-before-assign check is defeated.
+      const key = target.name.toLowerCase();
+      const prev = this.flow.vars.get(key);
+      this.flow.vars.set(key, { type: prev?.type ?? b?.type ?? valueType, assigned: true });
       return;
     }
     if (target.kind === "PropertyAccessExpression") {
@@ -417,14 +561,16 @@ export class Checker {
       case "NameExpression": {
         const b = this.lookup(e.name);
         if (b) {
-          if (!b.initialized) {
+          const flowVar = this.flow.vars.get(e.name.toLowerCase());
+          if (!b.initialized && !(flowVar?.assigned)) {
             if (this.options.strict) {
-              this.diagnostics.error(e.span, `Переменная "${e.name}" используется до первой записи`, "E3040");
+              this.diagnostics.error(e.span, `Переменная "${e.name}" используется до присваивания`, "E3040");
             } else {
-              this.diagnostics.warning(e.span, `Переменная "${e.name}" используется до первой записи`, "W3040");
+              this.diagnostics.warning(e.span, `Переменная "${e.name}" используется до присваивания`, "W3040");
             }
           }
-          return b.type;
+          // Use the flow-narrowed type when available.
+          return flowVar?.type ?? b.type;
         }
         const g = GLOBALS.get(e.name.toLowerCase());
         if (g) {
@@ -587,55 +733,75 @@ export class Checker {
     return env;
   }
 
-  private narrowInto(cond: A.Expr, env: Map<string, T.Type>, negate = false): void {
+  private narrowInto(
+    cond: A.Expr,
+    env: Map<string, T.Type>,
+    negate = false,
+    narrowed?: Map<string, T.Type>,
+  ): void {
+    const baseType = (name: string): T.Type | undefined => {
+      const narrowedType = narrowed?.get(name.toLowerCase());
+      if (narrowedType) return narrowedType;
+      return this.lookup(name)?.type;
+    };
     if (cond.kind === "BinaryExpression" && (cond.operator === "И" || cond.operator === "Или")) {
       // For `И` in a true branch, narrow both sides; for `Или`, stop.
       if ((cond.operator === "И" && !negate) || (cond.operator === "Или" && negate)) {
-        this.narrowInto(cond.left, env, negate);
-        this.narrowInto(cond.right, env, negate);
+        this.narrowInto(cond.left, env, negate, narrowed);
+        this.narrowInto(cond.right, env, negate, narrowed);
       }
       return;
     }
     if (cond.kind === "UnaryExpression" && cond.operator === "Не") {
-      this.narrowInto(cond.operand, env, !negate);
+      this.narrowInto(cond.operand, env, !negate, narrowed);
       return;
     }
     // x <> Неопределено / x = Неопределено
-    if (cond.kind === "BinaryExpression" && (cond.operator === "=" || cond.operator === "<>")) {
-      const target = cond.left.kind === "NameExpression" ? cond.left : cond.right.kind === "NameExpression" ? cond.right : null;
-      const other = cond.left.kind === "NameExpression" ? cond.right : cond.right.kind === "NameExpression" ? cond.left : null;
-      if (target && other && other.kind === "UndefinedLiteral") {
-        const nonUndef = cond.operator === "=" ? negate : !negate;
-        const b = this.lookup(target.name);
-        if (b && nonUndef) {
-          env.set(target.name.toLowerCase(), removeUndefined(b.type));
+      if (cond.kind === "BinaryExpression" && (cond.operator === "=" || cond.operator === "<>")) {
+        const target = cond.left.kind === "NameExpression" ? cond.left : cond.right.kind === "NameExpression" ? cond.right : null;
+        const other = cond.left.kind === "NameExpression" ? cond.right : cond.right.kind === "NameExpression" ? cond.left : null;
+        if (target && other && other.kind === "UndefinedLiteral") {
+          const nonUndef = cond.operator === "=" ? negate : !negate;
+          const bt = baseType(target.name);
+          if (bt !== undefined) {
+            env.set(
+              target.name.toLowerCase(),
+              nonUndef ? removeUndefined(bt) : addUndefined(bt),
+            );
+          }
+          return;
         }
-        return;
+        // ТипЗнч(x) = Тип("Строка")
+        const lhs = cond.left;
+        const rhs = cond.right;
+        if (
+          lhs.kind === "CallExpression" &&
+          lhs.callee.kind === "NameExpression" &&
+          lhs.callee.name.toLowerCase() === "типзнч" &&
+          lhs.args.length === 1 &&
+          lhs.args[0]!.kind === "NameExpression" &&
+          rhs.kind === "CallExpression" &&
+          rhs.callee.kind === "NameExpression" &&
+          rhs.callee.name.toLowerCase() === "тип" &&
+          rhs.args.length === 1 &&
+          rhs.args[0]!.kind === "StringLiteral"
+        ) {
+          const typeName = rhs.args[0]!.value;
+          const name = lhs.args[0]!.name;
+          const t = typeFromTypeName(typeName);
+          const bt = baseType(name);
+          if (t && bt !== undefined) {
+            const narrowedType = narrowToType(bt, t);
+            if (!negate) {
+              env.set(name.toLowerCase(), narrowedType);
+            } else {
+              // Negation: keep only the union members that are not the target.
+              env.set(name.toLowerCase(), excludeType(bt, t));
+            }
+          }
+          return;
+        }
       }
-    }
-    // ТипЗнч(x) = Тип("Строка")
-    if (cond.kind === "BinaryExpression" && cond.operator === "=") {
-      const lhs = cond.left;
-      const rhs = cond.right;
-      if (
-        lhs.kind === "CallExpression" &&
-        lhs.callee.kind === "NameExpression" &&
-        lhs.callee.name.toLowerCase() === "типзнч" &&
-        lhs.args.length === 1 &&
-        lhs.args[0]!.kind === "NameExpression" &&
-        rhs.kind === "CallExpression" &&
-        rhs.callee.kind === "NameExpression" &&
-        rhs.callee.name.toLowerCase() === "тип" &&
-        rhs.args.length === 1 &&
-        rhs.args[0]!.kind === "StringLiteral"
-      ) {
-        const typeName = rhs.args[0]!.value;
-        const name = lhs.args[0]!.name;
-        const t = typeFromTypeName(typeName);
-        if (t && !negate) env.set(name.toLowerCase(), t);
-        return;
-      }
-    }
     // ЗначениеЗаполнено(x)
     if (
       cond.kind === "CallExpression" &&
@@ -646,8 +812,8 @@ export class Checker {
       !negate
     ) {
       const name = cond.args[0]!.name;
-      const b = this.lookup(name);
-      if (b) env.set(name.toLowerCase(), narrowFilled(b.type));
+      const bt = baseType(name);
+      if (bt !== undefined) env.set(name.toLowerCase(), narrowFilled(bt));
     }
   }
 
@@ -717,6 +883,10 @@ function bodyAlwaysReturns(body: A.Statement[]): boolean {
   return false;
 }
 
+function addUndefined(t: T.Type): T.Type {
+  return T.union([t, T.UNDEFINED]);
+}
+
 function removeUndefined(t: T.Type): T.Type {
   if (t.kind === "Union") {
     const rest = t.members.filter((m) => m.kind !== "Undefined" && m.kind !== "Null");
@@ -733,6 +903,24 @@ function narrowFilled(t: T.Type): T.Type {
     return rest.length === 0 ? T.NEVER : T.union(rest);
   }
   if (t.kind === "Undefined" || t.kind === "Null") return T.NEVER;
+  return t;
+}
+
+/** Narrow a union/mono type to the named `Тип("...")` kind. */
+function narrowToType(t: T.Type, target: T.Type): T.Type {
+  if (t.kind === "Union") {
+    const matching = t.members.filter((m) => T.isAssignable(m, target) || T.isAssignable(target, m));
+    return matching.length > 0 ? T.union(matching) : target;
+  }
+  return target;
+}
+
+/** Remove members matching the given type from a union (negated narrowing). */
+function excludeType(t: T.Type, target: T.Type): T.Type {
+  if (t.kind === "Union") {
+    const rest = t.members.filter((m) => !(T.isAssignable(m, target) || T.isAssignable(target, m)));
+    return rest.length > 0 ? T.union(rest) : T.NEVER;
+  }
   return t;
 }
 
