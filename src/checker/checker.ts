@@ -61,6 +61,8 @@ export class Checker {
   private readonly lambdaHints = new Map<A.ArrowFunctionExpression, T.Type[]>();
   /** Имена, по которым уже выдано W3090 (чтобы не дублировать). */
   private readonly sawAnyWarning = new Set<string>();
+  /** Уже сообщённые неизвестные типы (по позиции), чтобы не дублировать. */
+  private readonly reportedUnknownTypes = new Set<string>();
   private readonly routines = new Map<string, RoutineInfo>();
   private currentReturnType: T.Type = T.ANY;
   private currentIsFunction = false;
@@ -189,7 +191,21 @@ export class Checker {
         }
         const alias = this.resolveAlias(te.parts);
         if (alias) return this.resolveType(alias.decl.type);
-        return resolveTypeName(te.parts);
+        const resolved = resolveTypeName(te.parts);
+        // Квалифицированное платформенное имя — допустимая динамика.
+        if (resolved.kind === "Unknown" && te.parts.length === 1) {
+          const key = `${te.span.file}:${te.span.start.offset}`;
+          if (!this.reportedUnknownTypes.has(key)) {
+            this.reportedUnknownTypes.add(key);
+            this.diagnostics.error(
+              te.span,
+              `Неизвестный тип "${te.parts.join(".")}"`,
+              "E3081",
+            );
+          }
+          return T.ANY;
+        }
+        return resolved;
       }
       case "GenericType": {
         const base = resolveTypeName(te.name.parts);

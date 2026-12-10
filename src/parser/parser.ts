@@ -253,11 +253,12 @@ class Parser {
     if (first.type !== "ident" && !this.isTypeKeywordAsIdent()) {
       this.fail(first, "Ожидалось имя типа");
     }
-    parts.push(this.cur().lexeme);
+    // Лексер склеивает `А.Б` в один токен-идентификатор — разбиваем по точкам.
+    parts.push(...this.cur().lexeme.split("."));
     this.pos++;
     while (this.isPunct(".")) {
       this.pos++;
-      parts.push(this.expectIdent().lexeme);
+      parts.push(...this.expectIdent().lexeme.split("."));
     }
     const named: A.NamedType = {
       kind: "NamedType",

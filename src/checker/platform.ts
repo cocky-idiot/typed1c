@@ -226,8 +226,10 @@ export function resolveTypeName(parts: string[]): Type {
       // Platform objects (Запрос, Файл, ТаблицаЗначений, ...) keep their kind.
       const def = OBJECT_DEFS.get(head);
       if (def) return { kind: "Collection", name: def.name };
-      // Unknown qualified name (e.g. СправочникСсылка.X) — treat as Any for MVP.
-      return T.ANY;
+      // Неизвестное имя типа. Квалифицированные платформенные имена
+      // (`СправочникСсылка.Номенклатура`) — допустимая динамика (`Любой`),
+      // простое имя (`Зкз` — опечатка) — ошибка (её выдаёт чекер).
+      return parts.length > 1 ? T.ANY : T.UNKNOWN;
     }
   }
 }
