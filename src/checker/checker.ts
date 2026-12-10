@@ -28,6 +28,10 @@ interface RoutineInfo {
   isFunction: boolean;
   typeParams: string[];
   span: Span;
+  /** Declaration node, kept for lazy return-type inference. */
+  decl?: A.FunctionDecl | A.ProcedureDecl;
+  /** True while lazily inferring the return type (cycle guard). */
+  inferring?: boolean;
 }
 
 export interface CheckOptions {
@@ -61,10 +65,13 @@ export class Checker {
         this.routines.set(item.name.toLowerCase(), {
           name: item.name,
           params: this.resolveParamTypes(item.params, item.typeParams),
-          returnType: this.resolveRoutineReturn(item),
+          // Annotated return is resolved now; a bare function's return type is
+          // inferred lazily from its body on first use (`ensureReturn`).
+          returnType: item.returnType ? this.resolveRoutineReturn(item) : undefined,
           isFunction: true,
           typeParams: item.typeParams,
           span: item.span,
+          decl: item,
         });
       } else if (item.kind === "ProcedureDecl") {
         this.routines.set(item.name.toLowerCase(), {
@@ -74,6 +81,7 @@ export class Checker {
           isFunction: false,
           typeParams: item.typeParams,
           span: item.span,
+          decl: item,
         });
       }
     }
@@ -222,16 +230,59 @@ export class Checker {
   }
 
   /**
-   * Best-effort return-type inference for a function without an annotation:
-   * scan the body for `Возврат <expr>` and join the literal kinds. This is a
-   * hoisting-time approximation; full CFG inference is a later stage.
+   * Lazily infer a bare function's return type from its body. Guards against
+   * cycles (`a` returns `b(...)`, `b` returns `a(...)`): a routine marked as
+   * being inferred yields `undefined`, treated as `Любой` by the caller.
+   */
+  private ensureReturn(routine: RoutineInfo): T.Type | undefined {
+    if (routine.returnType) return routine.returnType;
+    if (!routine.isFunction || !routine.decl || routine.inferring) return routine.returnType;
+    routine.inferring = true;
+    let inferred: T.Type;
+    const savedTypeParams = this.typeParams;
+    this.typeParams = this.makeTypeParamEnv(routine.typeParams);
+    try {
+      inferred = this.withRouteScope(routine, () => this.inferReturnType(routine.decl!.body));
+    } finally {
+      this.typeParams = savedTypeParams;
+      routine.inferring = false;
+    }
+    routine.returnType = inferred;
+    return inferred;
+  }
+
+  /**
+   * Run `fn` with a scope containing the routine's parameters (as visible
+   * names), so context-free inference can resolve `return Параметр.Свойство`.
+   */
+  private withRouteScope<T>(routine: RoutineInfo, fn: () => T): T {
+    this.pushScope();
+    for (const p of routine.decl?.params ?? []) {
+      const saved = routine.params[routine.decl?.params.indexOf(p) ?? -1] ?? T.ANY;
+      this.declare(p.name, saved, true, p.span);
+    }
+    try {
+      return fn();
+    } finally {
+      this.popScope();
+    }
+  }
+
+  /**
+   * Infer the return type of a function body with no annotation: collect the
+   * types of every `Возврат <expr>` expression and join them. `inferExprType`
+   * is a context-free evaluation of an expression's type (no flow narrowing,
+   * but full expression support: calls, properties, operators, ternaries).
    */
   private inferReturnType(body: A.Statement[]): T.Type {
     const types: T.Type[] = [];
+    let sawBareReturn = false;
     const scan = (stmts: A.Statement[]): void => {
       for (const s of stmts) {
-        if (s.kind === "ReturnStatement" && s.value) types.push(this.literalType(s.value));
-        else if (s.kind === "IfStatement") {
+        if (s.kind === "ReturnStatement") {
+          if (s.value) types.push(this.inferExprType(s.value));
+          else sawBareReturn = true;
+        } else if (s.kind === "IfStatement") {
           for (const b of s.branches) scan(b.body);
           if (s.elseBody) scan(s.elseBody);
         } else if (s.kind === "TryStatement") {
@@ -242,7 +293,123 @@ export class Checker {
       }
     };
     scan(body);
-    return types.length > 0 ? T.union(types) : T.ANY;
+    if (sawBareReturn) types.push(T.UNDEFINED);
+    if (types.length === 0) return T.ANY;
+    return T.union(types);
+  }
+
+  /**
+   * Context-free type of an expression. Unlike `checkExpr`, this never
+   * reports and never consults the flow state; it resolves names against the
+   * routine scopes and platform declarations and recurses structurally.
+   */
+  private inferExprType(e: A.Expr): T.Type {
+    switch (e.kind) {
+      case "NumberLiteral":
+        return T.NUMBER;
+      case "StringLiteral":
+        return T.STRING;
+      case "DateLiteral":
+        return T.DATE;
+      case "BooleanLiteral":
+        return T.BOOLEAN;
+      case "UndefinedLiteral":
+        return T.UNDEFINED;
+      case "NullLiteral":
+        return T.NULL;
+      case "NameExpression": {
+        const b = this.lookup(e.name);
+        if (b) return b.type;
+        const g = GLOBALS.get(e.name.toLowerCase());
+        if (g) return { kind: "Function", params: g.variadic ? null : g.params ?? [], returnType: g.returnType };
+        const routine = this.routines.get(e.name.toLowerCase());
+        if (routine) {
+          const ret = this.ensureReturn(routine);
+          if (ret) return { kind: "Function", params: routine.params, returnType: ret, typeParams: routine.typeParams };
+        }
+        return T.ANY;
+      }
+      case "CallExpression": {
+        const calleeT = this.inferExprType(e.callee);
+        if (calleeT.kind === "Function") {
+          // Generic call: unify type variables against the inferred args.
+          if (calleeT.typeParams && calleeT.typeParams.length > 0) {
+            const env = new Map<string, T.Type>();
+            const params = calleeT.params ?? [];
+            for (let i = 0; i < Math.min(params.length, e.args.length); i++) {
+              this.unifyTypeVars(params[i]!, this.inferExprType(e.args[i]!), env);
+            }
+            return this.substituteTypeVars(calleeT.returnType, env);
+          }
+          return calleeT.returnType;
+        }
+        if (e.callee.kind === "PropertyAccessExpression") {
+          const recvT = this.inferExprType(e.callee.object);
+          const meth = methodsFor(recvT).get(e.callee.property.toLowerCase());
+          if (meth) return meth.returnType;
+        }
+        return T.ANY;
+      }
+      case "PropertyAccessExpression": {
+        const objT = this.inferExprType(e.object);
+        if (objT.kind === "Struct") {
+          const f = objT.fields.get(e.property.toLowerCase());
+          if (f) return f.optional ? T.union([f.type, T.UNDEFINED]) : f.type;
+        }
+        if (objT.kind === "Collection" || objT.kind === "Generic") {
+          const meth = methodsFor(objT).get(e.property.toLowerCase());
+          if (meth && isPropertySig(meth)) return meth.returnType;
+        }
+        return T.ANY;
+      }
+      case "IndexAccessExpression": {
+        const objT = this.inferExprType(e.object);
+        if (collectionName(objT) === "массив") return this.elementOfType(objT);
+        if (collectionName(objT) === "соответствие" && objT.kind === "Generic") {
+          return T.union([objT.args[1] ?? T.ANY, T.UNDEFINED]);
+        }
+        return T.ANY;
+      }
+      case "NewExpression": {
+        const typeName = e.typeName.join(".").toLowerCase();
+        if (typeName === "массив") return { kind: "Collection", name: "Массив" };
+        if (typeName === "соответствие") return { kind: "Collection", name: "Соответствие" };
+        if (typeName === "таблицазначений") return { kind: "Collection", name: "ТаблицаЗначений" };
+        if (typeName === "структура") return { kind: "Collection", name: "Структура" };
+        return newObjectType(e.typeName) ?? T.ANY;
+      }
+      case "UnaryExpression": {
+        if (e.operator === "Не") return T.BOOLEAN;
+        return T.NUMBER;
+      }
+      case "BinaryExpression": {
+        switch (e.operator) {
+          case "И":
+          case "Или":
+          case "=":
+          case "<>":
+          case "<":
+          case "<=":
+          case ">":
+          case ">=":
+            return T.BOOLEAN;
+          case "+": {
+            const lt = this.inferExprType(e.left);
+            return lt.kind === "Primitive" && lt.name === "Строка" ? T.STRING : T.NUMBER;
+          }
+          default:
+            return T.NUMBER;
+        }
+      }
+      case "TernaryExpression":
+        return T.union([this.inferExprType(e.thenExpr), this.inferExprType(e.elseExpr)]);
+    }
+  }
+
+  private elementOfType(t: T.Type): T.Type {
+    if (t.kind === "Generic") return t.args[0] ?? T.ANY;
+    if (t.kind === "Collection") return t.element ?? T.ANY;
+    return T.ANY;
   }
 
   private literalType(e: A.Expr): T.Type {
@@ -658,13 +825,16 @@ export class Checker {
           };
         }
         const routine = this.routines.get(e.name.toLowerCase());
-        if (routine && routine.returnType) {
-          return {
-            kind: "Function",
-            params: routine.params,
-            returnType: routine.returnType,
-            typeParams: routine.typeParams,
-          };
+        if (routine) {
+          const ret = this.ensureReturn(routine);
+          if (ret) {
+            return {
+              kind: "Function",
+              params: routine.params,
+              returnType: ret,
+              typeParams: routine.typeParams,
+            };
+          }
         }
         return T.ANY;
       }
