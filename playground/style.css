@@ -190,6 +190,29 @@ main {
 }
 .ln-code { white-space: pre; padding-right: 14px; }
 
+.type-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  font-family: var(--mono);
+  font-size: 12px;
+  text-transform: none;
+  letter-spacing: 0;
+  background: rgba(79, 156, 249, 0.12);
+  border: 1px solid rgba(79, 156, 249, 0.4);
+  color: var(--text);
+  padding: 2px 8px;
+  border-radius: 999px;
+  max-width: 60%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.type-pill.hidden { display: none; }
+.type-sep { color: var(--muted); }
+#type-name { color: var(--muted); }
+#type-value { color: var(--type); font-weight: 600; }
+
 .status {
   font-family: var(--mono);
   font-size: 12px;

@@ -1,4 +1,5 @@
 import { compile } from "../dist/src/compile.js";
+import { analyze, typeAtObservations } from "../dist/src/lsp/type-at-position.js";
 import { createEditor } from "./editor.js";
 
 const EXAMPLES = {
@@ -88,6 +89,7 @@ const state = {
   strict: false,
   showMap: true,
   timer: 0,
+  observations: [],
 };
 
 const els = {
@@ -102,6 +104,9 @@ const els = {
   example: document.getElementById("example"),
   share: document.getElementById("share"),
   clear: document.getElementById("clear"),
+  typePill: document.getElementById("type-pill"),
+  typeName: document.getElementById("type-name"),
+  typeValue: document.getElementById("type-value"),
 };
 
 const editor = createEditor({
@@ -135,7 +140,10 @@ function doCompile() {
   let result;
   try {
     result = compile(source, { file: "playground.tsl", strict: state.strict });
+    state.observations = analyze(source, { file: "playground.tsl", strict: state.strict }).observations;
   } catch (e) {
+    state.observations = [];
+    els.typePill.classList.add("hidden");
     els.status.textContent = "Внутренняя ошибка компилятора";
     els.status.className = "status status-error";
     els.diagnostics.innerHTML = `<div class="diag diag-error"><span></span><span></span><span class="diag-msg">${escapeHtml(
@@ -172,6 +180,45 @@ function doCompile() {
     })
     .join("");
 }
+
+/**
+ * Show the inferred type of the expression at the cursor (post-narrowing).
+ * Toggled by cursor moves, independent from compilation.
+ */
+function updateTypePill() {
+  const source = editor.getText();
+  const offset = els.input.selectionStart;
+  if (offset == null) {
+    els.typePill.classList.add("hidden");
+    return;
+  }
+  // Collapse the caret to a single point for the lookup.
+  const hit = typeAtObservations(source, state.observations, offset);
+  if (!hit) {
+    // Also try the character just before the caret (`x|` → `x`).
+    const prev = typeAtObservations(source, state.observations, Math.max(0, offset - 1));
+    if (prev) {
+      renderPill(prev);
+      return;
+    }
+    els.typePill.classList.add("hidden");
+    return;
+  }
+  renderPill(hit);
+}
+
+function renderPill(hit) {
+  els.typeName.textContent = hit.name ? hit.name : "выражение";
+  els.typeValue.textContent = hit.type;
+  els.typePill.classList.remove("hidden");
+}
+
+["click", "keyup", "select", "input"].forEach((evt) => {
+  els.input.addEventListener(evt, () => setTimeout(updateTypePill, 0));
+});
+document.addEventListener("selectionchange", () => {
+  if (document.activeElement === els.input) updateTypePill();
+});
 
 els.diagnostics.addEventListener("click", (e) => {
   const target = e.target.closest(".diag");

@@ -36,6 +36,12 @@ interface RoutineInfo {
 
 export interface CheckOptions {
   strict: boolean;
+  /**
+   * Called for every expression node with its inferred type. The type is the
+   * *effective* one at that point (post-narrowing, post-substitution), so it
+   * is what an editor should show on hover.
+   */
+  onType?: (span: Span, type: T.Type) => void;
 }
 
 export class Checker {
@@ -789,6 +795,12 @@ export class Checker {
   // ===== expressions =====
 
   private checkExpr(e: A.Expr): T.Type {
+    const observed = this.checkExprCore(e);
+    this.options.onType?.(e.span, observed);
+    return observed;
+  }
+
+  private checkExprCore(e: A.Expr): T.Type {
     switch (e.kind) {
       case "NumberLiteral":
         return T.NUMBER;
@@ -814,7 +826,9 @@ export class Checker {
             }
           }
           // Use the flow-narrowed type when available.
-          return flowVar?.type ?? b.type;
+          const effective = flowVar?.type ?? b.type;
+          this.options.onType?.(e.span, effective);
+          return effective;
         }
         const g = GLOBALS.get(e.name.toLowerCase());
         if (g) {
