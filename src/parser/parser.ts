@@ -334,6 +334,8 @@ class Parser {
       returnType = this.parseTypeExpr();
     }
     const exportKw = this.eatKeyword("экспорт");
+    // Сахар: `Функция Имя(p) => expr;` (или с блоком `{ … }` — TODO(lambdas)).
+    if (this.isOperator("=>")) return this.finishArrowFunction(start, nameTok, typeParams, params, returnType, exportKw);
     const body = this.parseStatementList(["конецфункции"]);
     this.expectKeyword("конецфункции");
     this.eatPunct(";");
@@ -346,6 +348,39 @@ class Parser {
       export: exportKw,
       body,
       span: this.joinSpan(start, this.tokens[this.pos - 1]!.span),
+    };
+  }
+
+  /**
+   * Разбор стрелочной формы после `Функция Имя(params) [: Тип] [Экспорт] =>`.
+   * Поддерживается одно выражение (`=> expr;`); блок `{ … }` отложен.
+   */
+  private finishArrowFunction(
+    start: Span,
+    nameTok: import("../lexer/token.js").Token,
+    typeParams: string[],
+    params: A.Param[],
+    returnType: A.TypeExpr | null,
+    exportKw: boolean,
+  ): A.FunctionDecl {
+    this.expectOperator("=>");
+    const expr = this.parseExpr();
+    const semi = this.expectPunct(";");
+    const ret: A.Statement = {
+      kind: "ReturnStatement",
+      value: expr,
+      span: expr.span,
+    };
+    return {
+      kind: "FunctionDecl",
+      name: nameTok.lexeme,
+      arrow: true,
+      typeParams,
+      params,
+      returnType,
+      export: exportKw,
+      body: [ret],
+      span: this.joinSpan(start, semi.span),
     };
   }
 

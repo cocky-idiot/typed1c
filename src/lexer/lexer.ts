@@ -141,7 +141,8 @@ export function lex(file: string, source: string): LexResult {
 
     // operators, longest match first
     const two = source.slice(offset, offset + 2);
-    if (two === "??" || two === "<=" || two === ">=" || two === "<>") {
+    // `=>` — стрелочная запись функции (наш сахар, не 1С).
+    if (two === "=>" || two === "??" || two === "<=" || two === ">=" || two === "<>") {
       advance(2);
       push({ type: "operator", lexeme: two, key: two }, start);
       continue;

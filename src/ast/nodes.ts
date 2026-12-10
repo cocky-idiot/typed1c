@@ -74,6 +74,11 @@ export interface Param {
 export interface FunctionDecl {
   kind: "FunctionDecl";
   name: string;
+  /**
+   * Стрелочная запись: `Функция Имя(p) => expr;`. Тело — единственный
+   * `Возврат <expr>`. Захват в такой форме запрещён (TODO(lambdas)).
+   */
+  arrow?: boolean;
   /** Declared type parameters, e.g. `Функция Первый<T>(...)`. */
   typeParams: string[];
   params: Param[];

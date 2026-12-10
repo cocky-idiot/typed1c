@@ -1,0 +1,61 @@
+import { test } from "node:test";
+import assert from "node:assert/strict";
+import { parse } from "../src/parser/parser.js";
+import { check } from "../src/checker/checker.js";
+import { emit } from "../src/codegen/emitter.js";
+import { DiagnosticBag } from "../src/diagnostics.js";
+
+function compile(src: string) {
+  const { file, diagnostics } = parse("t.tsl", src);
+  check(file, { strict: false }, diagnostics);
+  return { diagnostics, bsl: diagnostics.hasErrors ? "" : emit(file).bsl };
+}
+
+function errors(src: string): string[] {
+  return compile(src).diagnostics.items.filter((d) => d.severity === "error").map((d) => d.message);
+}
+
+test("стрелочная функция на уровне модуля компилируется в обычную", () => {
+  const src = `Функция Кв(X: Число): Число => X * X;
+Процедура P()
+	Y: Число = Кв(3);
+КонецПроцедуры`;
+  assert.deepEqual(errors(src), []);
+  const bsl = compile(src).bsl;
+  assert.match(bsl, /Функция Кв\(X\)/);
+  assert.match(bsl, /Возврат X \* X;/);
+});
+
+test("стрелочная функция в теле выносится с префиксом", () => {
+  const src = `Функция Сумма(Числа: Массив<Число>): Число
+	Функция Плюс(Акк: Число, Ч: Число): Число => Акк + Ч;
+	Возврат Числа.Свернуть(Плюс, 0);
+КонецФункции`;
+  assert.deepEqual(errors(src), []);
+  const bsl = compile(src).bsl;
+  assert.match(bsl, /Функция Сумма_Плюс\(Акк, Ч\)/);
+  assert.match(bsl, /Сумма_Плюс\(_tsl_1, _tsl_2\)/);
+});
+
+test("тип возврата стрелочной функции проверяется", () => {
+  const src = `Функция Плохо(X: Число): Строка => X * 2;
+Процедура P()
+	Y = Плохо(1);
+КонецПроцедуры`;
+  assert.ok(errors(src).some((m) => m.includes("возвращаемое значение")));
+});
+
+test("захват в стрелочной функции в теле запрещён", () => {
+  const src = `Процедура P(Ставка: Число)
+	Функция С(X: Число): Число => X * Ставка;
+КонецПроцедуры`;
+  assert.ok(errors(src).some((m) => m.includes("захват")));
+});
+
+test("стрелочная функция работает как аргумент Отобразить", () => {
+  const src = `Функция Кв(X: Число): Число => X * X;
+Процедура P(Числа: Массив<Число>)
+	Р: Массив<Число> = Числа.Отобразить(Кв);
+КонецПроцедуры`;
+  assert.deepEqual(errors(src), []);
+});
