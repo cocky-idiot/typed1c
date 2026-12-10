@@ -41,6 +41,16 @@ test("несуществующий реквизит — ошибка", () => {
   assert.ok(d.items.some((x) => x.severity === "error" && x.message.includes("не содержит")));
 });
 
+test("перечисление объявляется и его поля проверяются", () => {
+  const d = checkCombined(`Процедура P(В: ПеречислениеСсылка.ВариантыОбеспечения)
+	Имя: Строка = В.Имя;
+	Плохо: Число = В.Имя;
+КонецПроцедуры`);
+  const errs = d.items.filter((x) => x.severity === "error");
+  assert.equal(errs.length, 1, errs.map((e) => e.message).join(" | "));
+  assert.match(errs[0]!.message, /Число.*Строка/);
+});
+
 test("рекурсивные ссылки между структурами не зацикливаются", () => {
   const src = `Тип А = Структура<{ Поле: Б }>;
 Тип Б = Структура<{ Поле: А }>;

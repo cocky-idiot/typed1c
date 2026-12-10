@@ -164,6 +164,35 @@ function dedupeSpecs(specs: TypeSpec[]): TypeSpec[] {
   return out;
 }
 
+/**
+ * Значения перечисления (`<EnumValue><Properties><Name>…`). Для перечисления
+ * поля реквизитов не выгружаются; объявлением будет `ПеречислениеXЗначение`.
+ */
+function parseEnumValues(root: string): string[] {
+  const child = block(root, "ChildObjects");
+  if (!child) return [];
+  const out: string[] = [];
+  for (const m of child.matchAll(/<EnumValue\b[\s\S]*?<\/EnumValue>/g)) {
+    const props = block(m[0], "Properties") ?? m[0];
+    const nameMatch = props.match(/<Name>([^<]*)<\/Name>/);
+    if (nameMatch) out.push(nameMatch[1]!.trim());
+  }
+  return out;
+}
+
+/**
+ * Поля значений перечисления: `Наименование` (синоним) и `Имя` (идентификатор).
+ * Сами значения доступны как члены `Перечисление.X.Значение`, а конкретное
+ * значение — `Перечисление.X.Значение.Имя` в коде. Для проверки типов нам
+ * достаточно знать, что у значения есть `Имя` и `Наименование`.
+ */
+function enumAttributes(_values: string[]): AttributeDecl[] {
+  return [
+    { name: "Имя", type: { kind: "primitive", type: "Строка" }, tabularParts: [] },
+    { name: "Наименование", type: { kind: "primitive", type: "Строка" }, tabularParts: [] },
+  ];
+}
+
 function parseAttributes(container: string | null): AttributeDecl[] {
   if (!container) return [];
   const child = block(container, "ChildObjects");
@@ -379,7 +408,7 @@ export function loadObject(configDir: string, kind: string, dirName: string, xml
     name,
     kind,
     synonyms: { ru: synonym(root) ?? name, en: name },
-    attributes: parseAttributes(root),
+    attributes: kind.toLowerCase() === "enums" ? enumAttributes(parseEnumValues(root)) : parseAttributes(root),
     tabularSections: parseTabularSections(root),
     managerModulePath,
     routines: [],
