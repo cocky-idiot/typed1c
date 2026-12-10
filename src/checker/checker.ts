@@ -53,6 +53,12 @@ export interface CheckOptions {
 
 export class Checker {
   private readonly scopes: Map<string, Binding>[] = [];
+  /**
+   * Контекстные типы параметров для лямбд: стек, привязанный к конкретному
+   * узлу `ArrowFunctionExpression`. Заполняется при проверке аргумента
+   * функционального метода (`Отобразить/Отфильтровать/Свернуть`).
+   */
+  private readonly lambdaHints = new Map<A.ArrowFunctionExpression, T.Type[]>();
   private readonly routines = new Map<string, RoutineInfo>();
   private currentReturnType: T.Type = T.ANY;
   private currentIsFunction = false;
@@ -1115,8 +1121,11 @@ export class Checker {
         return T.ANY;
       }
       case "CallExpression": {
-        const argTypes = e.args.map((a) => this.checkExpr(a));
         const calleeT = this.checkExpr(e.callee);
+        // Подсказки для лямбда-аргументов вычисляются по приёмнику вызова
+        // до проверки аргументов (нужен тип коллекции).
+        this.hintLambdaArgs(e, calleeT);
+        const argTypes = e.args.map((a) => this.checkExpr(a));
 
         if (calleeT.kind === "Function") {
           if (calleeT.typeParams && calleeT.typeParams.length > 0) {
@@ -1268,10 +1277,13 @@ export class Checker {
         // ограничение «без захвата» действует через запрет внешних имён
         // только для объявленных функций; лямбды пока допускаем только в
         // функциональных методах, где вызов разворачивается в цикл.
+        const hints = this.lambdaHints.get(e) ?? [];
         this.pushScope();
         try {
-          const params = e.params.map((p) => {
-            const pt = p.type ? this.resolveType(p.type) : T.ANY;
+          const params = e.params.map((p, i) => {
+            // Тип либо объявлен, либо выведен из контекста вызова
+            // (элемент массива / аккумулятор для `Свернуть`).
+            const pt = p.type ? this.resolveType(p.type) : hints[i] ?? T.ANY;
             this.declare(p.name, pt, true, p.span);
             return pt;
           });
@@ -1392,6 +1404,27 @@ export class Checker {
    * `Массив.Отобразить(Ф)` требует функцию ровно с одним параметром; тип
    * параметра и результата выводится из сигнатуры (T) => U.
    */
+  /**
+   * Для `Коллекция.Свернуть((Акк, Стр) => …)` и `Отобразить/Отфильтровать`
+   * запоминает контекстные типы параметров лямбды (элемент и аккумулятор),
+   * чтобы их можно было не аннотировать.
+   */
+  private hintLambdaArgs(call: A.CallExpression, calleeT: T.Type): void {
+    void calleeT;
+    if (call.callee.kind !== "PropertyAccessExpression") return;
+    const method = call.callee.property.toLowerCase();
+    if (method !== "отобразить" && method !== "отфильтровать" && method !== "свернуть") return;
+    const lam = call.args[0];
+    if (!lam || lam.kind !== "ArrowFunctionExpression") return;
+    const elem = this.elementOfType(this.inferExprType(call.callee.object));
+    if (method === "свернуть") {
+      const acc = call.args[1] ? this.inferExprType(call.args[1]) : T.ANY;
+      this.lambdaHints.set(lam, [acc, elem]);
+    } else {
+      this.lambdaHints.set(lam, [elem]);
+    }
+  }
+
   private checkMapFunctionArg(argTypes: T.Type[], span: Span): void {
     const fn = argTypes[0];
     if (!fn) return;
