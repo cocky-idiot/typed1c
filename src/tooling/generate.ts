@@ -440,7 +440,10 @@ function renderRoutine(owner: string, r: RoutineDecl): string {
   const params = r.params.map(renderParam).join(", ");
   const ret = r.isFunction && r.returnType ? `: ${renderType(r.returnType)}` : "";
   const end = r.isFunction ? "КонецФункции" : "КонецПроцедуры";
-  return `${kw} ${r.name}(${params})${ret} Экспорт\n${end}`;
+  // Имя получает префикс объекта: у менеджеров разных объектов методы с
+  // одинаковыми именами (`РеквизитыРедактируемыеВГрупповойОбработке`) иначе
+  // конфликтуют в одном модуле.
+  return `${kw} ${owner}_${r.name}(${params})${ret} Экспорт\n${end}`;
 }
 
 function renderParam(p: ParamDecl): string {

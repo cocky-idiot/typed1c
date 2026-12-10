@@ -59,6 +59,8 @@ export class Checker {
    * функционального метода (`Отобразить/Отфильтровать/Свернуть`).
    */
   private readonly lambdaHints = new Map<A.ArrowFunctionExpression, T.Type[]>();
+  /** Имена, по которым уже выдано W3090 (чтобы не дублировать). */
+  private readonly sawAnyWarning = new Set<string>();
   private readonly routines = new Map<string, RoutineInfo>();
   private currentReturnType: T.Type = T.ANY;
   private currentIsFunction = false;
@@ -1110,6 +1112,16 @@ export class Checker {
           }
           // Use the flow-narrowed type when available.
           const effective = flowVar?.type ?? b.type;
+          // Невыведенная переменная (нет аннотации и инициализатора): её
+          // значение — «тёмная лошадка». Не ошибка (вне strict), но предупредим.
+          if (effective.kind === "Any" && !this.sawAnyWarning.has(e.name.toLowerCase())) {
+            this.sawAnyWarning.add(e.name.toLowerCase());
+            this.diagnostics.warning(
+              e.span,
+              `Переменная "${e.name}" имеет невыведенный тип (Любой) — возможно, опечатка или пропущенная аннотация`,
+              "W3090",
+            );
+          }
           this.options.onType?.(e.span, effective);
           return effective;
         }
@@ -1534,7 +1546,18 @@ export class Checker {
       return;
     }
     for (let i = 0; i < params.length; i++) {
-      this.ensureAssignable(argTypes[i]!, params[i]!, span, `аргумент ${i + 1}`);
+      const src = argTypes[i]!;
+      const dst = params[i]!;
+      // Невыведенный аргумент (Любой) в параметр с конкретным типом — почти
+      // всегда опечатка в имени; подскажем имя параметра.
+      if (src.kind === "Any" && dst.kind !== "Any") {
+        this.diagnostics.warning(
+          span,
+          `Аргумент ${i + 1} имеет невыведенный тип (Любой), а параметр ожидает ${T.typeToString(dst)}`,
+          "W3091",
+        );
+      }
+      this.ensureAssignable(src, dst, span, `аргумент ${i + 1}`);
     }
   }
 
