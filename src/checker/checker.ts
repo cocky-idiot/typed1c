@@ -270,6 +270,31 @@ export class Checker {
    */
   private withRouteScope<T>(routine: RoutineInfo, fn: () => T): T {
     this.pushScope();
+    // Тип-параметры routine-а видны в области и при инференсе возврата: без
+    // этого `Р: ИнлайнЧисло` (где `ИнлайнЧисло` — псевдоним типа) не резолвится.
+    if (routine.decl) {
+      for (const item of routine.decl.body) {
+        if (item.kind === "LocalTypeAlias") {
+          this.typeAliases.set(item.name.toLowerCase(), {
+            decl: {
+              kind: "TypeAliasDecl",
+              name: item.name,
+              typeParams: item.typeParams,
+              type: item.type,
+              span: item.span,
+            },
+            params: item.typeParams,
+          });
+        }
+        // Локальные объявления (`Р: ИнлайнЧисло = 0`) тоже видны: иначе
+        // `Возврат Р` не найдёт переменную при инференсе типа.
+        if (item.kind === "VarDeclStatement") {
+          this.declare(item.name, item.type ? this.resolveType(item.type) : T.ANY, true, item.span);
+        } else if (item.kind === "LegacyVarDecl") {
+          for (const n of item.names) this.declare(n, T.ANY, true, item.span);
+        }
+      }
+    }
     for (const p of routine.decl?.params ?? []) {
       const saved = routine.params[routine.decl?.params.indexOf(p) ?? -1] ?? T.ANY;
       this.declare(p.name, saved, true, p.span);
