@@ -94,13 +94,15 @@ export function lex(file: string, source: string): LexResult {
     }
 
     // numbers
-    if (DIGIT.test(ch) || (ch === "." && DIGIT.test(source[offset + 1] ?? ""))) {
+    if (DIGIT.test(ch)) {
       let raw = "";
       while (!eof() && DIGIT.test(source[offset]!)) {
         raw += source[offset];
         advance();
       }
-      if (source[offset] === ".") {
+      // Fractional part is a fractional number only when not followed by a dot
+      // (the latter is member access, e.g. `1.Метод`).
+      if (source[offset] === "." && DIGIT.test(source[offset + 1] ?? "")) {
         raw += ".";
         advance();
         while (!eof() && DIGIT.test(source[offset]!)) {
@@ -145,7 +147,7 @@ export function lex(file: string, source: string): LexResult {
       continue;
     }
 
-    if ("+-*/%=<>|?()[],;:{}".includes(ch)) {
+    if ("+-*/%=<>|?()[],;:{}.".includes(ch)) {
       advance();
       const type = "+-*/%=<>".includes(ch) ? "operator" : "punct";
       push({ type, lexeme: ch, key: ch }, start);

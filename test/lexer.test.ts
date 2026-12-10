@@ -27,10 +27,19 @@ test("attached member access is one identifier token split by parser", () => {
 });
 
 test("dates and numbers", () => {
-  const r = lex("t.tsl", "123 .5 '20260101'");
+  const r = lex("t.tsl", "123 0.5 '20260101'");
   assert.equal(r.tokens[0]!.value, 123);
   assert.equal(r.tokens[1]!.value, 0.5);
   assert.equal(r.tokens[2]!.type, "date");
+});
+
+test("digits followed by member access keep the dot as punctuation", () => {
+  const r = lex("t.tsl", "A(1).B()");
+  assert.deepEqual(
+    r.tokens.slice(0, -1).map((t) => `${t.type}:${t.lexeme}`),
+    ["ident:A", "punct:(", "number:1", "punct:)", "punct:.", "ident:B", "punct:(", "punct:)"],
+  );
+  assert.deepEqual(r.diagnostics.items, []);
 });
 
 test("multi-line string with | continuation is one token", () => {

@@ -318,7 +318,13 @@ export class Checker {
           const b = this.lookup(stmt.name)!;
           const saved = b.type;
           if (declared) b.type = declared;
+          // During the initializer the variable is not yet visible: a read of
+          // its own name should resolve to a global function (e.g.
+          // `Год: Число = Год(Дата())`), not to the being-declared local.
+          const key = stmt.name.toLowerCase();
+          this.scopes[this.scopes.length - 1]!.delete(key);
           const t = this.checkExpr(stmt.init);
+          this.scopes[this.scopes.length - 1]!.set(key, b);
           b.type = saved;
           const finalType = declared ? this.combineDeclared(declared, t) : t;
           if (declared) this.ensureAssignable(t, declared, stmt.init.span, `переменная "${stmt.name}"`);

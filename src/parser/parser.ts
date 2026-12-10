@@ -411,8 +411,11 @@ class Parser {
     // 1C default parameter value: `Параметр = Значение` (also `Параметр = Неопределено`).
     if (this.eatOperator("=")) {
       this.suppressComparison = true;
-      defaultValue = this.parseExpr();
-      this.suppressComparison = false;
+      try {
+        defaultValue = this.parseExpr();
+      } finally {
+        this.suppressComparison = false;
+      }
     }
     return {
       name: nameTok.lexeme,
@@ -560,6 +563,11 @@ class Parser {
     for (let i = this.pos; ; i++) {
       const t = this.tokens[i];
       if (!t || t.type === "eof") return false;
+      if (t.type === "operator" && t.lexeme === "<" && depth === 0) {
+        // Parameters of a generic declaration look like comparisons; stop.
+        const prev = this.tokens[i - 1];
+        if (prev && prev.type === "ident" && this.tokens[i + 1]?.type === "ident") return false;
+      }
       if (t.type === "punct") {
         if (t.lexeme === "(" || t.lexeme === "[" || t.lexeme === "{") depth++;
         else if (t.lexeme === ")" || t.lexeme === "]" || t.lexeme === "}") depth--;
@@ -568,9 +576,13 @@ class Parser {
       if (t.type === "operator" && t.lexeme === "=" && depth === 0) {
         const prev = this.tokens[i - 1];
         if (!prev) return false;
+        // `Тип T<A, B> = ...` and `Функция F<T>(...)`: the `=` follows a type
+        // parameter closure, not a bare lvalue.
+        if (prev.type === "operator" && prev.lexeme === ">") return false;
         return (
           prev.type === "ident" ||
-          prev.type === "punct" && (prev.lexeme === "]" || prev.lexeme === ")")
+          prev.type === "keyword" ||
+          (prev.type === "punct" && (prev.lexeme === "]" || prev.lexeme === ")"))
         );
       }
       if (
@@ -800,7 +812,11 @@ class Parser {
     for (;;) {
       if (this.isPunct(".")) {
         this.pos++;
-        const propTok = this.expectIdent();
+        const propTok = this.cur();
+        if (propTok.type !== "ident" && propTok.type !== "keyword") {
+          this.fail(propTok, "Ожидалось имя свойства");
+        }
+        this.pos++;
         expr = {
           kind: "PropertyAccessExpression",
           object: expr,
@@ -861,6 +877,17 @@ class Parser {
     }
 
     if (this.isKeyword("новый")) return this.parseNew();
+    // Built-in value/type names used as values or call targets: `Дата()`,
+    // `Число(...)`, `Булево(...)`, `Тип(...)`, `Строка(...)`, `NULL`/`Неопределено`
+    // are handled above. A keyword type name followed by `.`/`(` is an expression.
+    if (
+      (t.type === "keyword" && this.isTypeKeywordAsIdent()) &&
+      this.peek(1).type === "punct" &&
+      (this.peek(1).lexeme === "(" || this.peek(1).lexeme === ".")
+    ) {
+      this.pos++;
+      return { kind: "NameExpression", name: t.lexeme, span: t.span };
+    }
     if (this.isKeyword("неопределено")) {
       this.pos++;
       return { kind: "UndefinedLiteral", span: t.span };

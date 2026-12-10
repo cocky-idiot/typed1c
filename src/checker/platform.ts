@@ -3,13 +3,10 @@
 
 import type { Type } from "../types/types.js";
 import * as T from "../types/types.js";
+import type { MethodSig } from "./platform-methods.js";
+export type { MethodSig } from "./platform-methods.js";
+import { builtinMethodsFor, SPECIAL_GLOBALS } from "./platform-methods.js";
 
-export interface MethodSig {
-  returnType: Type;
-  params?: Type[];
-  /** If true, any number/type of args is accepted (platform variadic). */
-  variadic?: boolean;
-}
 
 export interface BuiltinValue {
   type: Type;
@@ -48,6 +45,23 @@ function collectionValue(t: Type): Type {
 /** Methods per collection name; element/value types are resolved lazily. */
 export function methodsFor(base: Type): Map<string, MethodSig> {
   const m = new Map<string, MethodSig>();
+  // Primitive methods (Строка/Число/Дата) and date/time accessors.
+  const builtin = builtinMethodsFor(base);
+  if (builtin.size > 0) return builtin;
+  // `Type` value exposes a name property; keep it readable as a method/prop.
+  if (base.kind === "TypeRef") {
+    m.set("имя", { returnType: T.STRING });
+    m.set("identifier", { returnType: T.STRING });
+    return m;
+  }
+  // `Структура` field access wins over the generic collection methods.
+  if (base.kind === "Struct") {
+    for (const f of base.fields.values()) {
+      m.set(f.name.toLowerCase(), {
+        returnType: f.optional ? T.union([f.type, T.UNDEFINED]) : f.type,
+      });
+    }
+  }
   // `collectionName` returns a lowercased key; compare canonicalized names.
   const name = collectionName(base)?.toLowerCase() ?? "";
   if (name === "массив") {
@@ -110,6 +124,7 @@ export const GLOBALS: Map<string, BuiltinFunction> = new Map(hashList([
   ["новый", { returnType: T.ANY, variadic: true }],
   ["пустаястрока", { returnType: T.STRING }],
   ["неопределено", { returnType: T.UNDEFINED }],
+  ...SPECIAL_GLOBALS,
 ]));
 
 function hashList(entries: [string, BuiltinFunction][]): [string, BuiltinFunction][] {
