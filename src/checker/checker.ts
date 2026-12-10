@@ -625,6 +625,7 @@ export class Checker {
         this.ensureAssignable(dt, ptype, p.defaultValue.span, `значение по умолчанию параметра "${p.name}"`);
       }
       this.declare(p.name, ptype, true, p.span);
+      this.options.onType?.(p.nameSpan ?? p.span, ptype);
       this.flow.vars.set(p.name.toLowerCase(), { type: ptype, assigned: true });
     }
 
@@ -1314,6 +1315,8 @@ export class Checker {
             // (элемент массива / аккумулятор для `Свернуть`).
             const pt = p.type ? this.resolveType(p.type) : hints[i] ?? T.ANY;
             this.declare(p.name, pt, true, p.span);
+            // Наблюдение на объявлении параметра: hover по `(Акк, Стр)`.
+            this.options.onType?.(p.nameSpan ?? p.span, pt);
             return pt;
           });
           const bodyT = this.checkExpr(e.body);

@@ -69,6 +69,8 @@ export interface Param {
   byValue?: boolean;
   defaultValue: Expr | null;
   span: Span;
+  /** Диапазон только имени (для hover по параметру). */
+  nameSpan?: Span;
 }
 
 export interface FunctionDecl {

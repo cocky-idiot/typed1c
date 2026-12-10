@@ -101,3 +101,25 @@ test("hover on the assignment target shows the variable's type", () => {
   const rhs = src.indexOf("Сумма + 1");
   assert.equal(typeAtObservations(src, r.observations, rhs)?.type, "Число");
 });
+
+test("hover по параметру лямбды показывает выведенный тип (объявление и тело)", () => {
+  const src = `Тип Стр = Структура<{ Цена: Число }>;
+Функция Сумма(Заказ: Массив<Стр>) =>
+	Заказ.Свернуть((Акк, С) => Акк + С.Цена, 0);`;
+  const r = analyze(src, { file: "t.tsl" });
+  const decl = src.indexOf("(Акк, С)");
+  assert.equal(typeAtObservations(src, r.observations, decl + 1)?.type, "Число");
+  // `С` занимает 1 символ: считаем позицию по названию, не +6.
+  assert.equal(typeAtObservations(src, r.observations, src.indexOf("С)") )?.type, "Структура<{ Цена: Число }>");
+  const useAkk = src.indexOf("=> Акк") + 3;
+  assert.equal(typeAtObservations(src, r.observations, useAkk)?.type, "Число");
+});
+
+test("hover по параметру обычной функции показывает аннотацию", () => {
+  const src = `Функция Ф(Текст: Строка, N: Число): Булево
+	Возврат Истина;
+КонецФункции`;
+  const r = analyze(src, { file: "t.tsl" });
+  const idx = src.indexOf("Текст");
+  assert.equal(typeAtObservations(src, r.observations, idx)?.type, "Строка");
+});

@@ -447,6 +447,7 @@ class Parser {
       this.expectOperator(">");
       return {
         name: nameTok.lexeme,
+        nameSpan: nameTok.span,
         type,
         typeParam: tname.lexeme,
         byValue,
@@ -465,6 +466,7 @@ class Parser {
     }
     return {
       name: nameTok.lexeme,
+      nameSpan: nameTok.span,
       type,
       byValue,
       defaultValue,
