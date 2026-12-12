@@ -160,7 +160,9 @@ function lex(src: string): Tok[] {
       let text = "";
       while (i < src.length && /[\p{L}\p{N}_]/u.test(src[i]!)) text += src[i++];
       const key = text.toLowerCase();
-      if (KEYWORDS.has(key) && !AGGREGATES.has(key)) push("keyword", text);
+      if ((KEYWORDS.has(key) || key === "значение" || key === "ссылка") && !AGGREGATES.has(key)) {
+        push("keyword", text);
+      }
       else push("ident", text);
       continue;
     }
@@ -417,6 +419,19 @@ class QueryParser {
   }
 
   private parseSource(sources: { alias: string; table: string }[]): void {
+    // `ИЗ &Утерянные КАК У` — параметр-таблица: колонки неизвестны.
+    if (this.cur().kind === "param") {
+      const table = this.cur().text;
+      this.pos++;
+      let alias = table;
+      if (this.eatKw("как")) {
+        alias = this.cur().text;
+        this.pos++;
+      }
+      sources.push({ alias, table });
+      this.aliasToTable.set(alias.toLowerCase(), table);
+      return;
+    }
     const parts: string[] = [this.cur().text];
     this.pos++;
     while (this.isPunct(".") && this.toks[this.pos + 1]?.kind === "ident") {
@@ -476,8 +491,11 @@ class QueryParser {
       return { name: t.text, type: { kind: "dynamic" } };
     }
     // `ЗНАЧЕНИЕ(Справочник.Номенклатура.ПустаяСсылка)` — тип ссылки.
-    if (t.kind === "keyword" && t.key === "значение" && this.isPunct("(")) {
-      return this.parseMetadataValue();
+    if (t.kind === "keyword" && t.key === "значение") {
+      const next = this.toks[this.pos + 1];
+      if (next !== undefined && next.kind === "punct" && next.text === "(") {
+        return this.parseMetadataValue();
+      }
     }
     // `ССЫЛКА Справочник.X.Значение` — литерал ссылки.
     if (t.kind === "keyword" && t.key === "ссылка") {
@@ -861,7 +879,22 @@ export function parseQuery(text: string, meta: MetadataModel): ParsedQuery {
  * от псевдонимов.
  */
 function collectAliases(toks: Tok[]): Map<string, string> {
+  // `ИЗ &Параметр КАК П` — параметр-таблица: псевдоним → `&Параметр`.
   const aliases = new Map<string, string>();
+  for (let i = 0; i < toks.length - 3; i++) {
+    const t = toks[i]!;
+    if (t.kind !== "keyword" || t.key !== "из") continue;
+    const p = toks[i + 1]!;
+    if (p.kind !== "param") continue;
+    const k = toks[i + 2]!;
+    if (k.kind === "keyword" && k.key === "как" && toks[i + 3]?.kind === "ident") {
+      aliases.set(toks[i + 3]!.text.toLowerCase(), p.text);
+    }
+  }
+  return collectAliasesInner(toks, aliases);
+}
+
+function collectAliasesInner(toks: Tok[], aliases: Map<string, string>): Map<string, string> {
   for (let i = 0; i < toks.length; i++) {
     const t = toks[i]!;
     if (t.kind !== "keyword" || t.key !== "из") continue;
