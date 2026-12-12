@@ -26,8 +26,10 @@ export interface BuiltinFunction {
  * properties declare an explicit empty `params: []`.
  */
 export function isPropertySig(sig: MethodSig | undefined): boolean {
+  if (sig?.property) return true;
   return sig !== undefined && Array.isArray(sig.params) && sig.params.length === 0;
 }
+
 
 /** Тип результата `Массив.Отобразить`: `Массив<возврат функции>`. */
 function mapResultType(fn: Type | undefined): Type {
@@ -76,8 +78,9 @@ export function methodsFor(base: Type): Map<string, MethodSig> {
   // Результат запроса с известными колонками: методы результата/выборки
   // (как у платформенного объекта) + поля-колонки.
   if (base.kind === "QueryResult") {
+    // Колонки — свойства (`Выборка.Поле`), не методы.
     for (const f of base.columns.fields.values()) {
-      m.set(f.name.toLowerCase(), { returnType: f.type });
+      m.set(f.name.toLowerCase(), { returnType: f.type, property: true });
     }
     const objMethods = objectMethodsFor(base.name);
     if (objMethods) {

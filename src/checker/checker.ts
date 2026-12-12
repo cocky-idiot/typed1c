@@ -1026,6 +1026,9 @@ export class Checker {
         return;
       }
       case "AssignStatement": {
+        // `Новый Запрос("ВЫБРАТЬ …")` — источник текста для этой и
+        // последующих цепочек `Запрос.Выполнить().Выбрать().Поле`.
+        this.noteQueryLiteral(stmt.value);
         const valueType = this.checkExpr(stmt.value);
         this.noteQueryAssignment(stmt.target, stmt.value, valueType);
         this.checkAssignmentTarget(stmt.target, valueType);
@@ -1443,6 +1446,29 @@ export class Checker {
     return null;
   }
 
+  /**
+   * `Новый Запрос("ВЫБРАТЬ …")` без присваивания (`Запрос.Выполнить().Выбрать()`
+   * в цепочке): колонки текста запоминаются по самому литералу.
+   */
+  private noteQueryLiteral(value: A.Expr): void {
+    if (value.kind !== "NewExpression") return;
+    if (!value.typeName.join(".").toLowerCase().endsWith("запрос")) return;
+    const text = value.args[0];
+    if (!text || text.kind !== "StringLiteral") return;
+    if (!QUERY_LITERAL_RE.test(text.value)) return;
+    const existing = this.queryTextVars.get(`$${text.value}`);
+    if (existing) return;
+    let columns: ResultColumn[] = [];
+    try {
+      columns = this.options.queryColumns?.(text.value).columns ?? [];
+    } catch {
+      return;
+    }
+    const cols = queryColumnsToStruct(columns);
+    if (!cols) return;
+    this.queryTextVars.set(`$${text.value}`, cols);
+  }
+
   private rememberQuery(text: string, queryVar: string, span: Span): void {
     if (!this.options.queryColumns) return;
     let columns: ResultColumn[] = [];
@@ -1552,9 +1578,10 @@ export class Checker {
 
   /** `Новый Запрос("ВЫБРАТЬ …")` → колонки текста. */
   private queryTextOfNewQuery(e: A.NewExpression): T.StructType | null {
-    if (e.typeName.join(".").toLowerCase() !== "запрос") return null;
+    if (!e.typeName.join(".").toLowerCase().endsWith("запрос")) return null;
     const text = e.args[0];
     if (!text || text.kind !== "StringLiteral") return null;
+    this.noteQueryLiteral(e);
     return this.queryTextVars.get(`$${text.value}`) ?? null;
   }
 
@@ -1882,25 +1909,6 @@ export class Checker {
           this.options.onType?.(propertySpan(e.span, e.property), textHint);
           return textHint;
         }
-        // Колонки результата по имени переменной (`Выборка.Поле`): у известной
-        // выборки неизвестное поле — ошибка, до общего правила «открытости».
-        if (e.object.kind === "NameExpression") {
-          const cols = this.queryResultVars.get(e.object.name.toLowerCase());
-          if (cols) {
-            const field = this.isCalleeOfCall(e) ? null : queryColumnType(cols, e.property);
-            if (field !== null) {
-              // Редактору важно поставить тип на само поле (`Выборка.Артикул`):
-              // перекрываем общий `onType(e.span)` для всего выражения.
-              this.options.onType?.(propertySpan(e.span, e.property), field);
-              return field;
-            }
-            this.suppressTop = e;
-            if (!this.isCalleeOfCall(e)) {
-              this.diagnostics.error(e.span, `Результат запроса не содержит колонки "${e.property}"`, "E3032");
-              return T.ANY;
-            }
-          }
-        }
         const objT = this.checkExpr(e.object);
         // Если это callee вызова (…), диагностику выдаст CallExpression.
         if (this.isCalleeOfCall(e)) return this.propertyTypeFor(objT, e.property) ?? T.ANY;
@@ -1910,14 +1918,17 @@ export class Checker {
           this.options.onType?.(propertySpan(e.span, e.property), T.UNDEFINED);
           return T.UNDEFINED;
         }
-        // Колонки результата по типу получателя (`Запрос.Выполнить().Выбрать()`
-        // — тип уже `QueryResult<…>`) — до общего «нет члена».
+        // `Запрос.Выполнить().Выбрать().Поле`: колонки известны — тип из них,
+        // а неизвестное поле это ошибка, не «открытость».
         if (objT.kind === "QueryResult") {
           const field = queryColumnType(objT.columns, e.property);
           if (field !== null) {
             this.options.onType?.(propertySpan(e.span, e.property), field);
             return field;
           }
+          this.diagnostics.error(e.span, `Результат запроса не содержит колонки "${e.property}"`, "E3032");
+          this.suppressTop = e;
+          return T.ANY;
         }
         const fieldType = this.propertyTypeFor(objT, e.property);
         if (fieldType === null) {
@@ -2700,8 +2711,8 @@ function columnTypeToChecker(t: ColumnType): T.Type {
     case "union":
       return T.union(t.members.map(columnTypeToChecker));
     case "ref":
-      // Ссылки метаданных в модели типов чекера — не проверяются (это «Любой»),
-      // кроме перечислений: у значения известны `Имя`/`Наименование`.
+      // Ссылки метаданных (`Документ.X`) в модели типов чекера — «Любой»:
+      // реквизиты по ним не проверяются (в чекере нет модели метаданных).
       return T.ANY;
   }
 }

@@ -13,6 +13,8 @@ export interface MethodSig {
   params?: Type[];
   /** If true, check arity but accept any argument types. */
   variadic?: boolean;
+  /** Это свойство (поле), а не метод: `Выборка.Колонка`, `Структура.Поле`. */
+  property?: boolean;
   /**
    * Дополнительные сигнатуры-шаблоны: тип результата зависит от типа
    * functional-параметра (Отобразить/Отфильтровать/Свернуть).

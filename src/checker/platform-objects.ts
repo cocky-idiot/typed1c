@@ -13,6 +13,8 @@ export interface MethodSig {
   params?: Type[];
   /** Accept any number/type of arguments (platform variadic). */
   variadic?: boolean;
+  /** Это свойство (поле), а не метод: `Выборка.Колонка`, `Структура.Поле`. */
+  property?: boolean;
 }
 
 export interface ObjectDef {
