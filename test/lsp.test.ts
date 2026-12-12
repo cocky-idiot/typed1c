@@ -138,3 +138,93 @@ test("frameMessage uses Content-Length header", () => {
   const framed = frameMessage({ jsonrpc: "2.0", method: "x", params: {} });
   assert.match(framed, /^Content-Length: \d+\r\n\r\n/);
 });
+
+// ===== типы литеральных запросов (с --decls) =====
+
+const QUERY_MODEL = {
+  tableColumns: (t: string) =>
+    t.toLowerCase() === "справочник.номенклатура"
+      ? new Map([
+          ["Артикул", { kind: "primitive" as const, name: "Строка" as const }],
+          ["Вес", { kind: "primitive" as const, name: "Число" as const }],
+        ])
+      : null,
+  refColumns: () => null,
+};
+
+function setupWithQueries() {
+  const conn = new FakeConnection();
+  const server = new TypedBslServer(conn, {
+    strict: false,
+    queryColumns: (text) => {
+      // Минимальный разбор: `ВЫБРАТЬ Н.Артикул КАК Артикул` по модели.
+      // `ВЫБРАТЬ Н.Артикул КАК Артикул` (Кириллица — не `\w`).
+      const columns = [...text.matchAll(/(\p{L}+)\.(\p{L}+)\s+КАК\s+(\p{L}+)/gu)].map((m) => {
+        const field = (m[2] ?? "").toLowerCase();
+        const type =
+          QUERY_MODEL.tableColumns("Справочник.Номенклатура")?.get(field === "артикул" ? "Артикул" : "Вес") ??
+          { kind: "dynamic" as const };
+        return { name: m[3]!, type };
+      });
+      return { columns };
+    },
+  });
+  server.listen();
+  conn.request("initialize", { processId: null, rootUri: null, capabilities: {} });
+  conn.notify("initialized", {});
+  return { conn };
+}
+
+const QUERY_TEXT = `Тип К = Структура<{ Артикул: Строка }>;
+
+Процедура P()
+	Запрос = Новый Запрос;
+	Запрос.Текст = "ВЫБРАТЬ Н.Артикул КАК Артикул ИЗ Справочник.Номенклатура КАК Н";
+	Выборка = Запрос.Выполнить().Выбрать();
+	Пока Выборка.Следующий() Цикл
+		А: Строка = Выборка.Артикул;
+	КонецЦикла;
+КонецПроцедуры`;
+
+test("hover по полю выборки показывает тип колонки из текста запроса", () => {
+  const { conn } = setupWithQueries();
+  conn.notify("textDocument/didOpen", { textDocument: { uri: URI, version: 1, text: QUERY_TEXT } });
+  const line = QUERY_TEXT.split("\n")[7]!;
+  const character = line.indexOf("Артикул") + 2;
+  conn.request("textDocument/hover", { textDocument: { uri: URI }, position: { line: 7, character } });
+  const hover = conn.sent[conn.sent.length - 1] as JsonRpcResponse;
+  assert.ok(hover.result, "hover должен вернуть тип поля выборки");
+  const value = (hover.result as { contents: { value: string } }).contents.value;
+  assert.match(value, /Артикул.*Строка/);
+});
+
+test("code action предлагает декларации типов запросов", () => {
+  const { conn } = setupWithQueries();
+  conn.notify("textDocument/didOpen", { textDocument: { uri: URI, version: 1, text: QUERY_TEXT } });
+  conn.request("textDocument/codeAction", {
+    textDocument: { uri: URI },
+    range: { start: { line: 0, character: 0 }, end: { line: 0, character: 0 } },
+    context: { diagnostics: [] },
+  });
+  const res = conn.sent[conn.sent.length - 1] as JsonRpcResponse;
+  assert.ok(Array.isArray(res.result));
+  const actions = res.result as { title: string; edit: { changes: Record<string, { newText: string }[]> } }[];
+  assert.equal(actions.length, 1, JSON.stringify(actions));
+  assert.match(actions[0]!.title, /типы запросов/);
+  const newText = actions[0]!.edit.changes[URI]![0]!.newText;
+  assert.match(newText, /Тип ТекстЗапроса_test_\d+ = ТекстЗапроса<Структура<\{/);
+  assert.match(newText, /#1c ТекстЗапроса_test_\d+ = ТекстЗапроса_test_\d+;/);
+  assert.match(newText, /Артикул: Строка/);
+});
+
+test("без --decls code action не предлагается", () => {
+  const { conn } = setup();
+  conn.notify("textDocument/didOpen", { textDocument: { uri: URI, version: 1, text: QUERY_TEXT } });
+  conn.request("textDocument/codeAction", {
+    textDocument: { uri: URI },
+    range: { start: { line: 0, character: 0 }, end: { line: 0, character: 0 } },
+    context: { diagnostics: [] },
+  });
+  const res = conn.sent[conn.sent.length - 1] as JsonRpcResponse;
+  assert.deepEqual(res.result, []);
+});

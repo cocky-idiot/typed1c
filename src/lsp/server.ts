@@ -14,12 +14,20 @@ import { parse } from "../parser/parser.js";
 import type * as A from "../ast/nodes.js";
 import type { Span } from "../ast/span.js";
 import { DiagnosticBag } from "../diagnostics.js";
-import { check } from "../checker/checker.js";
+import { Checker } from "../checker/checker.js";
 import { inferTypeAt } from "./infer.js";
+import { queryTypeDeclarations } from "./query-types.js";
+import { collectObservations, typeAtOffset } from "./type-at-offset.js";
+import type { ColumnType } from "../tooling/query.js";
 import type { Connection, JsonRpcRequest, JsonRpcNotification, JsonRpcResponse } from "./connection.js";
 
 export interface ServerOptions {
   strict: boolean;
+  /**
+   * Разбор текста запроса в колонки с типами (из `tsl queries --decls …`).
+   * Если не задан, типы литералов `"ВЫБРАТЬ …"` не выводятся.
+   */
+  queryColumns?: (text: string) => { columns: { name: string; type: ColumnType }[] };
 }
 
 interface Document {
@@ -64,6 +72,7 @@ export class TypedBslServer {
               textDocumentSync: 1, // full
               hoverProvider: true,
               definitionProvider: true,
+              codeActionProvider: true,
             },
             serverInfo: { name: "typed-bsl", version: "0.1.0" },
           });
@@ -94,6 +103,9 @@ export class TypedBslServer {
           return;
         case "textDocument/definition":
           this.reply(id, this.definition(msg.params));
+          return;
+        case "textDocument/codeAction":
+          this.reply(id, this.codeActions(msg.params));
           return;
         default:
           if (isRequest) this.fail(id, -32601, `Unsupported method: ${msg.method}`);
@@ -145,13 +157,30 @@ export class TypedBslServer {
 
   // ===== diagnostics =====
 
-  private checkDocument(uri: string): { file: A.SourceFile; bag: DiagnosticBag } | null {
+  private checkDocument(uri: string): { file: A.SourceFile; bag: DiagnosticBag; module: string } | null {
     const doc = this.docs.get(uri);
     if (!doc) return null;
     const path = uriToPath(uri);
     const { file, diagnostics } = parse(path, doc.text);
-    if (!diagnostics.hasErrors) check(file, { strict: this.options.strict }, diagnostics);
-    return { file, bag: diagnostics };
+    const module = moduleNameOf(path);
+    if (!diagnostics.hasErrors) {
+      new Checker(diagnostics, {
+        strict: this.options.strict,
+        moduleName: module,
+        queryColumns: this.options.queryColumns,
+      }).checkModule(file);
+    }
+    return { file, bag: diagnostics, module };
+  }
+
+  /** Чекер модуля с подключённым разбором запросов (для hover и действий). */
+  private queryChecker(module: string): Checker | null {
+    if (!this.options.queryColumns) return null;
+    return new Checker(new DiagnosticBag(), {
+      strict: this.options.strict,
+      moduleName: module,
+      queryColumns: this.options.queryColumns,
+    });
   }
 
   private publishDiagnostics(uri: string): void {
@@ -176,14 +205,78 @@ export class TypedBslServer {
   private hover(params: unknown): unknown {
     const p = params as { textDocument: { uri: string }; position: LspPosition };
     const res = this.checkDocument(p.textDocument.uri);
-    if (!res) return null;
-    const offset = positionToOffset(this.docs.get(p.textDocument.uri)!.text, p.position);
+    const doc = this.docs.get(p.textDocument.uri);
+    if (!res || !doc) return null;
+    const offset = positionToOffset(doc.text, p.position);
+    // Сначала типы, выведенные чекером (выборка/результат запроса, поля
+    // колонок) — они точнее, чем статический разбор имён.
+    const hint = this.queryTypeHint(res, doc.text, offset);
+    if (hint) {
+      const name = identifierAt(doc.text, offset);
+      return {
+        contents: { kind: "markdown", value: `**${name ?? hint.text}**: \`${hint.type}\`` },
+        range: spanToRange(hint.span),
+      };
+    }
     const info = inferTypeAt(res.file, offset);
     if (!info) return null;
     return {
       contents: { kind: "markdown", value: `**${info.name}**: \`${info.type}\`` },
       range: spanToRange(info.span),
     };
+  }
+
+  /** Тип под курсором с учётом выведенных колонок запросов. */
+  private queryTypeHint(
+    res: { file: A.SourceFile; module: string },
+    source: string,
+    offset: number,
+  ): ReturnType<typeof typeAtOffset> {
+    const qc = this.options.queryColumns;
+    if (!qc) return null;
+    const observations = collectObservations(res.file, {
+      strict: this.options.strict,
+      moduleName: res.module,
+      queryColumns: qc,
+    });
+    return typeAtOffset(source, observations, offset);
+  }
+
+  // ===== code actions: типы запросов =====
+
+  private codeActions(params: unknown): unknown {
+    const p = params as { textDocument: { uri: string } };
+    if (!this.options.queryColumns) return [];
+    const res = this.checkDocument(p.textDocument.uri);
+    const doc = this.docs.get(p.textDocument.uri);
+    if (!res || !doc) return [];
+    const checker = this.queryChecker(res.module);
+    if (!checker) return [];
+    const queries = checker.scanQueries(res.file);
+    if (queries.length === 0) return [];
+    // Уже объявленные псевдонимы типов — не дублируем.
+    const existing = new Set<string>();
+    for (const item of res.file.items) {
+      if (item.kind === "TypeAliasDecl") existing.add(item.name.toLowerCase());
+    }
+    const edits = queryTypeDeclarations(queries, moduleNameOf(uriToPath(p.textDocument.uri)), existing);
+    return edits.map((e) => ({
+      title: e.title,
+      kind: "quickfix",
+      edit: {
+        changes: {
+          [p.textDocument.uri]: [
+            {
+              range: {
+                start: { line: e.line, character: e.character },
+                end: { line: e.line, character: e.character },
+              },
+              newText: e.text,
+            },
+          ],
+        },
+      },
+    }));
   }
 
   // ===== definition =====
@@ -211,6 +304,12 @@ export class TypedBslServer {
   private fail(id: number | string, code: number, message: string): void {
     this.conn.send({ jsonrpc: "2.0", id, error: { code, message } });
   }
+}
+
+/** Имя модуля для меток запросов: последний сегмент пути без расширения. */
+function moduleNameOf(path: string): string {
+  const base = path.split(/[\\/]/).pop() ?? path;
+  return base.replace(/\.[^.]+$/, "");
 }
 
 function uriToPath(uri: string): string {

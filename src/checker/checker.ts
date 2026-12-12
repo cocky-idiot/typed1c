@@ -2,6 +2,7 @@
 
 import type * as A from "../ast/nodes.js";
 import type { Span } from "../ast/span.js";
+import type { ColumnType, ResultColumn } from "../tooling/query.js";
 import { DiagnosticBag } from "../diagnostics.js";
 import * as T from "../types/types.js";
 import { GLOBALS, methodsFor, resolveTypeName, collectionName, isPropertySig } from "./platform.js";
@@ -38,6 +39,13 @@ export type ReturnCheckPolicy = "off" | "warn" | "error";
 
 export interface CheckOptions {
   strict: boolean;
+  /** Имя модуля для меток запросов (`<Модуль>.<Строка>`); по умолчанию путь файла. */
+  moduleName?: string;
+  /**
+   * Разбор текста запроса в колонки с типами: если передан, чекер выводит
+   * типы колонок из литералов `Запрос.Текст = "ВЫБРАТЬ …"` (LSP/playground).
+   */
+  queryColumns?: (text: string) => { columns: ResultColumn[] };
   /**
    * Policy for functions that do not return a value on every path.
    * Defaults to "warn"; `strict` raises it to "error" unless set explicitly.
@@ -49,6 +57,16 @@ export interface CheckOptions {
    * is what an editor should show on hover.
    */
   onType?: (span: Span, type: T.Type) => void;
+}
+
+/** Запрос модуля с известными колонками — для генерации меток редактором. */
+export interface QueryWithTypes {
+  /** Текст литерала при `Запрос.Текст = "ВЫБРАТЬ …"`. */
+  text: string;
+  /** Переменная запроса (`Запрос` в `Запрос.Текст = …`). */
+  queryVar: string;
+  columns: ResultColumn[];
+  span: Span;
 }
 
 export class Checker {
@@ -81,7 +99,16 @@ export class Checker {
   private readonly queryTextVars = new Map<string, T.StructType>();
   /** Переменная → колонки её результата (`РезультатЗапроса<…>`). */
   private readonly queryResultVars = new Map<string, T.StructType>();
+  /**
+   * Запросы этого модуля с известными колонками — для редактора:
+   * `tsl queries --types` может дописать их в декларации типами.
+   */
+  private readonly queriesWithTypes: QueryWithTypes[] = [];
+  /** `Запрос.Текст = ТекстХ` → имя метки, если текст пришёл с типом. */
+  private readonly textLabels = new Map<string, string>();
   private fileName = "<module>";
+  /** Выражение, тип которого уже записан в `onType` более узким диапазоном. */
+  private suppressTop: A.Expr | null = null;
 
   constructor(
     private readonly diagnostics: DiagnosticBag,
@@ -96,6 +123,9 @@ export class Checker {
     this.queryTextTypes.clear();
     this.queryTextVars.clear();
     this.queryResultVars.clear();
+    this.textLabels.clear();
+    this.queriesWithTypes.length = 0;
+    this.fileName = this.options.moduleName ?? file.file;
     this.pushScope();
     // Привязки платформенных типов (`#1c СправочникСсылка.X = Имя;`).
     for (const item of file.items) {
@@ -751,6 +781,65 @@ export class Checker {
     visit(decl.body);
   }
 
+  /** Запросы модуля с известными колонками (после `checkModule`). */
+  queryTypes(): QueryWithTypes[] {
+    return [...this.queriesWithTypes];
+  }
+
+  /** Проверить модуль и вернуть запросы с выведенными колонками. */
+  runQueries(file: A.SourceFile): QueryWithTypes[] {
+    this.checkModule(file);
+    return this.queryTypes();
+  }
+
+  /**
+   * Только собрать запросы с колонками — без проверки типов. Для действий
+   * редактора: одно чтение литерала `Запрос.Текст = "ВЫБРАТЬ …"` по обходу AST.
+   */
+  scanQueries(file: A.SourceFile): QueryWithTypes[] {
+    const qc = this.options.queryColumns;
+    if (!qc) return [];
+    const out: QueryWithTypes[] = [];
+    const visit = (stmts: A.Statement[]): void => {
+      for (const s of stmts) {
+        if (s.kind === "AssignStatement") {
+          const t = s.target;
+          const v = s.value;
+          if (
+            t.kind === "PropertyAccessExpression" &&
+            t.property.toLowerCase() === "текст" &&
+            t.object.kind === "NameExpression" &&
+            v.kind === "StringLiteral" &&
+            QUERY_LITERAL_RE.test(v.value)
+          ) {
+            let columns: ResultColumn[] = [];
+            try {
+              columns = qc(v.value).columns ?? [];
+            } catch {
+              columns = [];
+            }
+            if (columns.length > 0) {
+              out.push({ text: v.value, queryVar: t.object.name.toLowerCase(), columns, span: v.span });
+            }
+          }
+        }
+        if (s.kind === "IfStatement") {
+          for (const b of s.branches) visit(b.body);
+          if (s.elseBody) visit(s.elseBody);
+        } else if (s.kind === "TryStatement") {
+          visit(s.tryBody);
+          visit(s.catchBody);
+        } else if (s.kind === "WhileStatement" || s.kind === "ForStatement" || s.kind === "ForEachStatement") {
+          visit(s.body);
+        } else if (s.kind === "NestedRoutine") {
+          visit(s.routine.body);
+        }
+      }
+    };
+    visit(file.items.filter((i): i is A.FunctionDecl | A.ProcedureDecl => i.kind === "FunctionDecl" || i.kind === "ProcedureDecl").flatMap((r) => r.body));
+    return out;
+  }
+
   private checkRoutine(decl: A.FunctionDecl | A.ProcedureDecl): void {
     // Подсказки типов текстов запросов из объявлений модуля (`#1c … =
     // <ТекстЗапроса<…>>`): локально в routine, чтобы схема не текла.
@@ -776,6 +865,7 @@ export class Checker {
     // разных процедур не должны «видеть» чужие типы).
     this.queryTextVars.clear();
     this.queryResultVars.clear();
+    this.textLabels.clear();
     this.scanQueryTextHint(decl);
     this.flow = makeState();
     this.loopStack.length = 0;
@@ -788,6 +878,8 @@ export class Checker {
         this.ensureAssignable(dt, ptype, p.defaultValue.span, `значение по умолчанию параметра "${p.name}"`);
       }
       this.declare(p.name, ptype, true, p.span);
+      // Серийное наблюдение (декларации) перекрывается onType(span) в checkExpr.
+      this.suppressTop = null;
       this.options.onType?.(p.nameSpan ?? p.span, ptype);
       this.flow.vars.set(p.name.toLowerCase(), { type: ptype, assigned: true });
     }
@@ -1270,6 +1362,27 @@ export class Checker {
     visit(routine.body);
   }
 
+  /**
+   * Литерал запроса при `Запрос.Текст = "ВЫБРАТЬ …"`: колонки вычисляются
+   * по декларациям (`buildMetadataModel`), если редактор их передал.
+   */
+  private rememberQuery(text: string, queryVar: string, span: Span): void {
+    if (!this.options.queryColumns) return;
+    let columns: ResultColumn[] = [];
+    try {
+      columns = this.options.queryColumns(text).columns ?? [];
+    } catch {
+      return;
+    }
+    const known = columns.some((c) => c.type.kind !== "dynamic");
+    if (!known) return;
+    const cols = queryColumnsToStruct(columns);
+    if (!cols) return;
+    this.queriesWithTypes.push({ text, queryVar, columns, span });
+    this.queryTextVars.set(queryVar, cols);
+    this.textLabels.set(queryVar, `ТекстЗапроса_${queryTypeName(this.fileName, span.start.line)}`);
+  }
+
   /** Тип текста для `Запрос.Текст`, если переменной запроса известен текст. */
   private queryTextForMember(e: A.PropertyAccessExpression): T.Type | null {
     if (e.property.toLowerCase() !== "текст") return null;
@@ -1348,9 +1461,22 @@ export class Checker {
     if (target.kind === "PropertyAccessExpression") {
       if (target.property.toLowerCase() !== "текст") return;
       if (target.object.kind !== "NameExpression") return;
-      if (value.kind === "StringLiteral") return;
+      const queryVar = target.object.name.toLowerCase();
+      if (value.kind === "StringLiteral") {
+        // `Запрос.Текст = "ВЫБРАТЬ …"` — новая метка текста.
+        if (QUERY_LITERAL_RE.test(value.value)) {
+          this.queryTextVars.delete(queryVar);
+          this.textLabels.delete(queryVar);
+          this.rememberQuery(value.value, queryVar, value.span);
+        }
+        return;
+      }
       if (valueType.kind === "QueryResult") {
-        this.queryTextVars.set(target.object.name.toLowerCase(), valueType.columns);
+        this.queryTextVars.set(queryVar, valueType.columns);
+      } else {
+        // Текст пришёл неотслеживаемым путём — метка (и подсказки) снимаются.
+        this.queryTextVars.delete(queryVar);
+        this.textLabels.delete(queryVar);
       }
       return;
     }
@@ -1413,7 +1539,10 @@ export class Checker {
 
   private checkExpr(e: A.Expr): T.Type {
     const observed = this.checkExprCore(e);
-    this.options.onType?.(e.span, observed);
+    // Поле выборки уже записано своим диапазоном — не перекрываем его
+    // типом всего выражения (`Выборка.Артикул`).
+    if (this.suppressTop === e) this.suppressTop = null;
+    else this.options.onType?.(e.span, observed);
     return observed;
   }
 
@@ -1454,6 +1583,8 @@ export class Checker {
               "W3090",
             );
           }
+          // Перекрывает onType(e.span) в `checkExpr` (наблюдение уже записано).
+          this.suppressTop = e;
           this.options.onType?.(e.span, effective);
           return effective;
         }
@@ -1603,9 +1734,12 @@ export class Checker {
           if (cols) {
             const field = this.isCalleeOfCall(e) ? null : queryColumnType(cols, e.property);
             if (field !== null) {
+              // Редактору важно поставить тип на само поле (`Выборка.Артикул`):
+              // перекрываем общий `onType(e.span)` для всего выражения.
               this.options.onType?.(propertySpan(e.span, e.property), field);
               return field;
             }
+            this.suppressTop = e;
             if (!this.isCalleeOfCall(e)) {
               this.diagnostics.error(e.span, `Результат запроса не содержит колонки "${e.property}"`, "E3032");
               return T.ANY;
@@ -1639,7 +1773,7 @@ export class Checker {
         const effective: T.Type = narrowedPath ? narrowedPath.type : fieldType;
         // Record the property's own range so hover shows `Поле: Тип`, not the
         // whole `Объект.Поле` expression with the object's type.
-        this.options.onType?.(propertySpan(e.span, e.property), effective);
+        if (this.suppressTop !== e) this.options.onType?.(propertySpan(e.span, e.property), effective);
         return effective;
       }
       case "IndexAccessExpression": {
@@ -2365,6 +2499,58 @@ function resolveTypeExprForQuery(te: A.TypeExpr): T.Type {
       return T.ANY;
   }
 }
+
+/** Колонки запроса → структура «как поля выборки» (LSP/playground). */
+function queryColumnsToStruct(columns: ResultColumn[]): T.StructType | null {
+  const fields = new Map<string, T.StructField>();
+  let known = false;
+  for (const c of columns) {
+    const type = columnTypeToChecker(c.type);
+    if (c.type.kind !== "dynamic") known = true;
+    fields.set(c.name.toLowerCase(), { name: c.name, key: c.name.toLowerCase(), type, optional: false });
+  }
+  return known ? { kind: "Struct", fields } : null;
+}
+
+/** Тип колонки запроса → модель типов чекера. */
+function columnTypeToChecker(t: ColumnType): T.Type {
+  switch (t.kind) {
+    case "primitive":
+      switch (t.name) {
+        case "Строка":
+          return T.STRING;
+        case "Число":
+          return T.NUMBER;
+        case "Булево":
+          return T.BOOLEAN;
+        case "Дата":
+          return T.DATE;
+        case "Неопределено":
+          return T.UNDEFINED;
+        case "Null":
+          return T.NULL;
+      }
+      return T.ANY;
+    case "dynamic":
+      return T.ANY;
+    case "union":
+      return T.union(t.members.map(columnTypeToChecker));
+    case "ref":
+      // Ссылки метаданных в модели типов чекера — не проверяются (это «Любой»),
+      // кроме перечислений: у значения известны `Имя`/`Наименование`.
+      return T.ANY;
+  }
+}
+
+/** Имя метки текста: `ТекстЗапроса_<Модуль>_<Строка>`. */
+export function queryTypeName(file: string, line: number): string {
+  const base = file.split(/[\\/]/).pop() ?? "Модуль";
+  const name = base.replace(/\.[^.]+$/, "").replace(/[^A-Za-zА-Яа-яЁё0-9_]/g, "_");
+  return `${name}_${line}`;
+}
+
+/** Литерал начинается с `ВЫБРАТЬ` (слово целиком) — это текст запроса. */
+const QUERY_LITERAL_RE = /^\s*ВЫБРАТЬ(?![\p{L}\p{N}_])/iu;
 
 const QUERY_PRIMITIVES: Record<string, T.Type> = {
   строка: T.STRING,
