@@ -518,11 +518,25 @@ function renderReferenceStructs(obj: ObjectDecl): { types: string; maps: string 
   const struct =
     `Тип ${baseName} = Структура<{\n${fields.join(",\n")}\n}>;\n` +
     `Тип ${structName} = ${baseName};`;
+  // Табличные части: отдельные структуры `X.<ТЧ>`, доступные в запросах как
+  // `Справочник.X.<ТЧ>`.
+  const tsTypes = obj.tabularSections.map((ts) => {
+    const cols = ts.attributes.map((a) => `\t${safeFieldName(a.name)}: ${renderRefType(a.type)}`);
+    if (cols.length === 0) return "";
+    return `Тип ${obj.name}ТабличнаяЧасть_${ts.name} = Структура<{\n${cols.join(",\n")}\n}>;`;
+  });
+  const tsNonEmpty = tsTypes.filter((t) => t.length > 0);
+  const withTs = tsNonEmpty.length > 0 ? struct + "\n" + tsNonEmpty.join("\n") : struct;
+  // Привязки табличных частей: `Справочник.X.ТЧ = XТабличнаяЧасть_ТЧ`.
+  const tsMaps = obj.tabularSections.map(
+    (ts) => `#1c ${refParts!.prefix.replace("Ссылка", "")}.${obj.name}.${ts.name} = ${obj.name}ТабличнаяЧасть_${ts.name};`,
+  );
   const maps = [
     `#1c ${refParts.prefix}.${obj.name} = ${baseName};`,
     `#1c ${refParts.objectPrefix}.${obj.name} = ${baseName};`,
+    ...tsMaps,
   ].join("\n");
-  return { types: struct, maps };
+  return { types: withTs, maps };
 }
 
 /** Суффикс вида метаданных для уникализации одноимённых объектов. */
