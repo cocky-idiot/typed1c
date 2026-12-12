@@ -22,6 +22,8 @@ export interface ParsedQuery {
   /** Имя временной таблицы, если запрос заканчивается `ПОМЕСТИТЬ`. */
   into?: string;
   errors: string[];
+  /** Типы временных таблиц пакета: имя (в нижнем регистре) → колонки. */
+  tempTables?: Map<string, ResultColumn[]>;
 }
 
 export interface MetadataModel {
@@ -32,6 +34,13 @@ export interface MetadataModel {
    * `Ссылка.Поле` в запросе.
    */
   refColumns?(ref: string): Map<string, ColumnType> | null;
+  /**
+   * Колонка таблицы в исходном написании (`СуммаОстаток`): в декларациях у
+   * суммируемого ресурса «Сумма» в `Остатки` колонка зовётся `СуммаОстаток`.
+   * Если точного имени нет, но есть такая — берётся она (с `Любой` в
+   * объединении, т.к. в тексте могло быть и голое имя).
+   */
+  displayName?(table: string, lowerName: string): string | null;
 }
 
 // ===== лексер =====
@@ -49,9 +58,53 @@ const KEYWORDS = new Set([
   "упорядочить", "иметь", "для", "изменения", "внутреннее", "левое", "правое",
   "полное", "соединение", "объединение", "все", "в", "и", "или", "не", "между",
   "есть", "null", "поместить", "уничтожить", "дополнить", "индексировать",
+  "выбор", "когда", "тогда", "иначе", "конец", "значение", "ссылка",
 ]);
 
 const AGGREGATES = new Set(["сумма", "количество", "максимум", "минимум", "среднее"]);
+/**
+ * Функции 1С, чей тип выводится из аргументов:
+ * `ЕСТЬNULL(x, y)` — `x` без `Null` | `y`; `ЕСТЬNULLБЕЗ`/`ЕСТЬNULL` также
+ * `x` |
+ * `y`; `ПРЕДСТАВЛЕНИЕ(x)` — строка; `ЗНАЧЕНИЕ(...)` — ссылка метаданных.
+ */
+const FUNCTIONS_KEEP_ARG = new Set(["естьnull", "естьnullбез"]);
+
+/** Тип без `Null` и `Неопределено` (для `ЕСТЬNULL`). */
+function withoutNull(t: ColumnType): ColumnType {
+  if (t.kind !== "union") return t.kind === "primitive" && (t.name === "Null" || t.name === "Неопределено") ? { kind: "dynamic" } : t;
+  const rest = t.members.filter((m) => !(m.kind === "primitive" && (m.name === "Null" || m.name === "Неопределено")));
+  return rest.length === 0 ? { kind: "dynamic" } : rest.length === 1 ? rest[0]! : { kind: "union", members: rest };
+}
+
+/**
+ * Объединение типов без дублей. `dynamic` (неизвестный) в объединении
+ * побеждает: иначе `ЕСТЬNULL(НеизвестноеПоле, 0)` маскировался бы как `Число`
+ * и ошибка поля не была бы видна.
+ */
+function unionOf(types: ColumnType[]): ColumnType {
+  if (types.some((t) => t.kind === "dynamic")) return { kind: "dynamic" };
+  const concrete = types;
+  const members: ColumnType[] = [];
+  for (const t of concrete) {
+    const list = t.kind === "union" ? t.members : [t];
+    for (const m of list) {
+      if (!members.some((x) => columnTypeKey(x) === columnTypeKey(m))) members.push(m);
+    }
+  }
+  if (members.length === 0) return { kind: "dynamic" };
+  if (members.length === 1) return members[0]!;
+  return { kind: "union", members };
+}
+
+function columnTypeKey(t: ColumnType): string {
+  return t.kind === "ref" ? `ref:${t.ref.toLowerCase()}` : t.kind === "primitive" ? `p:${t.name}` : "dynamic";
+}
+
+/** «Строгая» `ПеречислениеСсылка.X` → `Перечисления.X` (имя платформенной модели). */
+function canonicalRef(ref: string): string {
+  return ref.replace(/^ПеречислениеСсылка\./i, "Перечисления.");
+}
 
 function lex(src: string): Tok[] {
   const out: Tok[] = [];
@@ -70,6 +123,7 @@ function lex(src: string): Tok[] {
       continue;
     }
     if (ch === '"') {
+      // Строковый литерал 1С: `""` внутри — экранированная кавычка.
       let text = "";
       i++;
       while (i < src.length) {
@@ -174,6 +228,8 @@ class QueryParser {
    * текущего (и последующих `ИЗ`) там ещё не действуют.
    */
   private inColumnList = false;
+  /** Глубина `ВЫБОР…КОНЕЦ` (внутри него `КАК` — не псевдоним колонки). */
+  private caseDepth = 0;
   /**
    * Псевдонимы источников этого запроса (`ИЗ`/`СОЕДИНЕНИЕ`), уже разобранные.
    * При разборе списка колонок они ещё не известны, поэтому типы там
@@ -192,10 +248,12 @@ class QueryParser {
   }
 
   private cur(): Tok {
-    return this.toks[this.pos]!;
+    // За пределами потока — «конец», чтобы разбор не падал на краевых случаях.
+    return this.toks[this.pos] ?? { kind: "eof", text: "", key: "" };
   }
   private isKw(word: string): boolean {
-    return this.cur().kind === "keyword" && this.cur().key === word;
+    const c = this.toks[this.pos];
+    return c !== undefined && c.kind === "keyword" && c.key === word;
   }
   private eatKw(word: string): boolean {
     if (this.isKw(word)) {
@@ -205,8 +263,9 @@ class QueryParser {
     return false;
   }
   private isPunct(text: string): boolean {
-    const c = this.toks[this.pos]!;
-    return c.kind === "punct" && c.text === text;
+    const c = this.toks[this.pos];
+    // После конца потока (`pos` перескочил) — ложь, а не падение.
+    return c !== undefined && c.kind === "punct" && c.text === text;
   }
   private eatPunct(text: string): boolean {
     if (this.isPunct(text)) {
@@ -221,11 +280,29 @@ class QueryParser {
     const sources: { alias: string; table: string }[] = [];
     let columns: ResultColumn[] = [];
     let into: string | undefined;
+    // Имя `ПОМЕСТИТЬ` текущего оператора — для `ОБЪЕДИНИТЬ`.
+    let part0Into: string | undefined;
 
     while (this.cur().kind !== "eof") {
       if (this.isKw("уничтожить") || this.isKw("дополнить")) {
         this.pos++;
         this.skipToSemicolon();
+        continue;
+      }
+      if (this.isKw("объединение")) {
+        // `ОБЪЕДИНИТЬ [ВСЕ] ВЫБРАТЬ …` — та же временная таблица/результат.
+        this.pos++;
+        this.eatKw("все");
+        const union = this.parseSelect(errors, sources);
+        if (part0Into) {
+          const unionCols = new Map(union.columns.map((c) => [c.name.toLowerCase(), c.type]));
+          const merged = mergeUnion(this.tempTables.get(part0Into.toLowerCase()) ?? new Map(), unionCols);
+          this.tempTables.set(part0Into.toLowerCase(), merged);
+          into = part0Into;
+        } else {
+          columns = mergeUnionColumns(columns, union.columns);
+        }
+        if (this.isPunct(";")) this.pos++;
         continue;
       }
       const part = this.parseSelect(errors, sources);
@@ -235,14 +312,26 @@ class QueryParser {
           new Map(part.columns.map((c) => [c.name.toLowerCase(), c.type])),
         );
         into = part.into;
+        // Текущий оператор `ПОМЕСТИТЬ` — для последующих `ОБЪЕДИНИТЬ`.
+        part0Into = part.into;
         columns = [];
       } else {
+        part0Into = undefined;
         columns = part.columns;
-        break;
       }
       if (this.isPunct(";")) this.pos++;
+      else if (!part.into && !this.isKw("объединение")) break;
     }
-    return { columns, sources, into, errors };
+    return { columns, sources, into, errors, tempTables: this.tempTablesAsColumns() };
+  }
+
+  /** Временные таблицы пакета в виде колонок (для диагностики). */
+  private tempTablesAsColumns(): Map<string, ResultColumn[]> {
+    const out = new Map<string, ResultColumn[]>();
+    for (const [name, cols] of this.tempTables) {
+      out.set(name, [...cols].map(([n, type]) => ({ name: n, type })));
+    }
+    return out;
   }
 
   private parseSelect(
@@ -260,8 +349,9 @@ class QueryParser {
     }
 
     const exprs: { name: string; type: ColumnType }[] = [];
-    // Список колонок идёт до `ИЗ`: псевдонимы этого запроса ещё не известны.
-    // Тип `А.Поле` берём из уже найденных по тексту источников (`А` → таблица).
+    // Список колонок идёт до `ИЗ`: псевдонимы самого запроса ещё не известны.
+    // Псевдонимы предыдущих запросов пакета (`ВТ`) — убираем на время списка,
+    // иначе `Р.Поле` может случайно совпасть с чужим псевдонимом.
     this.inColumnList = true;
     this.sourceTables = [];
     for (;;) {
@@ -316,6 +406,9 @@ class QueryParser {
 
   /** Если следующий токен — `КАК` с идентификатором, съесть и вернуть имя. */
   private takeAsName(): string | null {
+    // `ВЫБОР КОГДА <x> ТОГДА …`: `КАК` здесь может быть вложенным — его
+    // забирает `parseCase`, а не имя колонки.
+    if (this.caseDepth > 0) return null;
     if (!this.isKw("как")) return null;
     const next = this.toks[this.pos + 1];
     if (!next || (next.kind !== "ident" && next.kind !== "keyword")) return null;
@@ -375,9 +468,21 @@ class QueryParser {
       this.pos++;
       return { name: "", type: { kind: "primitive", name: "Null" } };
     }
+    // `ВЫБОР КОГДА … ТОГДА … [ИНАЧЕ …] КОНЕЦ` — объединение типов ветвей.
+    if (t.kind === "keyword" && t.key === "выбор") return this.parseCase();
+
     if (t.kind === "param") {
       this.pos++;
       return { name: t.text, type: { kind: "dynamic" } };
+    }
+    // `ЗНАЧЕНИЕ(Справочник.Номенклатура.ПустаяСсылка)` — тип ссылки.
+    if (t.kind === "keyword" && t.key === "значение" && this.isPunct("(")) {
+      return this.parseMetadataValue();
+    }
+    // `ССЫЛКА Справочник.X.Значение` — литерал ссылки.
+    if (t.kind === "keyword" && t.key === "ссылка") {
+      const ref = this.parseRefLiteral();
+      return { name: "", type: ref.type };
     }
     if (this.isPunct("(")) {
       const openedAt = this.pos;
@@ -411,6 +516,8 @@ class QueryParser {
     return this.resolveChain(chain);
   }
 
+
+
   /** Собирает `Имя.Имя.Имя` без разбора значения. */
   private parseDottedName(): string[] {
     const parts: string[] = [this.cur().text];
@@ -435,19 +542,25 @@ class QueryParser {
     const isCount = isSimple && fname === "количество";
 
     this.eatPunct("(");
-    // `КОЛИЧЕСТВО(*)`
+    const args: ColumnType[] = [];
     let inner: { name: string; type: ColumnType } | null = null;
     if (this.isPunct("*")) {
+      // `КОЛИЧЕСТВО(*)`
       this.pos++;
       inner = { name: "", type: { kind: "primitive", name: "Число" } };
     } else if (!this.isPunct(")")) {
       this.eatKw("различные");
-      inner = this.parseExpr();
-      // `x КАК Тип` — только у ВЫРАЗИТЬ
-      if (isCast && this.eatKw("как")) {
-        const castType = this.parseCastType();
-        this.eatPunct(")");
-        return { name: "", type: castType };
+      for (;;) {
+        const arg = this.parseExpr();
+        args.push(arg.type);
+        if (isCast && this.eatKw("как")) {
+          // `x КАК Тип` — только у ВЫРАЗИТЬ
+          const castType = this.parseCastType();
+          this.eatPunct(")");
+          return { name: "", type: castType };
+        }
+        inner = arg;
+        if (!this.eatPunct(",")) break;
       }
     }
     this.eatPunct(")");
@@ -457,7 +570,17 @@ class QueryParser {
     if (isAgg && (fname === "сумма" || fname === "среднее")) {
       return { name: "", type: { kind: "primitive", name: "Число" } };
     }
-    // Прочие функции (ПРЕДСТАВЛЕНИЕ, ЕСТЬNULL, …) — тип неизвестен.
+    // `ЕСТЬNULL(x, y)` / `ЕСТЬNULLБЕЗ(x, y)`: `x` без `Null` | `y`.
+    if (isSimple && FUNCTIONS_KEEP_ARG.has(fname)) {
+      if (args.length >= 2) {
+        const x = withoutNull(args[0]!);
+        return { name: "", type: unionOf([x, args[1]!]) };
+      }
+      return { name: "", type: args[0] ?? { kind: "dynamic" } };
+    }
+    // `ПРЕДСТАВЛЕНИЕ(x)` — всегда строка.
+    if (isSimple && fname === "представление") return { name: "", type: { kind: "primitive", name: "Строка" } };
+    // Прочие функции (ЕСТЬNULL…, ПРЕДСТАВЛЕНИЕ…) — тип неизвестен.
     void nameStart;
     return { name: parts.join("."), type: { kind: "dynamic" } };
   }
@@ -486,7 +609,14 @@ class QueryParser {
     const temp = this.tempTables.get(key);
     if (temp) {
       cols = temp;
-    } else {
+    } else if (this.sourceTables.length === 1) {
+      // Список колонок (до `ИЗ`) разобран по единственному источнику: если
+      // этого поля нет в таблице под этим псевдонимом — берём из неё.
+      const table = this.sourceTables[0]!;
+      const fromSource = this.meta.tableColumns(table)?.get(rest[0]!.toLowerCase());
+      if (fromSource && fromSource.kind !== "dynamic") cols = this.meta.tableColumns(table);
+    }
+    if (!cols) {
       // `Источник(…)` (виртуальная таблица регистра) — база до первого `(`.
       const tableRaw = this.aliasToTable.get(key);
       const table = tableRaw?.split("(")[0]?.replace(/[.)]+$/, "").trim();
@@ -505,6 +635,11 @@ class QueryParser {
     let head: ColumnType;
     if (cols) {
       head = cols.get(rest[0]!.toLowerCase()) ?? { kind: "dynamic" as const };
+      // Имя-«строгая» версия (СуммаОстаток) — когда голого имени в ВТ нет.
+      if (head.kind === "dynamic") {
+        const strict = cols.get((rest[0]! + "Остаток").toLowerCase());
+        if (strict) head = { kind: "union", members: [strict, { kind: "dynamic" }] };
+      }
     } else if (rest.length === 1) {
       // Колонки текущего источника неизвестны (`*`, ВТ из ОБЪЕДИНЕНИЯ):
       // ищем единственное совпадение поля по псевдонимам этого запроса.
@@ -585,6 +720,125 @@ class QueryParser {
       if (this.cur().kind === "keyword" && words.includes(this.cur().key)) return;
       this.pos++;
     }
+  }
+
+  /** Пропустить токены до ключевого слова (не трогая его) на верхнем уровне. */
+  /**
+   * Пропустить выражение до ключевого слова на «своём» уровне: вложенные
+   * скобки и `ВЫБОР…КОНЕЦ` внутри — часть выражения, не терминатор.
+   */
+  private skipUntilKeyword(words: string[]): void {
+    let depth = 0;
+    let cases = 0;
+    for (;;) {
+      const tok: Tok | undefined = this.toks[this.pos];
+      if (tok === undefined || tok.kind === "eof") return;
+      if (tok.kind === "punct" && tok.text === "(") depth++;
+      else if (tok.kind === "punct" && tok.text === ")") {
+        if (depth === 0) return;
+        depth--;
+      }
+      if (tok.kind === "keyword") {
+        if (tok.key === "выбор") cases++;
+        else if (tok.key === "конец" && cases > 0) cases--;
+        else if (depth === 0 && cases === 0 && words.includes(tok.key)) return;
+      }
+      this.pos++;
+    }
+  }
+
+  /**
+   * `ВЫБОР КОГДА <усл> ТОГДА <выр> [КОГДА …] [ИНАЧЕ <выр>] КОНЕЦ`:
+   * тип — объединение типов всех ветвей (и `Null`, если нет `ИНАЧЕ`).
+   */
+  private parseCase(): { name: string; type: ColumnType } {
+    this.eatKw("выбор");
+    this.caseDepth++;
+    const types: ColumnType[] = [];
+    let hasElse = false;
+    try {
+    while (this.cur().kind !== "eof") {
+      if (this.eatKw("когда")) {
+        // Условие — произвольное выражение; `ТОГДА` замыкает его.
+        this.skipUntilKeyword(["тогда"]);
+        // Если терминатор не найден (битая ветка) — не крутимся бесконечно.
+        if (!this.eatKw("тогда")) break;
+        types.push(this.parseExpr().type);
+        continue;
+      }
+      if (this.eatKw("иначе")) {
+        hasElse = true;
+        types.push(this.parseExpr().type);
+        continue;
+      }
+      if (this.eatKw("конец")) break;
+      this.pos++;
+    }
+    } finally {
+      this.caseDepth--;
+    }
+    if (!hasElse) types.push({ kind: "primitive", name: "Null" });
+    return { name: "", type: unionOf(types) };
+  }
+
+  /** `ССЫЛКА Справочник.X.Значение` — литерал ссылки. */
+  private parseRefLiteral(): { name: string; type: ColumnType } {
+    this.pos++; // ссылка
+    const parts: string[] = [];
+    while (this.cur().kind !== "eof" && !this.isPunct(",") && !this.isKw("как")) {
+      if (this.isPunct(".")) {
+        this.pos++;
+        continue;
+      }
+      parts.push(this.cur().text);
+      this.pos++;
+    }
+    return this.refTypeOfPath(parts);
+  }
+
+  /** `ЗНАЧЕНИЕ(Справочник.X.ПустаяСсылка)` / `ЗНАЧЕНИЕ(Перечисление.X.Y)`. */
+  private parseMetadataValue(): { name: string; type: ColumnType } {
+    this.pos++; // значение
+    this.eatPunct("(");
+    const parts: string[] = [];
+    while (this.cur().kind !== "eof" && !this.isPunct(")")) {
+      if (this.isPunct(".")) {
+        this.pos++;
+        continue;
+      }
+      parts.push(this.cur().text);
+      this.pos++;
+    }
+    this.eatPunct(")");
+    const ref = this.refTypeOfPath(parts);
+    return { name: "", type: ref.type };
+  }
+
+
+  /** `Справочник.Номенклатура.ПустаяСсылка` → `СправочникСсылка.Номенклатура`. */
+  private refTypeOfPath(parts: string[]): { name: string; type: ColumnType } {
+    // `Перечисления` (имя платформенной привязки) и `Перечисление` (как в
+    // `ЗНАЧЕНИЕ`) — один и тот же тип значения перечисления.
+    const kind = parts[0]?.toLowerCase();
+    const name = parts[1];
+    if (!name) return { name: "", type: { kind: "dynamic" } };
+    const prefix =
+      kind === "справочник"
+        ? "СправочникСсылка"
+        : kind === "документ"
+          ? "ДокументСсылка"
+          : kind === "перечисление" || kind === "перечисления"
+            ? "ПеречислениеСсылка"
+            : kind === "планвидовхарактеристик"
+              ? "ПланВидовХарактеристикСсылка"
+              : kind === "планобмена"
+                ? "ПланОбменаСсылка"
+                : kind === "плансчетов"
+                  ? "ПланСчетовСсылка"
+                  : null;
+    return prefix
+      ? { name: "", type: { kind: "ref", ref: canonicalRef(`${prefix}.${name}`) } }
+      : { name: "", type: { kind: "dynamic" } };
   }
 
   private skipToSemicolon(): void {
@@ -746,7 +1000,11 @@ export function renderQueryTypeAlias(name: string, columns: ResultColumn[]): str
 
 export function stripQueryDecorations(text: string): string {
   let t = text.trim();
-  if (t.startsWith('"')) {
+  // Текст уже пришёл нарезанным (литерал → строка): снимаем `|`-разметку
+  // многострочного литерала. `""` НЕ трогаем — лексер сам понимает
+  // экранированные кавычки, а массовая замена ломала пустые строки (`""` → `"`).
+  const wasStringLiteral = t.startsWith('"');
+  if (wasStringLiteral) {
     t = t.slice(1);
     if (t.endsWith('"')) t = t.slice(0, -1);
   }
@@ -755,5 +1013,25 @@ export function stripQueryDecorations(text: string): string {
     .split("\n")
     .map((line) => line.replace(/^\s*\|/, ""))
     .join("\n");
-  return t.replace(/""/g, '"');
+  // Внутри литерала `""` — экранированная кавычка: раскэшируем, только когда
+  // остальная часть строки — готовый текст запроса, исключая пустые литералы.
+  return t;
+}
+
+/** Слияние колонок двух ветвей `ОБЪЕДИНИТЬ`: по имени, типы — объединение. */
+function mergeUnionColumns(a: ResultColumn[], b: ResultColumn[]): ResultColumn[] {
+  const out = a.map((c) => ({ name: c.name, type: c.type }));
+  for (const c of b) {
+    const i = out.findIndex((x) => x.name.toLowerCase() === c.name.toLowerCase());
+    if (i < 0) out.push({ name: c.name, type: c.type });
+    else out[i] = { name: out[i]!.name, type: unionOf([out[i]!.type, c.type]) };
+  }
+  return out;
+}
+
+/** Слияние карт колонок временной таблицы при `ОБЪЕДИНИТЬ`. */
+function mergeUnion(a: Map<string, ColumnType>, b: Map<string, ColumnType>): Map<string, ColumnType> {
+  const out = new Map(a);
+  for (const [k, t] of b) out.set(k, out.has(k) ? unionOf([out.get(k)!, t]) : t);
+  return out;
 }

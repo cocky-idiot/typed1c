@@ -203,6 +203,7 @@ export class Checker {
       switch (item.kind) {
         case "TypeAliasDecl":
         case "PlatformTypeMap":
+        case "Directive":
           break;
         case "FunctionDecl":
           this.checkRoutine(item);
@@ -612,7 +613,13 @@ export class Checker {
           return calleeT.returnType;
         }
         if (e.callee.kind === "PropertyAccessExpression") {
-          const qr = this.queryCallType(e.callee) ?? this.evolveQueryCall(e.callee, this.inferExprType(e.callee.object));
+          // Колонки известны и для `Запрос.Выполнить().Выбрать()` — цепочки:
+          // `resultColumnsOfCall` проходит вложенные вызовы.
+          const chainCols = this.resultColumnsOfCall(e);
+          const qr =
+            this.queryCallType(e.callee) ??
+            this.queryResultOf(e.callee.property.toLowerCase(), chainCols) ??
+            this.evolveQueryCall(e.callee, this.inferExprType(e.callee.object));
           if (qr) return qr;
           const recvT = this.inferExprType(e.callee.object);
           const meth = methodsFor(recvT).get(e.callee.property.toLowerCase());
@@ -632,7 +639,7 @@ export class Checker {
         // Колонки результата по имени переменной (`Выборка.Поле`) — до проверки
         // «открытости»: у известной выборки неизвестное поле — ошибка.
         // Если объект — callee вызова, диагностикой займётся CallExpression.
-        if (e.object.kind === "NameExpression" && !this.isCalleeOfCall(e)) {
+        if (e.object.kind === "NameExpression") {
           const cols = this.queryResultVars.get(e.object.name.toLowerCase());
           if (cols) {
             const field = queryColumnType(cols, e.property);
@@ -803,23 +810,31 @@ export class Checker {
     const visit = (stmts: A.Statement[]): void => {
       for (const s of stmts) {
         if (s.kind === "AssignStatement") {
-          const t = s.target;
+          // `Запрос.Текст = "ВЫБРАТЬ …"` и `Запрос = Новый Запрос("ВЫБРАТЬ …")`.
           const v = s.value;
-          if (
-            t.kind === "PropertyAccessExpression" &&
-            t.property.toLowerCase() === "текст" &&
-            t.object.kind === "NameExpression" &&
-            v.kind === "StringLiteral" &&
-            QUERY_LITERAL_RE.test(v.value)
-          ) {
+          let text: string | null = null;
+          let queryVar: string | null = null;
+          if (s.target.kind === "PropertyAccessExpression" && s.target.property.toLowerCase() === "текст") {
+            if (s.target.object.kind === "NameExpression" && v.kind === "StringLiteral") {
+              text = v.value;
+              queryVar = s.target.object.name.toLowerCase();
+            }
+          } else if (s.target.kind === "NameExpression" && v.kind === "NewExpression") {
+            const arg = v.args[0];
+            if (v.typeName.join(".").toLowerCase() === "запрос" && arg && arg.kind === "StringLiteral") {
+              text = arg.value;
+              queryVar = s.target.name.toLowerCase();
+            }
+          }
+          if (text !== null && queryVar !== null && QUERY_LITERAL_RE.test(text)) {
             let columns: ResultColumn[] = [];
             try {
-              columns = qc(v.value).columns ?? [];
+              columns = qc(text).columns ?? [];
             } catch {
               columns = [];
             }
             if (columns.length > 0) {
-              out.push({ text: v.value, queryVar: t.object.name.toLowerCase(), columns, span: v.span });
+              out.push({ text, queryVar, columns, span: v.span });
             }
           }
         }
@@ -985,6 +1000,13 @@ export class Checker {
           const key = stmt.name.toLowerCase();
           this.scopes[this.scopes.length - 1]!.delete(key);
           const t = this.checkExpr(stmt.init);
+          // `Выборка: Выборка<…> = Запрос.Выполнить().Выбрать()` — колонки
+          // результата нужны и для последующих обращений к полям.
+          this.noteQueryAssignment(
+            { kind: "NameExpression", name: stmt.name, span: stmt.span },
+            stmt.init,
+            t,
+          );
           this.scopes[this.scopes.length - 1]!.set(key, b);
           b.type = saved;
           const finalType = declared ? this.combineDeclared(declared, t) : t;
@@ -1326,10 +1348,51 @@ export class Checker {
    * Проверяется только текущая routine: подсказки не должны течь между ними.
    */
   private scanQueryTextHint(routine: A.FunctionDecl | A.ProcedureDecl): void {
+    if (!this.options.queryColumns) return;
     const visit = (stmts: A.Statement[]): void => {
       for (const s of stmts) {
         if (s.kind === "AssignStatement") {
+          // Литералы запросов: `Запрос.Текст = "ВЫБРАТЬ …"` и
+          // `Запрос = Новый Запрос("ВЫБРАТЬ …")` — запоминаем для редактора и
+          // для проверки полей выборки.
+          const v0 = s.value;
+          const literal =
+            v0.kind === "StringLiteral"
+              ? v0.value
+              : v0.kind === "NewExpression" && v0.typeName.join(".").toLowerCase() === "запрос" && v0.args[0]?.kind === "StringLiteral"
+                ? (v0.args[0] as A.StringLiteral).value
+                : null;
+          const qvar =
+            s.target.kind === "NameExpression"
+              ? s.target.name
+              : s.target.kind === "PropertyAccessExpression" &&
+                  s.target.property.toLowerCase() === "текст" &&
+                  s.target.object.kind === "NameExpression"
+                ? s.target.object.name
+                : null;
+          if (literal !== null && qvar !== null && QUERY_LITERAL_RE.test(literal)) {
+            this.rememberQuery(literal, qvar.toLowerCase(), v0.span);
+          }
           const t = s.target;
+          // `Запрос = Новый Запрос("ВЫБРАТЬ …")` — текст прямо в конструкторе.
+          if (t.kind === "NameExpression" && s.value.kind === "NewExpression") {
+            const text = s.value.args[0];
+            if (
+              s.value.typeName.join(".").toLowerCase() === "запрос" &&
+              text &&
+              text.kind === "StringLiteral" &&
+              QUERY_LITERAL_RE.test(text.value)
+            ) {
+              let cols: ResultColumn[] = [];
+              try {
+                cols = this.options.queryColumns?.(text.value).columns ?? [];
+              } catch {
+                cols = [];
+              }
+              const struct = queryColumnsToStruct(cols);
+              if (struct) this.queryTextVars.set(`$${t.name.toLowerCase()}`, struct);
+            }
+          }
           if (
             t.kind === "PropertyAccessExpression" &&
             t.property.toLowerCase() === "текст" &&
@@ -1366,6 +1429,20 @@ export class Checker {
    * Литерал запроса при `Запрос.Текст = "ВЫБРАТЬ …"`: колонки вычисляются
    * по декларациям (`buildMetadataModel`), если редактор их передал.
    */
+  /**
+   * Строковый литерал или склейка литералов (`"…" + "…"`), как их видит
+   * AST для многострочного текста запроса. `null` — если выражение не константа.
+   */
+  private stringConcatOf(e: A.Expr): string | null {
+    if (e.kind === "StringLiteral") return e.value.replace(/""/g, '"');
+    if (e.kind === "BinaryExpression" && e.operator === "+") {
+      const left = this.stringConcatOf(e.left);
+      const right = this.stringConcatOf(e.right);
+      return left === null || right === null ? null : left + right;
+    }
+    return null;
+  }
+
   private rememberQuery(text: string, queryVar: string, span: Span): void {
     if (!this.options.queryColumns) return;
     let columns: ResultColumn[] = [];
@@ -1379,17 +1456,32 @@ export class Checker {
     const cols = queryColumnsToStruct(columns);
     if (!cols) return;
     this.queriesWithTypes.push({ text, queryVar, columns, span });
-    this.queryTextVars.set(queryVar, cols);
+    // Переменная запроса (`$запрос`): и `Новый Запрос("…")`, и `Запрос.Текст = "…"`.
+    this.queryTextVars.set(`$${queryVar}`, cols);
     this.textLabels.set(queryVar, `ТекстЗапроса_${queryTypeName(this.fileName, span.start.line)}`);
   }
 
   /** Тип текста для `Запрос.Текст`, если переменной запроса известен текст. */
   private queryTextForMember(e: A.PropertyAccessExpression): T.Type | null {
     if (e.property.toLowerCase() !== "текст") return null;
-    if (e.object.kind !== "NameExpression") return null;
-    const hint = this.queryTextVars.get(e.object.name.toLowerCase());
+    // `Запрос.Текст` после `ТекстЗапроса<…>`, и текст из `Новый Запрос("…")`.
+    let hint: T.StructType | undefined;
+    if (e.object.kind === "NameExpression") {
+      hint = this.queryTextVars.get(e.object.name.toLowerCase()) ?? this.queryTextVars.get(this.queryKeyOfExpr(e.object));
+    }
+    if (!hint && e.object.kind === "NewExpression") hint = this.queryTextOfNewQuery(e.object) ?? undefined;
     if (!hint) return null;
     return { kind: "QueryResult", name: "ТекстЗапроса", columns: hint };
+  }
+
+  /** Тип результата известных колонок по имени метода (`выбрать`, `выгрузить`). */
+  private queryResultOf(method: string, columns: T.StructType | null): T.Type | null {
+    if (!columns) return null;
+    const m = method.toLowerCase();
+    if (m === "выполнить" || m === "выполнитьпакет") return { kind: "QueryResult", name: "РезультатЗапроса", columns };
+    if (m === "выбрать") return { kind: "QueryResult", name: "ВыборкаИзРезультатаЗапроса", columns };
+    if (m === "выгрузить") return { kind: "QueryResult", name: "ТаблицаЗначений", columns };
+    return null;
   }
 
   /**
@@ -1431,24 +1523,49 @@ export class Checker {
     if (call.callee.kind !== "PropertyAccessExpression") return null;
     const callee = call.callee;
     const method = callee.property.toLowerCase();
+    if (method.endsWith("параметр")) return null;
     // `X.Метод()`: колонки у `X` — результат или известный текст его запроса.
     let owner: T.StructType | null = null;
-    if (callee.object.kind === "CallExpression") {
-      owner = this.resultColumnsOfCall(callee.object);
-    } else if (callee.object.kind === "NameExpression") {
-      const key = callee.object.name.toLowerCase();
-      owner = this.queryResultVars.get(key) ?? null;
-      if (!owner && method.startsWith("выполнить")) owner = this.queryTextVars.get(key) ?? null;
+    const obj = callee.object;
+    if (obj.kind === "CallExpression") {
+      owner = this.resultColumnsOfCall(obj);
+    } else if (obj.kind === "NameExpression") {
+      owner = this.queryResultVars.get(obj.name.toLowerCase()) ?? null;
+      // Текст запроса — только у `Выполнить`; остальные методы запроса
+      // (`УстановитьПараметр`) колонки не несут.
+      if (!owner && method.startsWith("выполнить")) {
+        owner = this.queryTextVars.get(this.queryKeyOfExpr(obj)) ?? this.queryTextVars.get(obj.name.toLowerCase()) ?? null;
+      }
+    } else if (obj.kind === "NewExpression") {
+      // `Новый Запрос("ВЫБРАТЬ …").Выполнить()` — текст прямо в конструкторе.
+      owner = this.queryTextOfNewQuery(obj) ?? null;
     }
     if (!owner) return null;
     if (method.startsWith("выполнить") || method === "выбрать" || method === "выгрузить") return owner;
     return null;
   }
 
+  /** Ключ текста запроса в `queryTextVars`: `Запрос` → `$запрос`. */
+  private queryKeyOfExpr(e: A.Expr): string {
+    return `$${e.kind === "NameExpression" ? e.name.toLowerCase() : ""}`;
+  }
+
+  /** `Новый Запрос("ВЫБРАТЬ …")` → колонки текста. */
+  private queryTextOfNewQuery(e: A.NewExpression): T.StructType | null {
+    if (e.typeName.join(".").toLowerCase() !== "запрос") return null;
+    const text = e.args[0];
+    if (!text || text.kind !== "StringLiteral") return null;
+    return this.queryTextVars.get(`$${text.value}`) ?? null;
+  }
+
   /** Колонки результата у выражения (`Результат`, `Выборка`, …). */
   private queryColumnsOf(object: A.Expr): T.StructType | null {
-    if (object.kind !== "NameExpression") return null;
-    return this.queryResultVars.get(object.name.toLowerCase()) ?? null;
+    if (object.kind === "NameExpression") {
+      const key = object.name.toLowerCase();
+      return this.queryResultVars.get(key) ?? this.queryTextVars.get(this.queryKeyOfExpr(object)) ?? this.queryTextVars.get(key) ?? null;
+    }
+    if (object.kind === "NewExpression") return this.queryTextOfNewQuery(object);
+    return null;
   }
 
   /**
@@ -1462,20 +1579,42 @@ export class Checker {
       if (target.property.toLowerCase() !== "текст") return;
       if (target.object.kind !== "NameExpression") return;
       const queryVar = target.object.name.toLowerCase();
+      // Явный `Текст` важнее текста в конструкторе, но только когда его
+      // значение известно статически; иначе (текст собирается) — снимаем.
+      if (valueType.kind === "QueryResult" || value.kind === "StringLiteral") {
+        this.queryTextVars.delete(this.queryKeyOfExpr(target.object));
+      }
       if (value.kind === "StringLiteral") {
+        // `Запрос.Текст = "многострочный литерал"` — в AST это несколько
+        // строковых литералов, склеенных `+`. Собираем склейку.
+        const text = this.stringConcatOf(value);
+        if (text !== null && QUERY_LITERAL_RE.test(text)) {
+          this.queryTextVars.delete(queryVar);
+          this.textLabels.delete(queryVar);
+          this.rememberQuery(text, queryVar, value.span);
+          return;
+        }
         // `Запрос.Текст = "ВЫБРАТЬ …"` — новая метка текста.
         if (QUERY_LITERAL_RE.test(value.value)) {
           this.queryTextVars.delete(queryVar);
           this.textLabels.delete(queryVar);
           this.rememberQuery(value.value, queryVar, value.span);
         }
+        // Собственный текст запроса доступен под именем переменной (`Запрос`).
+        if (this.queryTextVars.has(`$${queryVar}`)) {
+          this.queryTextVars.set(queryVar, this.queryTextVars.get(`$${queryVar}`)!);
+        }
         return;
       }
       if (valueType.kind === "QueryResult") {
-        this.queryTextVars.set(queryVar, valueType.columns);
+        this.queryTextVars.set(this.queryKeyOfExpr(target.object), valueType.columns);
+      } else if (value.kind === "NameExpression" && this.queryTextTypes.has(value.name.toLowerCase())) {
+        // `Запрос.Текст = ТекстОстатков` из объявлений (`ТекстЗапроса<…>`).
+        this.queryTextVars.set(this.queryKeyOfExpr(target.object), this.queryTextTypes.get(value.name.toLowerCase())!);
       } else {
         // Текст пришёл неотслеживаемым путём — метка (и подсказки) снимаются.
         this.queryTextVars.delete(queryVar);
+        this.queryTextVars.delete(this.queryKeyOfExpr(target.object));
         this.textLabels.delete(queryVar);
       }
       return;
@@ -1484,11 +1623,16 @@ export class Checker {
 
     // Цепочки вызовов: `Запрос.Выполнить().Выбрать()` — сначала внешний метод,
     // затем внутренний; колонки одинаковы.
+    // `Запрос.Выполнить().Выбрать()`, `Новый Запрос("…").Выполнить()`:
+    // все имена и литералы цепочки получают колонки результата.
     const chainTargets = (e: A.Expr): string[] => {
-      if (e.kind !== "CallExpression" || e.callee.kind !== "PropertyAccessExpression") return [];
-      const obj = e.callee.object;
-      const own = obj.kind === "NameExpression" ? [obj.name] : [];
-      return [...own, ...chainTargets(obj)];
+      if (e.kind === "CallExpression" && e.callee.kind === "PropertyAccessExpression") {
+        const obj = e.callee.object;
+        const own = obj.kind === "NameExpression" ? [obj.name] : [];
+        const args = obj.kind === "NewExpression" ? obj.args.filter((a) => a.kind === "StringLiteral").map((a) => `$${a.value}`) : [];
+        return [...own, ...args, ...chainTargets(obj)];
+      }
+      return [];
     };
     const cols =
       value.kind === "CallExpression"
@@ -1496,9 +1640,20 @@ export class Checker {
         : valueType.kind === "QueryResult"
           ? valueType.columns
           : null;
-    if (!cols) return;
+    if (!cols) {
+      // Присвоено что-то иное — прежние колонки этой переменной недействительны.
+      this.queryResultVars.delete(target.name.toLowerCase());
+      return;
+    }
     this.queryResultVars.set(target.name.toLowerCase(), cols);
     for (const name of chainTargets(value)) this.queryResultVars.set(name.toLowerCase(), cols);
+    // Колонки цепочки принадлежат ВЫРАЖЕНИЮ (`Запрос.Выполнить().Выбрать()`),
+    // а не промежуточной переменной `Запрос`: её текст нужен для `Выполнить`.
+    for (const name of chainTargets(value)) {
+      if (name.toLowerCase() !== target.name.toLowerCase() && this.queryTextVars.has(`$${name.toLowerCase()}`)) {
+        this.queryResultVars.delete(name.toLowerCase());
+      }
+    }
   }
 
   private propertyTypeFor(objT: T.Type, prop: string): T.Type | null {
@@ -1667,7 +1822,7 @@ export class Checker {
           // (объявленный `#1c`-привязкой или присвоением), результат типизирован.
           // `Запрос.Выполнить()` → `РезультатЗапроса<{…}>`; `Результат.Выбрать()`
           // и `.Выгрузить()` дают `Выборка`/`ТаблицаЗначений` с теми же колонками.
-          const qr = this.queryCallType(e.callee);
+          const qr = this.queryCallType(e.callee) ?? this.queryResultOf(e.callee.property, this.resultColumnsOfCall(e));
           if (qr) return qr;
           const evolved = this.evolveQueryCall(e.callee, recvT);
           if (evolved) return evolved;
@@ -1754,6 +1909,15 @@ export class Checker {
         if (objT.kind === "Undefined") {
           this.options.onType?.(propertySpan(e.span, e.property), T.UNDEFINED);
           return T.UNDEFINED;
+        }
+        // Колонки результата по типу получателя (`Запрос.Выполнить().Выбрать()`
+        // — тип уже `QueryResult<…>`) — до общего «нет члена».
+        if (objT.kind === "QueryResult") {
+          const field = queryColumnType(objT.columns, e.property);
+          if (field !== null) {
+            this.options.onType?.(propertySpan(e.span, e.property), field);
+            return field;
+          }
         }
         const fieldType = this.propertyTypeFor(objT, e.property);
         if (fieldType === null) {
@@ -2550,7 +2714,8 @@ export function queryTypeName(file: string, line: number): string {
 }
 
 /** Литерал начинается с `ВЫБРАТЬ` (слово целиком) — это текст запроса. */
-const QUERY_LITERAL_RE = /^\s*ВЫБРАТЬ(?![\p{L}\p{N}_])/iu;
+// `\b` в JS — ASCII-word, поэтому граница слова проверяется явными классами.
+const QUERY_LITERAL_RE = /^\s*ВЫБРАТЬ(?![A-Za-zА-Яа-яЁё0-9_])/iu;
 
 const QUERY_PRIMITIVES: Record<string, T.Type> = {
   строка: T.STRING,

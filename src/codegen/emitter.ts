@@ -73,6 +73,8 @@ class Emitter {
       case "TypeAliasDecl":
       case "PlatformTypeMap":
         return; // стирается полностью
+      case "Directive":
+        return; // строка-директива не участвует в генерации
       case "FunctionDecl":
         return this.emitFunction(item, depth);
       case "ProcedureDecl":

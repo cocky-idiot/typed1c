@@ -166,6 +166,24 @@ class Parser {
     };
   }
 
+  /**
+   * `#1c`: `1` и `c` читаются и как число+идентификатор, и (из-за склейки
+   * чисел с точками) как одна лексема `1c`.
+   */
+  private isPlatformTypeDirective(): boolean {
+    // `cur()` — сам `#`, так что смотрим на следующие токены.
+    const a = this.peek(1);
+    const b = this.peek(2);
+    if (a.type === "number" && a.lexeme === "1" && b.type === "ident" && b.lexeme.toLowerCase() === "c") return true;
+    return a.type === "ident" && a.lexeme.toLowerCase() === "1c";
+  }
+
+  /** Дошли до последнего токена строки, где начиналась директива. */
+  private atLineEndOf(start: { span: Span }): boolean {
+    const next = this.tokens[this.pos + 1];
+    return this.atEof() || !next || next.span.start.line !== start.span.start.line;
+  }
+
   private recoverToModuleBoundary(): void {
     // Skip until we see a token that can start a module item or EOF.
     while (!this.atEof()) {
@@ -182,7 +200,26 @@ class Parser {
 
   private parseModuleItem(): A.ModuleItem {
     // Директива привязки платформенного типа: `#1c X = Y;`
-    if (this.isPunct("#")) return this.parsePlatformTypeMap();
+    // В модулях 1С `#` — ещё и разметка областей (`#Область Имя`,
+    // `#КонецОбласти`, `#Если …`), её пропускаем до конца строки.
+    if (this.isPunct("#")) {
+      const is1c = this.isPlatformTypeDirective();
+      if (is1c) return this.parsePlatformTypeMap();
+      const tok = this.cur();
+      while (!this.atEof() && this.cur().span.start.line === tok.span.start.line) this.pos++;
+      return { kind: "Directive", span: tok.span } as A.ModuleItem;
+    }
+    // Директивы препроцессора (`&НаСервере`, `&НаКлиенте`, `&НаСервереБезКонтекста`):
+    // на `&` начинается и объявление свойства формы (`&Документ.Товары`) —
+    // при построчной компиляции такие строки просто пропускаются.
+    if (this.isPunct("&")) {
+      const tok = this.cur();
+      // Сначала сама директива (`&НаКлиенте`), затем — до конца строки.
+      this.pos++;
+      while (this.cur().type === "ident" || this.isPunct(".")) this.pos++;
+      while (!this.atEof() && !this.atLineEndOf(tok)) this.pos++;
+      return { kind: "Directive", span: tok.span } as A.ModuleItem;
+    }
     if (this.isKeyword("тип")) return this.parseTypeAlias();
     if (this.isKeyword("функция")) return this.parseFunction();
     if (this.isKeyword("процедура")) return this.parseProcedure();
@@ -199,12 +236,13 @@ class Parser {
     const start = this.cur().span;
     this.pos++; // '#'
     // Лексер разбивает `1c` на число `1` и идентификатор `c`.
+    const one = this.cur().type === "ident" && this.cur().lexeme.toLowerCase() === "1c";
     const is1 = this.cur().type === "number" && this.cur().lexeme === "1";
     const isC = this.peek(1).type === "ident" && this.peek(1).lexeme.toLowerCase() === "c";
-    if (!is1 || !isC) {
+    if (!one && !(is1 && isC)) {
       this.fail(this.cur(), "Ожидалось '#1c <ПлатформенныйТип> = <ИмяТипа>;'");
     }
-    this.pos += 2;
+    this.pos += one ? 1 : 2;
     const platformName = this.expectIdent().lexeme;
     this.expectOperator("=");
     const aliasName = this.expectIdent().lexeme;
@@ -702,9 +740,27 @@ class Parser {
     }
 
     const expr = this.parseExpr();
+    // 1С-литерал без скобок: `ВызватьИсключение "текст";` — имя + литерал.
+    // Склеиваем в вызов с одним аргументом, чтобы не читать `;` как оператор.
+    if (this.cur().type === "string" || this.cur().type === "number") {
+      const arg = this.parseExpr();
+      this.expectPunct(";");
+      const callee: A.CallExpression = {
+        kind: "CallExpression",
+        callee: expr,
+        args: [arg],
+        span: this.joinSpan(startTok.span, this.tokens[this.pos - 1]!.span),
+      };
+      return { kind: "CallStatement", call: callee, span: callee.span };
+    }
     this.expectPunct(";");
-    if (expr.kind !== "CallExpression") {
+    // `ВызватьИсключение;` без аргумента — тоже вызов (1С допускает).
+    if (expr.kind !== "CallExpression" && expr.kind !== "NameExpression") {
       this.diagnostics.error(expr.span, "Ожидался оператор вызова процедуры/функции", "E2003");
+    }
+    if (expr.kind === "NameExpression") {
+      const call: A.CallExpression = { kind: "CallExpression", callee: expr, args: [], span: expr.span };
+      return { kind: "CallStatement", call, span: this.joinSpan(startTok.span, this.tokens[this.pos - 1]!.span) };
     }
     return {
       kind: "CallStatement",
@@ -802,11 +858,11 @@ class Parser {
         // `Тип T<A, B> = ...` and `Функция F<T>(...)`: the `=` follows a type
         // parameter closure, not a bare lvalue.
         if (prev.type === "operator" && prev.lexeme === ">") return false;
-        return (
-          prev.type === "ident" ||
-          prev.type === "keyword" ||
-          (prev.type === "punct" && (prev.lexeme === "]" || prev.lexeme === ")"))
-        );
+        // После закрытия вызова/индексации `=` — сравнение в условии
+        // (`Если Не Метод(X) = Ложь Тогда`), не присваивание: lvalue вызова
+        // в 1С нет.
+        if (prev.type === "punct" && (prev.lexeme === "]" || prev.lexeme === ")")) return false;
+        return prev.type === "ident" || prev.type === "keyword";
       }
       if (
         t.type === "keyword" &&
@@ -1097,8 +1153,11 @@ class Parser {
     this.expectPunct("(");
     const args: A.Expr[] = [];
     if (!this.isPunct(")")) {
-      args.push(this.parseArgument());
-      while (this.eatPunct(",")) args.push(this.parseArgument());
+      // 1С допускает пропущенные аргументы: `Метод(, Значение)`.
+      args.push(this.isPunct(",") ? this.emptyArgument() : this.parseArgument());
+      while (this.eatPunct(",")) {
+        args.push(this.isPunct(",") || this.isPunct(")") ? this.emptyArgument() : this.parseArgument());
+      }
     }
     this.expectPunct(")");
     return args;
@@ -1108,6 +1167,12 @@ class Parser {
    * Аргумент вызова. `( … ) [: Тип] => expr` — безымянная стрелочная
    * функция-значение (лямбда), иначе обычное выражение.
    */
+  /** Пропущенный аргумент 1С (`Метод(, X)`): пустое значение = `Неопределено`. */
+  private emptyArgument(): A.Expr {
+    const tok = this.cur();
+    return { kind: "UndefinedLiteral", span: tok.span };
+  }
+
   private parseArgument(): A.Expr {
     if (this.isPunct("(") && this.looksLikeLambda()) return this.parseLambda();
     return this.parseExpr();

@@ -125,9 +125,16 @@ export interface PlatformTypeMap {
   span: Span;
 }
 
+/** Строка-директива препроцессора/свойство формы (`&НаСервере`, `&Документ.X`). */
+export interface DirectiveItem {
+  kind: "Directive";
+  span: Span;
+}
+
 export type ModuleItem =
   | TypeAliasDecl
   | PlatformTypeMap
+  | DirectiveItem
   | FunctionDecl
   | ProcedureDecl
   | Statement;

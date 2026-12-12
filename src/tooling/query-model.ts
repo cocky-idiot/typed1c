@@ -14,6 +14,8 @@ type Primitive = "Строка" | "Число" | "Булево" | "Дата" | "
 
 interface TableInfo {
   columns: Map<string, ColumnType>;
+  /** Колонки в исходном написании (`СуммаОстаток`) — для подстановки в текст. */
+  names?: Map<string, string>;
 }
 
 /** Платформенные префиксы для вида метаданных. */
@@ -60,7 +62,7 @@ export function buildMetadataModel(files: string[]): MetadataModel {
     }
     for (const [aliasName, typeExpr] of typeAliases) {
       const columns = resolveStructColumns(typeExpr, typeAliases, 0);
-      if (columns) byName.set(aliasName, { columns });
+      if (columns) byName.set(aliasName, { columns, names: structFieldNames(typeExpr, typeAliases, 0) });
     }
     // Имена реквизитов — как в исходных декларациях (для единообразия вывода),
     // но поиск — без регистра.
@@ -129,19 +131,31 @@ export function buildMetadataModel(files: string[]): MetadataModel {
     },
 
     refColumns(ref: string): Map<string, ColumnType> | null {
-      if (ref.includes(".")) {
-        // `СправочникСсылка.X` / `ДокументСсылка.X` → таблица `Справочник.X`.
-        const table = platformNameToTable(ref.toLowerCase());
-        const info = table ? (byName.get(table.toLowerCase()) ?? tables.get(table.toLowerCase())) : undefined;
+      if (!ref.includes(".")) return null;
+      const table = platformNameToTable(ref.toLowerCase());
+      // `Документ.ЗаказКлиента` (тип из запроса `Р.Ссылка`) и
+      // `ДокументСсылка.ЗаказКлиента` — одно и то же.
+      const info = table
+        ? (byName.get(table.toLowerCase()) ?? tables.get(table.toLowerCase()))
+        : tables.get(canonicalTableName(ref));
+      const resolvedTable = table ?? canonicalTableName(ref);
+      if (info && resolvedTable) {
         // Регистры — не справочники: стандартных полей у них нет.
-        if (info) return table!.startsWith("регистр") ? new Map(info.columns) : withStandardFields(info.columns, table!);
-        // `ПеречислениеСсылка.X`: `Имя`, `Наименование`, значения (`X.Имя`).
-        const en = enumByRef.get(ref.toLowerCase());
-        if (en) return en;
+        return resolvedTable.startsWith("регистр")
+          ? new Map(info.columns)
+          : withStandardFields(info.columns, resolvedTable);
       }
+      // `ПеречислениеСсылка.X`: `Имя`, `Наименование`, значения (`X.Имя`).
+      const en = enumByRef.get(ref.toLowerCase());
+      if (en) return en;
       return null;
     },
   };
+}
+
+/** `Документ.ЗаказКлиента` / `Справочник.X` → ключ таблицы в нижнем регистре. */
+function canonicalTableName(ref: string): string {
+  return ref.toLowerCase();
 }
 
 /**
@@ -323,4 +337,21 @@ function str(): ColumnType {
 }
 function bool(): ColumnType {
   return { kind: "primitive", name: "Булево" };
+}
+
+/** Строчная нормализация имён → имя колонки в исходном написании. */
+export function structFieldNames(
+  te: A.TypeExpr,
+  aliases: Map<string, A.TypeExpr>,
+  depth: number,
+): Map<string, string> {
+  const out = new Map<string, string>();
+  if (depth > 20) return out;
+  if (te.kind === "NamedType" && te.parts.length === 1) {
+    const target = aliases.get(te.parts[0]!.toLowerCase());
+    if (target) return structFieldNames(target, aliases, depth + 1);
+  }
+  if (te.kind !== "StructType") return out;
+  for (const f of te.fields) out.set(f.name.toLowerCase(), f.name);
+  return out;
 }

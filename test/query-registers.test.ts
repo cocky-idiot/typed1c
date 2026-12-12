@@ -26,7 +26,8 @@ test("виртуальные таблицы: состав колонок по т
     balance: true,
     periodicity: null,
     dimensions: [{ name: "Номенклатура", type: { kind: "ref", ref: "Catalog.Номенклатура" }, tabularParts: [] }],
-    resources: [{ name: "Количество", type: { kind: "primitive", type: "Число" }, tabularParts: [] }],
+    // Несуммируемый ресурс (`Summ` = false) — имя в ВТ не меняется.
+    resources: [{ name: "Количество", type: { kind: "primitive", type: "Число" }, tabularParts: [], balance: false }],
   };
   const tables = virtualTables("AccumulationRegisters", "X", info);
   const names = tables.map((t) => t.table.split(".").slice(2).join("."));
@@ -119,4 +120,49 @@ test("parseBatch: типы временных таблиц пакета", () => 
     model,
   );
   assert.deepEqual(r.intoTables.get("вт")?.map((c) => c.name), ["номенклатура", "количество"]);
+});
+
+test("суммируемый ресурс: в ВТ имя получает суффикс", () => {
+  const info: RegisterInfo = {
+    kind: "AccumulationRegisters",
+    balance: true,
+    periodicity: null,
+    dimensions: [],
+    // «Сумма» с суммированием: в `Остатки` это `СуммаОстаток` (сверено с платформой).
+    resources: [
+      { name: "Сумма", type: { kind: "primitive", type: "Число" }, tabularParts: [], balance: true },
+      { name: "СуммаРегл", type: { kind: "primitive", type: "Число" }, tabularParts: [], balance: true },
+    ],
+  };
+  const tables = virtualTables("AccumulationRegisters", "X", info);
+  const остатки = tables[0]!.columns.map((c) => c.name);
+  assert.ok(остатки.includes("СуммаОстаток"));
+  // `СуммаРегл` — суммируемый, но не вида «Сумма…»: в `Остатки` его нет
+  // (на платформе `СуммаРеглОстаток` тоже нет — проверено `validate`).
+  assert.ok(!остатки.includes("СуммаРеглОстаток"));
+  assert.ok(!остатки.includes("Сумма"), "голого «Сумма» в Остатки нет");
+  assert.ok(!остатки.includes("СуммаРегл"));
+  const обороты = tables[1]!.columns.map((c) => c.name);
+  assert.ok(обороты.includes("СуммаПриход"));
+  assert.ok(обороты.includes("СуммаОборот"));
+  assert.ok(обороты.includes("СуммаРеглПриход"));
+});
+
+test("запрос по ВТ: суммируемый ресурс тоже выводится", () => {
+  const model = registerModel({
+    "РегистрНакопления.РасчетыСПоставщиками.Остатки": {
+      АналитикаУчетаПоПартнерам: ref("СправочникСсылка.КлючиАналитики"),
+      СуммаОстаток: num,
+    },
+  });
+  const q = `ВЫБРАТЬ Ост.СуммаОстаток КАК С, Ост.АналитикаУчетаПоПартнерам КАК А
+           ИЗ РегистрНакопления.РасчетыСПоставщиками.Остатки(, ) КАК Ост`;
+  const r = parseQuery(q, model);
+  assert.deepEqual(
+    r.columns.map((c) => [c.name, c.type]),
+    [
+      ["С", num],
+      ["А", ref("СправочникСсылка.КлючиАналитики")],
+    ],
+  );
 });

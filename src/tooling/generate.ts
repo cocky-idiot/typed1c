@@ -29,6 +29,8 @@ export interface AttributeDecl {
   name: string;
   type: TypeSpec;
   tabularParts: string[];
+  /** Ресурс с суммированием по времени (`<Ресурс>Summ`) — влияет на имена в ВТ. */
+  balance?: boolean;
 }
 
 export interface ParamDecl {
@@ -269,7 +271,13 @@ function parseDirectFieldBlocks(root: string): AttributeDecl[] {
       const chunk = m[0]!;
       const name = propName(chunk);
       if (!name) continue;
-      out.push({ name, type: parseV8Type(chunk), tabularParts: [] });
+      // У ресурсов в конфигураторе виден флажок «Суммировать» (Balance).
+      const noBalance = /<Balance>false<\/Balance>/.test(chunk) || /<NoBalance>true<\/NoBalance>/.test(chunk);
+      out.push(
+        tag === "Resource"
+          ? { name, type: parseV8Type(chunk), tabularParts: [], balance: !noBalance }
+          : { name, type: parseV8Type(chunk), tabularParts: [] },
+      );
     }
   }
   return out;
