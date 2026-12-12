@@ -11,6 +11,7 @@ interface Args {
   file: string | null;
   out: string | null;
   strict: boolean;
+  compat: boolean;
   lineMap: boolean;
   returnCheck: "off" | "warn" | "error" | null;
 }
@@ -19,8 +20,11 @@ function usage(): string {
   return `typed1c — компилятор Typed BSL (.tsl) в .bsl
 
 Usage:
-  typed1c check <file.tsl> [--strict] [--return-check=off|warn|error]
-  typed1c build <file.tsl> [-o <file.bsl>] [--strict] [--no-linemap] [--return-check=…]
+  typed1c check <file.tsl> [--strict] [--compat] [--return-check=off|warn|error]
+  typed1c build <file.tsl> [-o <file.bsl>] [--strict] [--compat] [--no-linemap] [--return-check=…]
+
+  --compat   режим совместимости с обычным 1С (до 8.3.9): мягкие проверки;
+             позволяет проверять обычные .bsl как .tsl
 
 Commands:
   check   проверить типы (без записи файла)
@@ -29,11 +33,20 @@ Commands:
 }
 
 function parseArgs(argv: string[]): Args {
-  const args: Args = { command: "help", file: null, out: null, strict: false, lineMap: true, returnCheck: null };
+  const args: Args = {
+    command: "help",
+    file: null,
+    out: null,
+    strict: false,
+    compat: false,
+    lineMap: true,
+    returnCheck: null,
+  };
   const rest: string[] = [];
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i]!;
     if (a === "--strict") args.strict = true;
+    else if (a === "--compat") args.compat = true;
     else if (a === "--no-linemap") args.lineMap = false;
     else if (a.startsWith("--return-check=")) {
       const v = a.slice("--return-check=".length);
@@ -68,6 +81,7 @@ function main(): number {
   const result = compile(source, {
     file: args.file,
     strict: args.strict,
+    compat: args.compat,
     returnCheck: args.returnCheck ?? undefined,
   });
 

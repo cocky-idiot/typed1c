@@ -21,9 +21,30 @@ interface Binding {
   initialized: boolean;
 }
 
+/** Аргументы вне допустимого диапазона (обязательных … максимум). */
+function argsOutOfRange(n: number, proc: RoutineInfo): boolean {
+  return n < proc.minParams || n > proc.maxParams;
+}
+
+/** Обязательные (до первого `=`) и максимум (учёт `*`) параметры 1С. */
+function paramBounds(params: A.Param[]): { min: number; max: number } {
+  let min = params.length;
+  let max = params.length;
+  for (let i = 0; i < params.length; i++) {
+    const p = params[i]!;
+    if (p.name === "*") return { min, max: Number.MAX_SAFE_INTEGER };
+    if (p.defaultValue !== null && min === params.length) min = i;
+  }
+  return { min, max };
+}
+
 interface RoutineInfo {
   name: string;
   params: T.Type[];
+  /** Сколько аргументов обязательны (до первого параметра с умолчанием). */
+  minParams: number;
+  /** Максимум аргументов с учётом `*`-параметра (иначе = params.length). */
+  maxParams: number;
   /** `undefined` when the routine is a procedure (no return value). */
   returnType: T.Type | undefined;
   isFunction: boolean;
@@ -39,6 +60,12 @@ export type ReturnCheckPolicy = "off" | "warn" | "error";
 
 export interface CheckOptions {
   strict: boolean;
+  /**
+   * Режим совместимости с обычным 1С (до 8.3.9): нет строгой типизации
+   * операторов (`"a" + 1`, `Не X` для не-булева — легально), несовпадения
+   * типов — предупреждения, а не ошибки.
+   */
+  compat?: boolean;
   /** Имя модуля для меток запросов (`<Модуль>.<Строка>`); по умолчанию путь файла. */
   moduleName?: string;
   /**
@@ -107,6 +134,8 @@ export class Checker {
   /** `Запрос.Текст = ТекстХ` → имя метки, если текст пришёл с типом. */
   private readonly textLabels = new Map<string, string>();
   private fileName = "<module>";
+  /** Режим совместимости с обычным 1С (`CheckOptions.compat`). */
+  private compat = false;
   /** Выражение, тип которого уже записан в `onType` более узким диапазоном. */
   private suppressTop: A.Expr | null = null;
 
@@ -116,6 +145,7 @@ export class Checker {
   ) {}
 
   checkModule(file: A.SourceFile): void {
+    this.compat = this.options.compat ?? false;
     this.scopes.length = 0;
     this.routines.clear();
     this.typeAliases.clear();
@@ -179,6 +209,10 @@ export class Checker {
         this.routines.set(item.name.toLowerCase(), {
           name: item.name,
           params: this.resolveParamTypes(item.params, item.typeParams),
+          ...(() => {
+            const { min, max } = paramBounds(item.params);
+            return { minParams: min, maxParams: max };
+          })(),
           // Annotated return is resolved now; a bare function's return type is
           // inferred lazily from its body on first use (`ensureReturn`).
           returnType: item.returnType ? this.resolveRoutineReturn(item) : undefined,
@@ -191,6 +225,10 @@ export class Checker {
         this.routines.set(item.name.toLowerCase(), {
           name: item.name,
           params: this.resolveParamTypes(item.params, item.typeParams),
+          ...(() => {
+            const { min, max } = paramBounds(item.params);
+            return { minParams: min, maxParams: max };
+          })(),
           returnType: undefined,
           isFunction: false,
           typeParams: item.typeParams,
@@ -675,7 +713,11 @@ export class Checker {
         if (typeName === "массив") return { kind: "Collection", name: "Массив" };
         if (typeName === "соответствие") return { kind: "Collection", name: "Соответствие" };
         if (typeName === "таблицазначений") return { kind: "Collection", name: "ТаблицаЗначений" };
-        if (typeName === "структура") return { kind: "Collection", name: "Структура" };
+        if (typeName === "структура") {
+          const fromLiteral = this.structFromArgs(e);
+          if (fromLiteral) return fromLiteral;
+          return { kind: "Collection", name: "Структура" };
+        }
         return newObjectType(e.typeName) ?? T.ANY;
       }
       case "UnaryExpression": {
@@ -958,6 +1000,10 @@ export class Checker {
         this.routines.set(d.name.toLowerCase(), {
           name: d.name,
           params: this.resolveParamTypes(d.params, d.typeParams),
+          ...(() => {
+            const { min, max } = paramBounds(d.params);
+            return { minParams: min, maxParams: max };
+          })(),
           returnType:
             d.kind === "FunctionDecl" ? (d.returnType ? this.resolveRoutineReturn(d) : undefined) : undefined,
           isFunction: d.kind === "FunctionDecl",
@@ -1035,6 +1081,11 @@ export class Checker {
         if (stmt.target.kind === "NameExpression") {
           const key = stmt.target.name.toLowerCase();
           const b = this.lookup(stmt.target.name)!;
+          // В режиме совместимости 1С переменная «набирает» типы: повторное
+          // присваивание другого типа расширяет, а не нарушает.
+          if (this.compat && !isCompatibleSoft(valueType, b.type)) {
+            b.type = T.union([b.type, valueType]);
+          }
           this.flow.vars.set(key, { type: b.type, assigned: true });
         }
         return;
@@ -1309,7 +1360,14 @@ export class Checker {
         // Observe the freshly declared variable so hover works on the LHS.
         this.options.onType?.(target.span, valueType);
       } else {
+        // В режиме совместимости 1С переменная «набирает» типы: повторное
+        // присваивание другого типа расширяет, а не нарушает. Проверяем
+        // присваивание (предупреждение) и расширяем тип переменной.
+        // Сравниваем с ЯВНЫМ типом: `b.type` может быть `Любой` (переменная
+        // без аннотации), а нам нужно ловить только конфликт известных типов.
+        const soft = this.compat && isKnownConflict(valueType, b.type);
         this.ensureAssignable(valueType, b.type, target.span, `переменная "${target.name}"`);
+        if (soft) b.type = T.union([b.type, valueType]);
         // A bare `X = ...` may *retype* the variable (implicit declaration or
         // an unannotated first assignment). Such a widening is what makes
         // `Сумма = Неопределено; Сумма = Сумма + 1` catchable — report the
@@ -1710,6 +1768,12 @@ export class Checker {
     if (objT.kind === "Struct") {
       const field = objT.fields.get(prop.toLowerCase());
       if (!field) {
+        // «Открытая» структура (`Новый Структура` + `.Вставить`) или compat-режим:
+        // состав известен в рантайме — предупреждение, не ошибка.
+        if (this.compat || objT.fields.size === 0 || this.structInsertKeys.size > 0) {
+          this.diagnostics.warning(span, `Структура: поле "${prop}" задаётся в рантайме`, "W3081");
+          return;
+        }
         this.diagnostics.error(span, `Структура не содержит поля "${prop}"`, "E3030");
         return;
       }
@@ -1819,14 +1883,16 @@ export class Checker {
         if (e.callee.kind === "NameExpression") {
           const proc = this.routines.get(e.callee.name.toLowerCase());
           if (proc && !proc.isFunction) {
-            if (argTypes.length !== proc.params.length) {
+            if (argsOutOfRange(argTypes.length, proc)) {
+              // В compat-режиме нестрого: у 1С-кода параметры часто опускаются.
               this.diagnostics.error(
                 e.span,
                 `Ожидалось аргументов: ${proc.params.length}, передано: ${argTypes.length}`,
                 "E3050",
               );
             } else {
-              for (let i = 0; i < proc.params.length; i++) {
+              for (let i = 0; i < Math.min(proc.params.length, argTypes.length); i++) {
+                if (!proc.params[i] || !e.args[i]) continue;
                 this.ensureAssignable(argTypes[i]!, proc.params[i]!, e.args[i]!.span, `аргумент ${i + 1}`);
               }
             }
@@ -1873,6 +1939,18 @@ export class Checker {
             const canon = prop === "map" ? "отобразить" : prop === "filter" ? "отфильтровать" : prop === "reduce" ? "свернуть" : prop;
             if (meth.specialize && canon === "отобразить") {
               this.checkMapFunctionArg(argTypes, e.span);
+            }
+            // `Структура.Вставить("Поле", Значение)` — поля известны в рантайме,
+            // состав меняется: не проверяем арность/типы по минимальной модели.
+            if (recvT.kind === "Struct" && (prop === "вставить" || prop === "удалить")) {
+              this.noteStructInsert(e.callee.object, e.args);
+              return recvT;
+            }
+            // У `Структуры` вообще есть `Вставить`/`Удалить` (методы платформы,
+            // в минимальной модели их нет) — не считаем их неизвестными.
+            if (recvT.kind === "Struct" && this.isStructPlatformMethod(prop)) {
+              this.noteStructInsert(e.callee.object, e.args);
+              return recvT;
             }
             if (meth.params) this.checkCallArgs(meth.params, argTypes, e.span);
             if (meth.specialize) {
@@ -1979,16 +2057,20 @@ export class Checker {
         const platformObj = newObjectType(e.typeName);
         if (platformObj) return platformObj;
         if (typeName === "структура") {
-          // `Новый Структура` is checked against a target struct only via
-          // the annotation; here we accept any args (spec §5).
-          return { kind: "Collection", name: "Структура" };
+          // `Новый Структура("А, Б", 1, 2)` — поля известны из литерала;
+          // `Новый Структура` без аргументов — «открытая» структура
+          // (состав задаётся `.Вставить(...)`).
+          const fromLiteral = this.structFromArgs(e);
+          if (fromLiteral) return fromLiteral;
+          return { kind: "Struct", fields: new Map() };
         }
         return T.ANY;
       }
       case "UnaryExpression": {
         const t = this.checkExpr(e.operand);
         if (e.operator === "Не") {
-          this.ensureAssignable(t, T.BOOLEAN, e.operand.span, "операнд 'Не'");
+          // В режиме совместимости 1С `Не X` для не-булева — легально.
+          if (!this.compat) this.ensureAssignable(t, T.BOOLEAN, e.operand.span, "операнд 'Не'");
           return T.BOOLEAN;
         }
         this.ensureNumeric(t, e.operand.span, "унарный оператор");
@@ -2011,12 +2093,23 @@ export class Checker {
           case ">=":
             return T.BOOLEAN;
           case "+":
-            // String concatenation is allowed.
+            // Сложение строк/чисел. В режиме совместимости 1С складывает
+            // разнородные типы сам — не жалуемся на «Строка + Число».
             if (lt.kind === "Primitive" && lt.name === "Строка") return T.STRING;
+            if (rt.kind === "Primitive" && rt.name === "Строка") return T.STRING;
+            if (this.compat) {
+              if (isNumericish(lt) && isNumericish(rt)) return T.NUMBER;
+              return T.ANY;
+            }
             this.ensureNumeric(lt, e.left.span, "оператор '+'");
             this.ensureNumeric(rt, e.right.span, "оператор '+'");
             return T.NUMBER;
           default:
+            if (this.compat) {
+              // Дата - Число и т.п. в 1С допустимы как операции над числами/датами.
+              if (isNumericish(lt) && isNumericish(rt)) return T.NUMBER;
+              return T.ANY;
+            }
             this.ensureNumeric(lt, e.left.span, `оператор "${e.operator}"`);
             this.ensureNumeric(rt, e.right.span, `оператор "${e.operator}"`);
             return T.NUMBER;
@@ -2126,6 +2219,53 @@ export class Checker {
     }
   }
 
+  /**
+   * `Новый Структура("А, Б", 1, "x")` / `Новый Структура("А, Б")`:
+   * структура с полями из строкового литерала первого аргумента.
+   * Второй формой (массив ключей и значений) не покрываем — тогда `Любой`.
+   */
+  private structFromArgs(e: A.NewExpression): T.StructType | null {
+    const names = e.args[0];
+    if (!names || names.kind !== "StringLiteral") return null;
+    const list = names.value
+      .split(/[,;]/)
+      .map((n) => n.trim())
+      .filter((n) => n.length > 0);
+    if (list.length === 0) return null;
+    const fields = new Map<string, T.StructField>();
+    for (const n of list) {
+      // Тип значения: по позиции (если переданы) — иначе `Любой`.
+      const idx = list.indexOf(n) + 1;
+      const value = e.args[idx];
+      const type = value ? this.inferExprType(value) : T.ANY;
+      fields.set(n.toLowerCase(), { name: n, key: n.toLowerCase(), type, optional: false });
+    }
+    return { kind: "Struct", fields };
+  }
+
+  /**
+   * `С.Вставить("Поле", Значение)` — ещё один способ задать состав структуры
+   * (наравне с `Новый Структура("…")`). Узлы структуры не мутируем —
+   * но последующие значения помечаем как «открытые», чтобы не ловить
+   * ложные «Структура не содержит свойства».
+   */
+  private noteStructInsert(target: A.Expr, args: A.Expr[]): void {
+    if (target.kind !== "NameExpression") return;
+    const name = args[0];
+    if (!name || name.kind !== "StringLiteral") return;
+    const key = target.name;
+    if (!this.structInsertKeys.has(key)) this.structInsertKeys.set(key, new Set());
+    for (const n of name.value.split(",")) this.structInsertKeys.get(key)!.add(n.trim().toLowerCase());
+  }
+
+  /** Методы `Структуры`, которых нет в минимальной модели. */
+  private isStructPlatformMethod(prop: string): boolean {
+    return ["вставить", "удалить", "свойство", "очистить", "скопировать", "вставить"].includes(prop);
+  }
+
+  /** Переменные, в которые делали `.Вставить("Поле", …)`. */
+  private readonly structInsertKeys = new Map<string, Set<string>>();
+
   private elementOf(t: T.Type): T.Type {
     if (t.kind === "Generic") return t.args[0] ?? T.ANY;
     if (t.kind === "Collection") return t.element ?? T.ANY;
@@ -2200,7 +2340,36 @@ export class Checker {
       this.diagnostics.warning(span, `Тип "Любой": ${what} "${member}" не проверен`, "W3080");
       return;
     }
+    // Объединение с `Любой`/`Неопределено` — динамика, а не ошибка:
+    // `Если Х = Неопределено Тогда …` сужает, но не везде.
+    if (recv.kind === "Union") {
+      const dynamicish = recv.members.some(
+        (m) => m.kind === "Any" || m.kind === "Unknown" || m.kind === "Undefined",
+      );
+      const known = recv.members.filter((m) => m.kind !== "Any" && m.kind !== "Unknown" && m.kind !== "Undefined");
+      if (dynamicish) {
+        // Проверяем, что член есть хотя бы у одного известного члена.
+        const anyKnown = known.some((m) => this.propertyTypeFor(m, member) !== null || methodsFor(m).has(member.toLowerCase()));
+        if (!anyKnown) {
+          this.diagnostics.warning(
+            span,
+            `Тип ${T.typeToString(recv)}: ${what} "${member}" не проверен (есть «Любой»/`+
+              `«Неопределено»)`,
+            "W3080",
+          );
+        }
+        return;
+      }
+      if (recv.members.every((m) => m.kind === "Never")) return;
+    }
     if (recv.kind === "Struct") {
+      // Структура, в которую делали `.Вставить(...)`, имеет рантайм-состав:
+      // для неё неизвестное поле — предупреждение, а не ошибка. В compat-режиме
+      // так же: 1С-код часто достраивает структуру динамически.
+      if (this.compat || this.structInsertKeys.size > 0) {
+        this.diagnostics.warning(span, `Структура: ${what} "${member}" задано в рантайме`, "W3081");
+        return;
+      }
       this.diagnostics.error(
         span,
         `Структура не содержит поля/метода "${member}"`,
@@ -2210,6 +2379,12 @@ export class Checker {
     }
     // У `Неопределено` доступы допустимы в защитном стиле.
     if (recv.kind === "Undefined") return;
+    // `Никогда` — недостижимая ветка (сужение дало пустое множество):
+    // это не «неизвестный член», а мёртвый код.
+    if (recv.kind === "Never") {
+      this.diagnostics.warning(span, `Недостижимый код: ${what} "${member}"`, "W3082");
+      return;
+    }
     // «Открытые» объекты (выборка запроса) содержат незнакомые поля (колонки):
     // это не ошибка, но и не тишина — предупреждаем, что член не проверен.
     if ((recv.kind === "Collection" || recv.kind === "Generic") && isOpenObject(recv.name)) {
@@ -2218,6 +2393,12 @@ export class Checker {
         `Тип ${T.typeToString(recv)} «открыт»: ${what} "${member}" не проверен`,
         "W3081",
       );
+      return;
+    }
+    if (this.compat) {
+      // Валидный 1С-код не должен давать ошибок: неизвестный член у известного
+      // типа — предупреждение (модель платформы неполна, структура динамична).
+      this.diagnostics.warning(span, `Тип ${T.typeToString(recv)}: ${what} "${member}" не проверен`, "W3033");
       return;
     }
     this.diagnostics.error(
@@ -2279,28 +2460,32 @@ export class Checker {
 
   private checkCallArgs(params: T.Type[], argTypes: T.Type[], span: Span): void {
     if (argTypes.length !== params.length) {
-      this.diagnostics.error(
+      // Сигнатуры платформы в MVP неполны (необязательные параметры,
+      // перегрузки). Несовпадение арности — предупреждение, а не ошибка:
+      // ложные ошибки на валидном 1С недопустимы.
+      this.diagnostics.warning(
         span,
-        `Ожидалось аргументов: ${params.length}, передано: ${argTypes.length}`,
-        "E3050",
+        `Арность вызова: ожидалось ${params.length}, передано ${argTypes.length} (сигнатура может быть неполной)`,
+        "W3050",
       );
       return;
     }
     for (let i = 0; i < params.length; i++) {
       const src = argTypes[i]!;
       const dst = params[i]!;
-      // Невыведенный аргумент (Любой) в параметр с конкретным типом — почти
-      // всегда опечатка в имени; подскажем имя параметра.
       if (src.kind === "Any" && dst.kind !== "Any") {
         this.diagnostics.warning(
           span,
           `Аргумент ${i + 1} имеет невыведенный тип (Любой), а параметр ожидает ${T.typeToString(dst)}`,
           "W3091",
         );
+        continue;
       }
       this.ensureAssignable(src, dst, span, `аргумент ${i + 1}`);
     }
   }
+
+
 
   private elementType(t: T.Type): T.Type {
     if (t.kind === "Generic") return t.args[0] ?? T.ANY;
@@ -2451,6 +2636,18 @@ export class Checker {
   }
 
   private ensureAssignable(source: T.Type, target: T.Type, span: Span, what: string): void {
+    // В режиме совместимости 1С динамика не ловится строго: несовпадение
+    // типов при присваивании — предупреждение, а не ошибка.
+    if (this.compat) {
+      if (isKnownConflict(source, target)) {
+        this.diagnostics.warning(
+          span,
+          `Возможно несовпадение типов: ${what} — ${T.typeToString(target)} / ${T.typeToString(source)}`,
+          "W3000",
+        );
+      }
+      return;
+    }
     if (!T.isAssignable(source, target)) {
       this.diagnostics.error(
         span,
@@ -2741,4 +2938,35 @@ const QUERY_PRIMITIVES: Record<string, T.Type> = {
 export function check(file: A.SourceFile, options: CheckOptions, diagnostics = new DiagnosticBag()): DiagnosticBag {
   new Checker(diagnostics, options).checkModule(file);
   return diagnostics;
+}
+
+/** Число/Дата (и «Любой», который может оказаться числом). */
+function isNumericish(t: T.Type): boolean {
+  if (t.kind === "Any" || t.kind === "Unknown") return true;
+  if (t.kind === "Primitive") return t.name === "Число" || t.name === "Дата";
+  if (t.kind === "Union") return t.members.every(isNumericish);
+  return false;
+}
+
+/**
+ * Мягкая совместимость для режима `--compat`: `Неопределено`, `Любой`,
+ * `Неизвестный` и `Никогда` совместимы с любым типом (динамика 1С).
+ */
+function isCompatibleSoft(source: T.Type, target: T.Type): boolean {
+  if (isSoftType(source) || isSoftType(target)) return true;
+  if (T.isAssignable(source, target)) return true;
+  if (source.kind === "Union" && source.members.every((m) => isCompatibleSoft(m, target))) return true;
+  if (target.kind === "Union" && target.members.some((m) => isCompatibleSoft(source, m))) return true;
+  return false;
+}
+
+/** Конфликт известных типов (без `Любой`/`Неопределено` с обеих сторон). */
+function isKnownConflict(source: T.Type, target: T.Type): boolean {
+  if (isSoftType(source) || isSoftType(target)) return false;
+  if (source.kind === "Union" || target.kind === "Union") return false;
+  return !T.isAssignable(source, target);
+}
+
+function isSoftType(t: T.Type): boolean {
+  return t.kind === "Any" || t.kind === "Unknown" || t.kind === "Undefined" || t.kind === "Never";
 }

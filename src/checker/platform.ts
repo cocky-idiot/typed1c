@@ -89,6 +89,18 @@ export function methodsFor(base: Type): Map<string, MethodSig> {
     // `ТаблицаЗначений` с известными колонками — тоже коллекция строк.
     return m;
   }
+  // `Структура` без известных полей — «открытая» (создана не литералом):
+  // её состав неизвестен, члены не проверяются. Методы `Структуры` — тоже.
+  if (base.kind === "Struct" && base.fields.size === 0) {
+    for (const name of ["вставить", "удалить", "свойство", "очистить", "скопировать", "количество"]) {
+      m.set(name, { returnType: name === "количество" ? T.NUMBER : T.UNDEFINED, variadic: true });
+    }
+    return m;
+  }
+  // `СтрокаТаблицыЗначений` без схемы — колонки известны только в рантайме.
+  if (base.kind === "Collection" && base.name.toLowerCase() === "строкатаблицызначений" && !base.element) {
+    return m;
+  }
   // `Структура` field access wins over the generic collection methods.
   if (base.kind === "Struct") {
     for (const f of base.fields.values()) {
@@ -112,6 +124,13 @@ export function methodsFor(base: Type): Map<string, MethodSig> {
     m.set("получить", { returnType: elem, params: [T.NUMBER] });
     m.set("установить", { returnType: T.UNDEFINED, params: [T.NUMBER, elem] });
     m.set("очистить", { returnType: T.UNDEFINED });
+    // Прочие методы 1С, которых нет в минимальной модели.
+    m.set("вставить", { returnType: T.UNDEFINED, params: [T.NUMBER, elem] });
+    m.set("удалить", { returnType: T.UNDEFINED, params: [T.NUMBER] });
+    m.set("сдвинуть", { returnType: T.UNDEFINED, params: [T.NUMBER, T.NUMBER] });
+    m.set("найти", { returnType: T.NUMBER, params: [elem] });
+    m.set("вграницах", { returnType: T.BOOLEAN, params: [T.NUMBER] });
+    m.set("скопировать", { returnType: { kind: "Collection", name: "Массив" }, params: [T.NUMBER, T.NUMBER] });
     // Функциональные методы: компилятор разворачивает их в цикл.
     m.set("отобразить", {
       returnType: { kind: "Collection", name: "Массив" },
@@ -199,7 +218,7 @@ export const GLOBALS: Map<string, BuiltinFunction> = new Map(hashList([
   ["дата", { returnType: T.DATE, variadic: true }],
   ["тип", { returnType: T.TYPE_REF, params: [T.STRING] }],
   ["новый", { returnType: T.ANY, variadic: true }],
-  ["пустаястрока", { returnType: T.STRING }],
+  ["пустаястрока", { returnType: T.BOOLEAN }],
   ["неопределено", { returnType: T.UNDEFINED }],
   ...SPECIAL_GLOBALS,
 ]));

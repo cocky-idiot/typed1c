@@ -1,5 +1,19 @@
 import type { Span } from "./span.js";
 
+/**
+ * Комментарии, которые печатаются в конце строки узла (`X = 1; // …`).
+ * Хранятся дословно (без `//` не стрижём — как в исходнике).
+ */
+export interface TrailingComments {
+  trailingComments?: string[];
+  /** Пустые строки до следующего элемента (дословно). */
+  trailingLines?: string[];
+  /** Пустые строки после предыдущего элемента (дословно). */
+  leadingLines?: string[];
+}
+
+export type Node = ModuleItem & TrailingComments;
+
 // ===== Type expressions (.tsl), §3 =====
 
 export type TypeExpr =
@@ -74,6 +88,19 @@ export interface TypeAliasDecl {
   span: Span;
 }
 
+/**
+ * Строка исходника, которую эмиттер печатает в её исходном месте: пустая
+ * строка, комментарий `//…` или директива `&НаСервере` вне метода. Позволяет
+ * `.bsl → .tsl → .bsl` сохранять пустые строки и комментарии дословно.
+ */
+export interface RawLine {
+  kind: "RawLine";
+  /** Строка без отступа: `""`, `"// …"`, `"&НаСервере"`. */
+  text: string;
+  span: Span;
+  trailingComments?: string[];
+}
+
 export interface Param {
   name: string;
   type: TypeExpr | null;
@@ -102,6 +129,17 @@ export interface FunctionDecl {
   export: boolean;
   body: Statement[];
   span: Span;
+  /** Директивы компилятора 1С перед методом (`&НаСервере`, …), дословно. */
+  directives?: CompilerDirective[];
+  /** Комментарии перед объявлением (дословно, с `//`). */
+  leadingComments?: string[];
+  /** Собственные строки-комментарии заголовка (если они не вынесены отдельно). */
+  ownLines?: string[];
+  /** Пустые строки и комментарии между директивой и строкой `Функция …`. */
+  headerLines?: string[];
+  trailingComments?: string[];
+  /** Пустые строки до следующего элемента (дословно). */
+  trailingLines?: string[];
 }
 
 export interface ProcedureDecl {
@@ -112,6 +150,17 @@ export interface ProcedureDecl {
   export: boolean;
   body: Statement[];
   span: Span;
+  /** Директивы компилятора 1С перед методом (`&НаСервере`, …), дословно. */
+  directives?: CompilerDirective[];
+  /** Комментарии перед объявлением (дословно, с `//`). */
+  leadingComments?: string[];
+  /** Собственные строки-комментарии заголовка (если они не вынесены отдельно). */
+  ownLines?: string[];
+  /** Пустые строки и комментарии между директивой и строкой `Процедура …`. */
+  headerLines?: string[];
+  trailingComments?: string[];
+  /** Пустые строки до следующего элемента (дословно). */
+  trailingLines?: string[];
 }
 
 /**
@@ -126,10 +175,23 @@ export interface PlatformTypeMap {
 }
 
 /** Строка-директива препроцессора/свойство формы (`&НаСервере`, `&Документ.X`). */
+/**
+ * Строка директивы исходника 1С, сохраняемая дословно:
+ * препроцессор (`#Если …`, `#Область Имя`, `#КонецЕсли`) и директивы
+ * компилятора (`&НаСервере`) вне объявления метода.
+ */
 export interface DirectiveItem {
   kind: "Directive";
+  /** Исходная строка в точности (`#Область Обработчики`, `&НаСервере`). */
+  text: string;
   span: Span;
 }
+
+/**
+ * Директива компилятора перед объявлением метода: `&НаСервере`,
+ * `&НаКлиентеНаСервереБезКонтекста` и т.п. Хранится дословно (регистр важен).
+ */
+export type CompilerDirective = string;
 
 export type ModuleItem =
   | TypeAliasDecl
@@ -137,12 +199,27 @@ export type ModuleItem =
   | DirectiveItem
   | FunctionDecl
   | ProcedureDecl
+  | RawLine
   | Statement;
 
 // ===== Statements =====
 
+/**
+ * Строка препроцессора внутри тела: `#Если … Тогда`, `#ИначеЕсли … Тогда`,
+ * `#Иначе`, `#КонецЕсли`. Печатается дословно; проверка типов идёт
+ * внутри веток (`checkBody`), но с учётом того, что они взаимоисключающие.
+ */
+export interface PreprocessorStatement {
+  kind: "Preprocessor";
+  /** Строка исходника в точности. */
+  text: string;
+  span: Span;
+}
+
 export type Statement =
   | NestedRoutine
+  | PreprocessorStatement
+  | RawLine
   | LocalTypeAlias
   | VarDeclStatement      // Имя: Тип [= Expr];  (no init => not emitted)
   | AssignStatement       // LValue = Expr;
@@ -183,6 +260,7 @@ export interface VarDeclStatement {
   type: TypeExpr | null;
   init: Expr | null;
   span: Span;
+  trailingComments?: string[];
 }
 
 export interface AssignStatement {
@@ -190,6 +268,7 @@ export interface AssignStatement {
   target: LValue;
   value: Expr;
   span: Span;
+  trailingComments?: string[];
 }
 
 export type LValue =
@@ -201,6 +280,7 @@ export interface LegacyVarDecl {
   kind: "LegacyVarDecl";
   names: string[];
   span: Span;
+  trailingComments?: string[];
 }
 
 export interface BreakStatement {
@@ -318,6 +398,8 @@ export interface BooleanLiteral {
 export interface UndefinedLiteral {
   kind: "UndefinedLiteral";
   span: Span;
+  /** Пропущенный аргумент 1С (`Метод(, X)`): печатается пустым, а не `Неопределено`. */
+  emptyArg?: boolean;
 }
 
 export interface NullLiteral {
@@ -348,6 +430,10 @@ export interface CallExpression {
   kind: "CallExpression";
   callee: Expr;
   args: Expr[];
+  /** Исходник: пробел после запятой в аргументах (`Метод(А, Б)` vs `(А,Б)`). */
+  spaceAfterComma?: boolean;
+  /** Пробел после каждой запятой, по позициям (для `(A,,,,, B)`). */
+  commaSpaces?: boolean[];
   span: Span;
 }
 
@@ -370,6 +456,12 @@ export interface NewExpression {
   /** Qualified type name, e.g. "Массив", "Структура", "СправочникМенеджер.X" */
   typeName: string[];
   args: Expr[];
+  /** Исходник содержал `()` — сохраняем (платформа принимает и без них). */
+  parens?: boolean;
+  /** Пробел после запятой в аргументах (для дословного сохранения). */
+  spaceAfterComma?: boolean;
+  /** Пробел после каждой запятой, по позициям (для `(A,,,,, B)`). */
+  commaSpaces?: boolean[];
   span: Span;
 }
 

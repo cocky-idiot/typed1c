@@ -1,7 +1,7 @@
 // Recursive descent parser for Typed BSL (.tsl), following spec v3 §3.
 
 import type * as A from "../ast/nodes.js";
-import type { Span } from "../ast/span.js";
+import type { Position, Span } from "../ast/span.js";
 import { DiagnosticBag } from "../diagnostics.js";
 import type { Token } from "../lexer/token.js";
 import { lex } from "../lexer/lexer.js";
@@ -24,7 +24,67 @@ class Parser {
     private readonly tokens: Token[],
     private readonly file: string,
     private readonly diagnostics: DiagnosticBag,
-  ) {}
+    /** Исходник — для дословного сохранения директив и комментариев. */
+    private readonly source = "",
+  ) {
+    for (const t of tokens) {
+      if (t.type !== "comment") continue;
+      const line = t.span.start.line;
+      if (!this.commentsByLine.has(line)) this.commentsByLine.set(line, []);
+      this.commentsByLine.get(line)!.push({ text: t.lexeme, span: t.span });
+    }
+  }
+
+  /** Комментарии между директивой/заголовком и сигнатурой метода. */
+  private headerLines: string[] = [];
+
+  /** Начало текущего элемента модуля (мимо Punct `#`/`&`). */
+  private punctStart: Position | null = null;
+
+  /** Последний разобранный список аргументов: пробел после запятой. */
+  private spaceAfterComma = true;
+
+  /** Пробелы после запятых — по позициям (см. `commaSpaces` в AST). */
+  private commaSpaces: boolean[] = [];
+
+  /** «Свои» строки-комментарии по строке (для `ownLines`). */
+  private readonly ownLines = new Map<number, string[]>();
+
+
+  /** Строка `КонецПроцедуры`/`КонецФункции` текущего метода (для RawLine). */
+  private methodEnd: number | null = null;
+
+
+  /** RawLine, уже вставленные в конкретное тело (защита от дублей). */
+  private readonly usedRaw = new Set<number>();
+
+  /** Строки, занятые узлами (защита пустых тел от чужих строк). */
+  private consumedRaw = new Set<number>();
+
+  /** Все строки-кандидаты (пустые/комментарии) метода — до распределения. */
+  private methodRaw: A.RawLine[] = [];
+
+
+  /**
+   * Комментарии в диапазоне `(from, to)` (исключая границы, где стоят токены
+   * `from` и `to`) — дословно, в порядке строк. Например, комментарий после
+   * `Функция Имя() Экспорт` и до конца строки заголовка.
+   */
+  private spacingComments(from: number, to: number): void {
+    for (let n = from + 1; n < to; n++) {
+      for (const c of this.commentsByLine.get(n) ?? []) {
+        // Хвостовые комментарии строк заголовка относятся к узлам, не сюда.
+        if (c.span.start.column === 1) this.headerLines.push(c.text);
+      }
+    }
+  }
+
+  /** Токены-комментарии по строкам (1-based) — для дословного сохранения. */
+  private readonly commentsByLine = new Map<number, { text: string; span: Span }[]>();
+
+  private skipComments(): void {
+    while (this.cur().type === "comment") this.pos++;
+  }
 
   // ===== token helpers =====
 
@@ -36,8 +96,33 @@ class Parser {
     return this.peek().type === "eof";
   }
 
+  /**
+   * Конец документа по значимым токенам: хвостовые комментарии после
+   * последнего объявления — тоже «конец» (иначе парсер пытается разобрать
+   * их как оператор и теряет те последние слова комментария).
+   */
+  private atEnd(): boolean {
+    return this.sig().type === "eof";
+  }
+
   private cur(): Token {
     return this.peek();
+  }
+
+  /** Следующий значимый токен (комментарии пропускаются; без потребления). */
+  private sig(offset = 0): Token {
+    let k = this.pos;
+    // Первый токен после `КонецПроцедуры` может быть комментарием — пропускаем.
+    let seen = 0;
+    for (;;) {
+      const t = this.tokens[k];
+      if (t === undefined) return this.tokens[this.tokens.length - 1]!;
+      if (t.type !== "comment") {
+        if (seen === offset) return t;
+        seen++;
+      }
+      k++;
+    }
   }
 
   private isKeyword(word: string): boolean {
@@ -123,7 +208,18 @@ class Parser {
   }
 
   private fail(t: Token, message: string): never {
-    this.diagnostics.error(t.span, message, "E2001");
+    // BOM перед первой лексемой — часть файла, а не синтаксическая ошибка.
+    if (t.type === "eof" && this.pos === 0) {
+      this.pos++;
+      const next = this.cur();
+      if (next.type !== "eof") return this.fail(next, message);
+      return this.abort({ file: this.file, start: { line: 1, column: 1, offset: 0 }, end: { line: 1, column: 1, offset: 0 } }, message);
+    }
+    this.abort(t.span, message);
+  }
+
+  private abort(span: Span, message: string): never {
+    this.diagnostics.error(span, message, "E2001");
     throw new ParseAbort();
   }
 
@@ -143,10 +239,10 @@ class Parser {
     // Progress guard: every loop iteration must consume at least one token,
     // otherwise error recovery would spin forever on malformed input.
     let lastPos = -1;
-    while (!this.atEof()) {
+    while (!this.atEnd()) {
       if (this.pos === lastPos) this.pos++;
       lastPos = this.pos;
-      if (this.atEof()) break;
+      if (this.atEnd()) break;
       try {
         items.push(this.parseModuleItem());
       } catch (e) {
@@ -157,6 +253,10 @@ class Parser {
         }
       }
     }
+    this.attachComments(items);
+    this.insertBodyLines(items);
+    this.attachTrailingInBodies(items);
+    this.attachDirectives(items);
     const end = this.cur().span;
     return {
       kind: "SourceFile",
@@ -164,6 +264,384 @@ class Parser {
       items,
       span: this.joinSpan(this.startOf(startTok), end),
     };
+  }
+
+  /**
+   * Дословное сохранение комментариев и пустых строк.
+   *
+   * Каждая строка `.bsl` «принадлежит» ровно одному месту:
+   *  * строка со значимым токеном и хвостовым комментарием → `trailingComments`
+   *    узла, начинающегося на этой строке (печатается после него);
+   *  * между директивой `&…`/`#Область`/`#Если` и заголовком метода →
+   *    `leadingComments`/`headerLines` метода (печатаются между директивой
+   *    и заголовком);
+   *  * строка-комментарий `// …` → `RawLine` (тела) или `leadingLines`/
+   *    `trailingLines` (уровень модуля);
+   *  * пустая строка → `trailingLines`/`leadingLines`/`RawLine`.
+   */
+  private attachComments(items: A.ModuleItem[]): void {
+    if (items.length === 0) return;
+    const lines = this.source.split(/\r?\n/);
+    const significant = new Set<number>();
+    for (const t of this.tokens) {
+      if (t.type !== "eof" && t.type !== "comment") significant.add(t.span.start.line);
+    }
+    const spanAt = (n: number): Span => ({
+      file: this.file,
+      start: { line: n, column: 1, offset: 0 },
+      end: { line: n, column: 1, offset: 0 },
+    });
+    const isMethod = (it: A.ModuleItem): it is A.FunctionDecl | A.ProcedureDecl =>
+      it.kind === "FunctionDecl" || it.kind === "ProcedureDecl";
+
+    // 1. Хвостовые комментарии — узлу, который начинается на этой строке;
+    //    после заголовка метода — `ownLines`.
+    const rawLines: number[] = [];
+    for (const [line, comments] of this.commentsByLine) {
+      const onLine = items.filter((it) => it.span.start.line === line && it.kind !== "RawLine");
+      const header = onLine.find(isMethod);
+      const headerEnd = header ? (lines[header.span.start.line - 1] ?? "").length + 1 : Number.MAX_SAFE_INTEGER;
+      const trailing = comments.filter((c) => c.span.start.column > 1);
+      if (trailing.length > 0 && header && trailing.every((c) => c.span.start.column > headerEnd)) {
+        header.ownLines = [...(header.ownLines ?? []), ...trailing.map((c) => c.text)];
+      } else if (trailing.length > 0) {
+        let target: A.ModuleItem | null = null;
+        for (const it of onLine) if (target === null || target.span.end.column < it.span.end.column) target = it;
+        if (target && !(target.kind === "Directive" && !target.text.trimStart().startsWith("&"))) {
+          const node = target as A.Node;
+          node.trailingComments = [...(node.trailingComments ?? []), ...trailing.map((c) => c.text)];
+        }
+      }
+      // Строка-комментарий, не занятая оператором, — отдельный `RawLine`.
+      if (!header && !significant.has(line) && comments.some((c) => c.span.start.column === 1)) {
+        rawLines.push(line);
+      }
+    }
+    // 2. Пустые строки.
+    for (let n = 1; n <= lines.length; n++) {
+      if (!significant.has(n) && !this.commentsByLine.has(n)) rawLines.push(n);
+    }
+    rawLines.sort((a, b) => a - b);
+    let raw: A.RawLine[] = rawLines.map((n) => ({
+      kind: "RawLine" as const,
+      text: (lines[n - 1] ?? "").replace(/^\uFEFF/, ""),
+      span: spanAt(n),
+    }));
+    if (raw.length === 0) return;
+
+    // 3. Раскладка: строка `RawLine` идёт после элемента с такой же строкой
+    //    (хвост метода), иначе перед первым элементом, который ниже неё.
+    // Строки каждой строки-разделителя (RawLine) идут в `trailingLines`/
+    // `leadingLines` — их отступ печатает эмиттер, поэтому храним без него.
+    raw = raw.map((r) => ({ ...r, text: r.text.replace(/^[ \t]+/, "") }));
+    let prev: A.ModuleItem | null = null;
+    let headTarget: A.Node | null = null;
+    const headLines: string[] = [];
+    const merged: A.ModuleItem[] = [];
+    let k = 0;
+    for (let qi = 0; qi < items.length; qi++) {
+      const it = items[qi]!;
+      const gaps: string[] = [];
+      while (k < raw.length && raw[k]!.span.start.line < it.span.start.line) gaps.push(raw[k++]!.text);
+      if (prev === null && gaps.length > 0) {
+        headTarget = it as A.Node;
+        headLines.push(...gaps);
+      } else if (gaps.length > 0 && prev) {
+        (prev as A.Node).trailingLines = [...((prev as A.Node).trailingLines ?? []), ...gaps];
+      }
+      merged.push(it);
+      prev = it;
+    }
+    const tail: string[] = [];
+    while (k < raw.length) tail.push(raw[k++]!.text);
+    if (tail.length > 0 && prev) (prev as A.Node).trailingLines = [...((prev as A.Node).trailingLines ?? []), ...tail];
+    if (headTarget) headTarget.leadingLines = [...(headTarget.leadingLines ?? []), ...headLines];
+    items.length = 0;
+    items.push(...merged);
+  }
+
+  /**
+   * Строки без значимых токенов (пустые, комментарии на своей строке) —
+   * в телах методов и блоках, как `RawLine` перед следующим оператором
+   * блока (или последней строкой блока `endLine`, если таких операторов нет).
+   * Хвостовой комментарий (`X = 1; // …`) привязывается к оператору.
+   */
+  private insertBodyLines(items: A.ModuleItem[]): void {
+    const lines = this.source.split(/\r?\n/);
+    const significant = new Set<number>();
+    for (const t of this.tokens) {
+      if (t.type !== "eof" && t.type !== "comment") significant.add(t.span.start.line);
+    }
+    const raws = new Map<number, A.RawLine>();
+    for (let n = 1; n <= lines.length; n++) {
+      const span = { file: this.file, start: { line: n, column: 1, offset: 0 }, end: { line: n, column: 1, offset: 0 } };
+      if (!significant.has(n)) {
+        // Строка комментария на своей строке — как есть.
+        const text = (lines[n - 1] ?? "").replace(/^\uFEFF/, "");
+        raws.set(n, { kind: "RawLine", text, span });
+      } else if ((this.commentsByLine.get(n) ?? []).some((c) => c.span.start.column === 1)) {
+        // Значимая строка с комментарием в начале — `RawLine`-комментарий
+        // (печатается перед строкой оператора, с отступом блока).
+        raws.set(n, { kind: "RawLine", text: (lines[n - 1] ?? "").replace(/^\uFEFF/, ""), span });
+      }
+    }
+    if (raws.size === 0) return;
+    const consumed = new Set<number>();
+
+    // 1. Хвостовые комментарии уже разложены в `attachComments`; здесь
+    //    только учёт занятых строк для пустых тел блоков.
+    this.consumedRaw = consumed;
+
+    // 2. RawLine в телах.
+    const insert = (body: A.Statement[], endLine: number, owns: Set<number>): A.Statement[] => {
+      // Пустое тело блока (`Попытка` только с комментарием) — RawLine
+      // добавляются в него, они печатаются с отступом блока.
+      if (body.length === 0) {
+        if (raws.size === 0) return body;
+        const out: A.Statement[] = [];
+        for (const raw of raws.values()) {
+          if (this.usedRaw.has(raw.span.start.line)) continue;
+          if (this.consumedRaw.has(raw.span.start.line)) continue;
+          if (raw.span.start.line < endLine || raw.span.start.line > (this.methodEnd ?? Infinity)) continue;
+          out.push(raw);
+          this.usedRaw.add(raw.span.start.line);
+        }
+        return out;
+      }
+      for (const stmt of body) consumed.add(stmt.span.end.line);
+      const snapshot = body.map((stmt) => ({ stmt, line: stmt.span.start.line }));
+
+      // Точка вставки RawLine: строчный RawLine — перед оператором строки;
+      // хвост строки, на которой кончается вложенный блок (`КонецЕсли;`),
+      // относится к концу блока — его вставляет внешний уровень.
+      const whereRaw = (raw: A.RawLine): number =>
+        significant.has(raw.span.start.line) ? raw.span.start.line + 0.5 : raw.span.start.line;
+      const wants = (raw: A.RawLine, line: number): boolean => {
+        if (consumed.has(raw.span.start.line) || this.usedRaw.has(raw.span.start.line)) return false;
+        if (raw.span.start.line < endLine - 0.25) return false;
+        if (whereRaw(raw) < line) return true;
+        if (significant.has(raw.span.start.line) && owns.has(raw.span.start.line)) return true;
+        return false;
+      };
+
+      // Глубину вложенных блоков (для хвостов) — до вставки.
+      for (const { stmt } of snapshot) {
+        if (stmt.kind !== "RawLine") this.hoistChildLines(stmt, insert);
+      }
+      const counts = new Map<number, number>();
+      for (const { line } of snapshot) counts.set(line, (counts.get(line) ?? 0) + 1);
+      const seen = new Map<number, number>();
+      const out: A.Statement[] = [];
+      for (const { stmt, line } of snapshot) {
+        const occurrence = seen.get(line) ?? 0;
+        seen.set(line, occurrence + 1);
+        const isLastOnLine = counts.get(line)! - 1 === occurrence;
+        if (!isLastOnLine) {
+          out.push(stmt);
+          continue;
+        }
+        const before = [...raws.values()]
+          .filter((raw) => wants(raw, line))
+          .sort((a, b) => a.span.start.line - b.span.start.line);
+        for (const raw of before) this.usedRaw.add(raw.span.start.line);
+        out.push(...before, stmt);
+      }
+      return out;
+    };
+
+    for (const item of items) {
+      this.methodEnd = item.kind === "FunctionDecl" || item.kind === "ProcedureDecl" ? item.span.end.line : null;
+      this.methodRaw = item.kind === "FunctionDecl" || item.kind === "ProcedureDecl"
+        ? [...raws.values()].filter((r) => r.span.start.line > item.span.start.line && r.span.start.line < item.span.end.line)
+        : [];
+      this.hoistBodyLines(item, insert);
+      if (item.kind === "FunctionDecl" || item.kind === "ProcedureDecl") {
+        // Строка-пустышка перед `КонецПроцедуры` (между последним оператором
+        // и концом) — дословно последней строкой тела.
+        const endLine = item.span.end.line;
+        let lastEnd = item.span.start.line;
+        const bodyEnd = (body: A.Statement[]): void => {
+          for (const s of body) {
+            if (s.kind === "RawLine") continue;
+            lastEnd = Math.max(lastEnd, s.span.end.line);
+            if (s.kind === "IfStatement") {
+              for (const br of s.branches) bodyEnd(br.body);
+              if (s.elseBody) bodyEnd(s.elseBody);
+            } else if ("body" in s && Array.isArray((s as { body: A.Statement[] }).body)) {
+              bodyEnd((s as { body: A.Statement[] }).body);
+            } else if (s.kind === "TryStatement") {
+              bodyEnd(s.tryBody);
+              bodyEnd(s.catchBody);
+            }
+          }
+        };
+        bodyEnd(item.body);
+        const trailing = this.methodRaw.filter(
+          (r) =>
+            !this.usedRaw.has(r.span.start.line) &&
+            !consumed.has(r.span.start.line) &&
+            r.span.start.line > lastEnd &&
+            r.span.start.line < endLine,
+        );
+        for (const r of trailing) this.usedRaw.add(r.span.start.line);
+        item.body = [...item.body, ...trailing];
+
+      }
+      if (item.kind === "FunctionDecl" || item.kind === "ProcedureDecl") {
+        // Хвост метода: хвостовые строки после последнего оператора блоков
+        // (`КонецЕсли;` с пробелами) дописываем в конец внешнего тела.
+        const tail = [...raws.values()]
+          .filter((raw) => !consumed.has(raw.span.start.line) && !this.usedRaw.has(raw.span.start.line))
+          .filter((raw) => raw.span.start.line > item.span.start.line && raw.span.start.line <= item.span.end.line)
+          .sort((a, b) => a.span.start.line - b.span.start.line);
+        void tail;
+      }
+    }
+  }
+
+  /** Рекурсивный обход тел: `body` заменяется с вставленными RawLine. */
+  /** Заполняет хвостовые комментарии узлов строк (после `insertBodyLines`). */
+  private attachTrailingInBodies(items: A.ModuleItem[]): void {
+    const byLine = this.commentsByLine;
+    const visit = (node: A.Node): void => {
+      const trailing = (byLine.get(node.span.start.line) ?? []).filter((c) => c.span.start.column > 1);
+      if (trailing.length > 0 && node.kind !== "Directive") {
+        node.trailingComments = [...(node.trailingComments ?? []), ...trailing.map((c) => c.text)];
+      }
+      // Тела блоков — только через явные поля (без повторного обхода).
+      if (node.kind === "IfStatement") {
+        for (const br of node.branches) for (const s of br.body) visit(s);
+        if (node.elseBody) for (const s of node.elseBody) visit(s);
+        return;
+      }
+      if (node.kind === "TryStatement") {
+        for (const s of node.tryBody) visit(s);
+        for (const s of node.catchBody) visit(s);
+        return;
+      }
+      if (node.kind === "FunctionDecl" || node.kind === "ProcedureDecl") {
+        for (const s of node.body) visit(s);
+        return;
+      }
+      if ("body" in node && Array.isArray((node as { body?: unknown }).body)) {
+        for (const s of (node as { body: A.Statement[] }).body) visit(s);
+      }
+    };
+    for (const it of items) visit(it as A.Node);
+  }
+  private hoistBodyLines(
+    node: A.Node,
+    insert: (body: A.Statement[], endLine: number, owns: Set<number>) => A.Statement[],
+  ): void {
+    if (node.kind === "FunctionDecl" || node.kind === "ProcedureDecl") {
+      node.body = insert(node.body, node.span.start.line, new Set());
+      return;
+    }
+    this.hoistChildLines(node, insert);
+  }
+
+  private childLists(node: A.Node): A.Node[][] {
+    const out: A.Node[][] = [];
+    for (const [key, value] of Object.entries(node as unknown as Record<string, unknown>)) {
+      if (key === "span" || key === "branches") continue;
+      if (Array.isArray(value) && value.some((v) => v && typeof (v as { kind?: unknown }).kind === "string")) {
+        out.push(value as A.Node[]);
+      }
+    }
+    return out;
+  }
+
+  /**
+   * `IfStatement`: `branches[].body` + `elseBody`; прочие блоки — прямой `body`.
+   * Каждому телу передаётся множество строк, на которых кончаются его
+   * собственные (вложенные) узлы — для хвостовых RawLine после `КонецЕсли;`.
+   */
+  private hoistChildLines(
+    node: A.Node,
+    insert: (body: A.Statement[], endLine: number, owns: Set<number>) => A.Statement[],
+  ): void {
+    const owns = (body: A.Statement[]): Set<number> => {
+      const set = new Set<number>();
+      const walk = (x: unknown): void => {
+        if (!x || typeof x !== "object") return;
+        const rec = x as Record<string, unknown>;
+        if (typeof rec.kind === "string") {
+          set.add((x as A.Node).span.end.line);
+          for (const [k, v] of Object.entries(rec)) {
+            if (k === "span" || k === "trailingComments") continue;
+            if (Array.isArray(v)) for (const y of v) walk(y);
+            else if (v && typeof v === "object") walk(v);
+          }
+        }
+      };
+      for (const s of body) walk(s);
+      return set;
+    };
+    if (node.kind === "IfStatement") {
+      for (const branch of node.branches) branch.body = insert(branch.body, branch.span.start.line, owns(branch.body));
+      if (node.elseBody) node.elseBody = insert(node.elseBody, node.span.start.line, owns(node.elseBody));
+    }
+    const rec = node as unknown as Record<string, unknown>;
+    for (const [key, value] of Object.entries(rec)) {
+      if (key === "span" || key === "elseBody") continue;
+      // Тело блока — всегда `body` (объявление метода тоже через него).
+      if (key === "body" && Array.isArray(value)) {
+        rec[key] = insert(value as A.Statement[], node.span.start.line, owns(value as A.Statement[]));
+        continue;
+      }
+      // Во внутренние выражения (`Для каждого … Из expr`) не спускаемся:
+      // стрелочные функции/лямбды не содержат блоков с RawLine.
+      if (Array.isArray(value) && value.some((v) => v && typeof (v as { kind?: unknown }).kind === "string")) {
+        continue;
+      }
+    }
+    // `Попытка`: два тела — `tryBody` и `catchBody`.
+    if (node.kind === "TryStatement") {
+      node.tryBody = insert(node.tryBody, node.span.start.line, owns(node.tryBody));
+      node.catchBody = insert(node.catchBody, node.span.start.line, owns(node.catchBody));
+    }
+  }
+
+  /**
+   * Директивы `&НаСервере` стоят перед методом отдельными строками:
+   * переносим их в узел метода (`directives`), иначе эмиттер не знает,
+   * к какому методу они относятся. Препроцессор (`#…`) остаётся как есть.
+   */
+  private attachDirectives(items: A.ModuleItem[]): void {
+    let pending: string[] = [];
+    let pendingLeading: string[] = [];
+    const out: A.ModuleItem[] = [];
+    const flush = (): void => {
+      for (const text of pending) out.push({ kind: "Directive", text, span: items[0]?.span ?? { file: this.file, start: { line: 1, column: 1, offset: 0 }, end: { line: 1, column: 1, offset: 0 } } });
+      pending = [];
+    };
+    for (const item of items) {
+      if (item.kind === "Directive" && item.text.trimStart().startsWith("&")) {
+        pending.push(item.text);
+        // Ведущие строки директивы — у метода (до его директив они печатаются).
+        const dirNode = item as A.Node;
+        if (dirNode.leadingLines) pendingLeading.push(...dirNode.leadingLines);
+        continue;
+      }
+      if ((item.kind === "FunctionDecl" || item.kind === "ProcedureDecl") && pending.length > 0) {
+        item.directives = [...(item.directives ?? []), ...pending];
+        pending = [];
+        if (pendingLeading.length > 0) {
+          const mnode = item as A.Node;
+          mnode.leadingLines = [...pendingLeading, ...(mnode.leadingLines ?? [])];
+          pendingLeading = [];
+        }
+        out.push(item);
+        continue;
+      }
+      // Другая конструкция между директивой и методом — директивы остаются строками.
+      flush();
+      pendingLeading = [];
+      out.push(item);
+    }
+    flush();
+    items.length = 0;
+    items.push(...out);
   }
 
   /**
@@ -176,6 +654,77 @@ class Parser {
     const b = this.peek(2);
     if (a.type === "number" && a.lexeme === "1" && b.type === "ident" && b.lexeme.toLowerCase() === "c") return true;
     return a.type === "ident" && a.lexeme.toLowerCase() === "1c";
+  }
+
+  /** Текст строки исходника (1-based) без перевода строки. */
+  private sourceLine(line: number): string {
+    if (this.source.length === 0) return "";
+    const lines = this.source.split(/\r?\n/);
+    return lines[line - 1] ?? "";
+  }
+
+  /**
+   * Отступ строк исходника — дословно (табы/пробелы как в файле): эмиттер
+   * печатает блоки с `depth`, но рядом с кодом 1С стоят «сырые» строки, и
+   * отступ у них должен совпадать с исходником.
+   */
+  private rawIndent(line: number): string {
+    const text = this.sourceLine(line);
+    return /^[ \t]*/.exec(text)?.[0] ?? "";
+  }
+
+  /**
+   * 1С допускает отсутствие `;` перед концом блока / концом метода / строкой
+   * препроцессора. Без этого весь «обычный» `.bsl` не разбирается.
+   */
+  private statementEnd(): void {
+    if (this.eatPunct(";")) return;
+    const t = this.cur();
+    if (
+      this.atEof() ||
+      (t.type === "punct" && t.lexeme === "#") ||
+      (t.type === "keyword" &&
+        [
+          "конецфункции",
+          "конецпроцедуры",
+          "конецесли",
+          "конеццикла",
+          "конецпопытки",
+          "иначе",
+          "иначеесли",
+          "исключение",
+        ].includes(t.key))
+    ) {
+      return;
+    }
+    this.fail(t, 'Ожидался символ ";"');
+  }
+
+  /**
+   * Начинается ли следующий оператор сразу после имени (1С-литерал без скобок
+   * до `;` на той же строке всё равно считается оператором).
+   */
+  private startsNewStatement(): boolean {
+    const next = this.cur();
+    if (next.type === "eof") return false;
+    if (next.type === "string" || next.type === "number" || next.type === "date") return true;
+    if (next.type === "ident") return true;
+    if (next.type === "punct" && next.lexeme === "(") return false;
+    return false;
+  }
+
+  /** Строка исходника без ведущего отступа (эмиттер добавит свой). */
+  private sourceLineContent(line: number): string {
+    return this.sourceLine(line).replace(/^\s+/, "").trimEnd();
+  }
+
+  /** Регистр символа препроцессора важен (`&НаСервереБезКонтекста`). */
+  private readDirectiveText(startTok: Token): string {
+    // Собираем токены до конца строки и печатаем исходную строку целиком —
+    // регистр, отступы и внутренние пробелы сохраняются как в источнике.
+    const line = startTok.span.start.line;
+    while (!this.atEof() && this.cur().span.start.line === line) this.pos++;
+    return this.sourceLineContent(line);
   }
 
   /** Дошли до последнего токена строки, где начиналась директива. */
@@ -199,6 +748,9 @@ class Parser {
   }
 
   private parseModuleItem(): A.ModuleItem {
+    this.skipComments();
+    // Узел начинается на собственном токене (не на болтающейся Punct `#`).
+    this.punctStart = this.cur().span.start;
     // Директива привязки платформенного типа: `#1c X = Y;`
     // В модулях 1С `#` — ещё и разметка областей (`#Область Имя`,
     // `#КонецОбласти`, `#Если …`), её пропускаем до конца строки.
@@ -206,19 +758,18 @@ class Parser {
       const is1c = this.isPlatformTypeDirective();
       if (is1c) return this.parsePlatformTypeMap();
       const tok = this.cur();
-      while (!this.atEof() && this.cur().span.start.line === tok.span.start.line) this.pos++;
-      return { kind: "Directive", span: tok.span } as A.ModuleItem;
+      // `#Область`, `#Если`, `#Иначе`, `#КонецЕсли` — печатаются дословно.
+      const text = this.readDirectiveText(tok);
+      return { kind: "Directive", text, span: { ...tok.span, start: this.punctStart ?? tok.span.start } } as A.ModuleItem;
     }
     // Директивы препроцессора (`&НаСервере`, `&НаКлиенте`, `&НаСервереБезКонтекста`):
     // на `&` начинается и объявление свойства формы (`&Документ.Товары`) —
     // при построчной компиляции такие строки просто пропускаются.
+    // Директива компилятора перед методом (`&НаСервере`) — дословно.
     if (this.isPunct("&")) {
       const tok = this.cur();
-      // Сначала сама директива (`&НаКлиенте`), затем — до конца строки.
-      this.pos++;
-      while (this.cur().type === "ident" || this.isPunct(".")) this.pos++;
-      while (!this.atEof() && !this.atLineEndOf(tok)) this.pos++;
-      return { kind: "Directive", span: tok.span } as A.ModuleItem;
+      const text = this.readDirectiveText(tok);
+      return { kind: "Directive", text, span: { ...tok.span, start: this.punctStart ?? tok.span.start } } as A.ModuleItem;
     }
     if (this.isKeyword("тип")) return this.parseTypeAlias();
     if (this.isKeyword("функция")) return this.parseFunction();
@@ -413,7 +964,8 @@ class Parser {
     this.expectOperator("<");
     this.expectPunct("{");
     const fields: A.StructFieldType[] = [];
-    if (!this.isPunct("}")) {
+    // EOF (недописанный файл, обрезка при проверке) — не поле структуры.
+    if (!this.isPunct("}") && !this.atEof()) {
       fields.push(this.parseStructField());
       while (this.eatPunct(",")) {
         if (this.isPunct("}")) break; // trailing comma
@@ -430,6 +982,7 @@ class Parser {
   }
 
   private parseStructField(): A.StructFieldType {
+    this.skipComments();
     const nameTok = this.cur();
     if (nameTok.type !== "ident" && nameTok.type !== "keyword") {
       this.fail(nameTok, "Ожидалось имя поля структуры");
@@ -452,6 +1005,10 @@ class Parser {
     const start = this.startOf(this.expectKeyword("функция"));
     const nameTok = this.expectIdent();
     const typeParams = this.parseTypeParamNames();
+    // После имени функции — до `КонецФункции` комментарии сохраняются как RawLine.
+    this.headerLines = [];
+    const dashLine = nameTok.span.start.line;
+    this.spacingComments(dashLine, dashLine + 3);
     const params = this.parseParamList();
     let returnType: A.TypeExpr | null = null;
     if (this.eatPunct(":")) {
@@ -472,6 +1029,7 @@ class Parser {
       export: exportKw,
       body,
       span: this.joinSpan(start, this.tokens[this.pos - 1]!.span),
+      headerLines: this.headerLines,
     };
   }
 
@@ -512,6 +1070,8 @@ class Parser {
     const start = this.startOf(this.expectKeyword("процедура"));
     const nameTok = this.expectIdent();
     const typeParams = this.parseTypeParamNames();
+    this.headerLines = [];
+    this.spacingComments(nameTok.span.start.line, nameTok.span.start.line + 2);
     const params = this.parseParamList();
     const exportKw = this.eatKeyword("экспорт");
     const body = this.parseStatementList(["конецпроцедуры"]);
@@ -525,6 +1085,7 @@ class Parser {
       export: exportKw,
       body,
       span: this.joinSpan(start, this.tokens[this.pos - 1]!.span),
+      headerLines: this.headerLines,
     };
   }
 
@@ -555,6 +1116,19 @@ class Parser {
     // 1C by-value marker: `Знач Параметр`.
     const byValue = this.isKeyword("знач");
     if (byValue) this.pos++;
+    // `*` — единственный параметр «на любой остаток» (стандарт 1С/БСП).
+    if (this.isOperator("*")) {
+      const star = this.cur();
+      this.pos++;
+      return {
+        name: "*",
+        nameSpan: star.span,
+        type: null,
+        byValue: false,
+        defaultValue: null,
+        span: star.span,
+      };
+    }
     const nameTok = this.expectIdent();
     let type: A.TypeExpr | null = null;
     if (this.eatPunct(":")) type = this.parseTypeExpr();
@@ -602,7 +1176,15 @@ class Parser {
       if (this.pos === lastPos) this.pos++;
       lastPos = this.pos;
       if (this.atEof()) break;
+      this.skipComments();
+      if (this.atEof()) break;
       const t = this.cur();
+      // Строка препроцессора (`#…`) — это оператор, а не терминатор:
+      // `#КонецЕсли` закрывает ветку препроцессора, а не `КонецЕсли` языка.
+      if (t.type === "punct" && t.lexeme === "#") {
+        out.push(this.parseStatement());
+        continue;
+      }
       if (t.type === "keyword" && terminators.includes(t.key)) break;
       if (t.type === "keyword" && t.key === "конецфункции") break;
       if (t.type === "keyword" && t.key === "конецпроцедуры") break;
@@ -637,6 +1219,12 @@ class Parser {
   }
 
   private parseStatement(): A.Statement {
+    // Препроцессор внутри тела (`#Если … #Иначе … #КонецЕсли`) — дословно.
+    if (this.isPunct("#")) {
+      const tok = this.cur();
+      const text = this.readDirectiveText(tok);
+      return { kind: "Preprocessor", text, span: tok.span };
+    }
     // Локальный псевдоним типа (`Тип ИнлайнЧисло = Число;`) пишется внутри
     // модуля, процедуры или функции; понижения не требует — тип стирается.
     if (this.isKeyword("функция") || this.isKeyword("процедура")) {
@@ -649,7 +1237,9 @@ class Parser {
         span: this.joinSpan(start, routine.span),
       };
     }
-    if (this.isKeyword("тип")) {
+    // `Тип = …` — обычная переменная (в 1С `Тип` не зарезервирован для
+    // объявлений); локальный псевдоним — только `Тип Имя = …`.
+    if (this.isKeyword("тип") && this.peek(1).type === "ident") {
       const alias = this.parseTypeAlias();
       return {
         kind: "LocalTypeAlias",
@@ -675,7 +1265,7 @@ class Parser {
     word: string,
   ): A.Statement {
     const start = this.startOf(this.expectKeyword(word));
-    this.expectPunct(";");
+    this.statementEnd();
     return { kind, span: this.joinSpan(start, this.tokens[this.pos - 1]!.span) } as A.Statement;
   }
 
@@ -683,7 +1273,7 @@ class Parser {
     const start = this.startOf(this.expectKeyword("перем"));
     const names = [this.expectIdent().lexeme];
     while (this.eatPunct(",")) names.push(this.expectIdent().lexeme);
-    this.expectPunct(";");
+    this.statementEnd();
     return {
       kind: "LegacyVarDecl",
       names,
@@ -693,6 +1283,20 @@ class Parser {
 
   private parseVarDeclOrAssignOrCall(): A.Statement {
     const startTok = this.cur();
+    // `Тип = …` / `Строка = …` — имя из типа-ключевого слова в роли переменной.
+    if (startTok.type === "keyword" && this.isTypeKeywordAsIdent() && this.peek(1).type === "operator" && this.peek(1).lexeme === "=") {
+      const nameTok = this.cur();
+      this.pos++;
+      this.expectOperator("=");
+      const value = this.parseExpr();
+      this.statementEnd();
+      return {
+        kind: "AssignStatement",
+        target: { kind: "NameExpression", name: nameTok.lexeme, span: nameTok.span },
+        value,
+        span: this.joinSpan(startTok.span, this.tokens[this.pos - 1]!.span),
+      };
+    }
 
     // Сахар-функция без `Функция`: `Имя = (p: T) => expr;` или
     // `Имя = (p: T): U => expr;`. Отличается от присваивания наличием `=>`
@@ -709,7 +1313,7 @@ class Parser {
       const type = this.parseTypeExpr();
       let init: A.Expr | null = null;
       if (this.eatOperator("=")) init = this.parseExpr();
-      this.expectPunct(";");
+      this.statementEnd();
       return {
         kind: "VarDeclStatement",
         name: nameTok.lexeme,
@@ -730,7 +1334,7 @@ class Parser {
       }
       this.expectOperator("=");
       const value = this.parseExpr();
-      this.expectPunct(";");
+      this.statementEnd();
       return {
         kind: "AssignStatement",
         target: target as A.LValue,
@@ -742,9 +1346,11 @@ class Parser {
     const expr = this.parseExpr();
     // 1С-литерал без скобок: `ВызватьИсключение "текст";` — имя + литерал.
     // Склеиваем в вызов с одним аргументом, чтобы не читать `;` как оператор.
-    if (this.cur().type === "string" || this.cur().type === "number") {
+    // 1С-литерал без скобок: `ВызватьИсключение "текст";`, `… Сообщение;`,
+    // `… Х.Ошибка;` — следующий оператор начинается сразу после имени.
+    if (this.startsNewStatement()) {
       const arg = this.parseExpr();
-      this.expectPunct(";");
+      this.statementEnd();
       const callee: A.CallExpression = {
         kind: "CallExpression",
         callee: expr,
@@ -753,7 +1359,7 @@ class Parser {
       };
       return { kind: "CallStatement", call: callee, span: callee.span };
     }
-    this.expectPunct(";");
+    this.statementEnd();
     // `ВызватьИсключение;` без аргумента — тоже вызов (1С допускает).
     if (expr.kind !== "CallExpression" && expr.kind !== "NameExpression") {
       this.diagnostics.error(expr.span, "Ожидался оператор вызова процедуры/функции", "E2003");
@@ -818,6 +1424,10 @@ class Parser {
     const start = this.cur().span;
     const nameTok = this.expectIdent();
     this.expectOperator("=");
+    // После имени функции — до `КонецФункции` комментарии сохраняются как RawLine.
+    this.headerLines = [];
+    const dashLine = nameTok.span.start.line;
+    this.spacingComments(dashLine, dashLine + 3);
     const params = this.parseParamList();
     let returnType: A.TypeExpr | null = null;
     if (this.eatPunct(":")) returnType = this.parseTypeExpr();
@@ -858,10 +1468,11 @@ class Parser {
         // `Тип T<A, B> = ...` and `Функция F<T>(...)`: the `=` follows a type
         // parameter closure, not a bare lvalue.
         if (prev.type === "operator" && prev.lexeme === ">") return false;
-        // После закрытия вызова/индексации `=` — сравнение в условии
-        // (`Если Не Метод(X) = Ложь Тогда`), не присваивание: lvalue вызова
-        // в 1С нет.
-        if (prev.type === "punct" && (prev.lexeme === "]" || prev.lexeme === ")")) return false;
+        // После `)` — сравнение в условии (`Если Не Метод(X) = Ложь Тогда`):
+        // lvalue вызова в 1С нет. После `]` — присваивание элементу массива
+        // (`Массив[Х.К] = Значение`).
+        if (prev.type === "punct" && prev.lexeme === ")") return false;
+        if (prev.type === "punct" && prev.lexeme === "]") return true;
         return prev.type === "ident" || prev.type === "keyword";
       }
       if (
@@ -968,8 +1579,28 @@ class Parser {
   private parseReturn(): A.ReturnStatement {
     const start = this.startOf(this.expectKeyword("возврат"));
     let value: A.Expr | null = null;
-    if (!this.isPunct(";")) value = this.parseExpr();
-    this.expectPunct(";");
+    // `Возврат` может стоять без значения перед концом блока/функции/строки.
+    const isBlockEnd = (): boolean => {
+      const t = this.cur();
+      return (
+        this.atEof() ||
+        (t.type === "keyword" &&
+          ["конецфункции", "конецпроцедуры", "конецесли", "конеццикла", "конецпопытки", "иначе", "иначеесли", "исключение"].includes(t.key)) ||
+        (t.type === "punct" && (t.lexeme === ";" || t.lexeme === "#"))
+      );
+    };
+    if (!isBlockEnd()) value = this.parseExpr();
+    // 1С допускает `Возврат X` без `;` перед `КонецФункции`/`КонецПроцедуры`.
+    if (!this.eatPunct(";")) {
+      const t = this.cur();
+      const okEnd =
+        this.atEof() ||
+        (t.type === "keyword" && ["конецфункции", "конецпроцедуры", "конецесли", "конеццикла", "конецпопытки", "иначе", "иначеесли", "исключение"].includes(t.key)) ||
+        (t.type === "punct" && t.lexeme === "#");
+      if (!okEnd) {
+        this.fail(t, 'Ожидался символ ";"');
+      }
+    }
     return {
       kind: "ReturnStatement",
       value,
@@ -1140,6 +1771,8 @@ class Parser {
           kind: "CallExpression",
           callee: expr,
           args,
+          spaceAfterComma: this.spaceAfterComma,
+          commaSpaces: this.commaSpaces,
           span: join(expr.span, this.tokens[this.pos - 1]!.span),
         };
         continue;
@@ -1152,16 +1785,24 @@ class Parser {
   private parseArgList(): A.Expr[] {
     this.expectPunct("(");
     const args: A.Expr[] = [];
+    this.commaSpaces = [];
     if (!this.isPunct(")")) {
       // 1С допускает пропущенные аргументы: `Метод(, Значение)`.
       args.push(this.isPunct(",") ? this.emptyArgument() : this.parseArgument());
       while (this.eatPunct(",")) {
+        // Пробел после запятой в исходнике (`(А, Б)` vs `(А,Б)`); для
+        // пропуска важен, потому что без пробела запятые «сливаются».
+        const afterComma = this.cur();
+        this.commaSpaces.push(afterComma.span.start.offset > this.tokens[this.pos - 1]!.span.end.offset);
         args.push(this.isPunct(",") || this.isPunct(")") ? this.emptyArgument() : this.parseArgument());
       }
     }
+    this.spaceAfterComma = this.commaSpaces[0] ?? true;
     this.expectPunct(")");
     return args;
   }
+
+
 
   /**
    * Аргумент вызова. `( … ) [: Тип] => expr` — безымянная стрелочная
@@ -1170,7 +1811,9 @@ class Parser {
   /** Пропущенный аргумент 1С (`Метод(, X)`): пустое значение = `Неопределено`. */
   private emptyArgument(): A.Expr {
     const tok = this.cur();
-    return { kind: "UndefinedLiteral", span: tok.span };
+    // Только запятая/`)` на этом месте — пропуск; иначе это не пропуск,
+    // а конец списка (`Неопределено` не превращаем в пустое).
+    return { kind: "UndefinedLiteral", span: tok.span, emptyArg: true };
   }
 
   private parseArgument(): A.Expr {
@@ -1333,11 +1976,18 @@ class Parser {
       typeName.push(this.expectIdent().lexeme);
     }
     let args: A.Expr[] = [];
-    if (this.isPunct("(")) args = this.parseArgList();
+    let parens = false;
+    if (this.isPunct("(")) {
+      parens = true;
+      args = this.parseArgList();
+    }
     return {
       kind: "NewExpression",
       typeName,
       args,
+      parens,
+      spaceAfterComma: this.spaceAfterComma,
+      commaSpaces: this.commaSpaces,
       span: join(start, this.tokens[this.pos - 1]!.span),
     };
   }
@@ -1365,13 +2015,16 @@ function isLValue(e: A.Expr): e is A.LValue {
 }
 
 export function parse(file: string, source: string): ParseResult {
-  const { tokens, diagnostics } = lex(file, source);
-  const parser = new Parser(tokens, file, diagnostics);
+  // Комментарии — не грамматика: парсер их пропускает, но помнит по строкам,
+  // чтобы вернуть в AST как `RawLine` (дословное сохранение исходника).
+  const lexed = lex(file, source);
+  const parser = new Parser(lexed.tokens, file, lexed.diagnostics, source);
   let fileNode: A.SourceFile;
   try {
     fileNode = parser.parseModule();
   } catch {
     fileNode = { kind: "SourceFile", file, items: [], span: { file, start: { line: 1, column: 1, offset: 0 }, end: { line: 1, column: 1, offset: 0 } } };
   }
-  return { file: fileNode, diagnostics };
+  return { file: fileNode, diagnostics: lexed.diagnostics };
 }
+

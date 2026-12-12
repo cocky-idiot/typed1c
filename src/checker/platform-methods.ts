@@ -148,7 +148,7 @@ export const SPECIAL_GLOBALS: [string, { returnType: Type; params?: Type[]; vari
   ["типзнч", { returnType: TYPE, params: [ANY] }],
   ["значениезаполнено", { returnType: BOOL, params: [ANY] }],
   ["этопредопределенноезначение", { returnType: BOOL, params: [ANY] }],
-  ["пустаястрока", { returnType: STR }],
+  ["пустаястрока", { returnType: BOOL }],
   ["пустаяссылка", { returnType: ANY, variadic: true }],
   ["сокрлп", { returnType: STR, params: [STR] }],
   ["вычислить", { returnType: ANY, params: [STR, ANY] }],

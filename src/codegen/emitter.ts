@@ -40,7 +40,10 @@ class Emitter {
 
   emit(file: A.SourceFile): EmitResult {
     for (const item of file.items) {
+      this.emitLeadingLines(item, 0);
       this.emitModuleItem(item, 0);
+      // Строки после элемента (`&НаСервере`, `/области`): пустые/комментарии.
+      if (item.kind !== "FunctionDecl" && item.kind !== "ProcedureDecl") this.emitTrailingLines(item, 0);
     }
     // Вложенные функции выносятся на уровень модуля: платформа 1С не умеет
     // объявлять функцию внутри функции. Имя уникализировано внешним именем.
@@ -56,9 +59,10 @@ class Emitter {
     return { bsl, lineMap: this.lineMap };
   }
 
-  private emitLine(text: string, sourceLine: number | null, depth: number): void {
+  private emitLine(text: string, sourceLine: number | null, depth: number, trailing?: string[]): void {
     const indent = this.indentUnit.repeat(depth);
-    this.lines.push(indent + text);
+    const suffix = trailing && trailing.length > 0 ? " " + trailing.join(" ") : "";
+    this.lines.push(indent + text + suffix);
     if (sourceLine !== null) {
       const bslLine = this.lines.length;
       const last = this.lineMap[this.lineMap.length - 1];
@@ -68,13 +72,31 @@ class Emitter {
     }
   }
 
+  /**
+   * Пустые строки перед элементом/списанием (`leadingLines`) и после метода
+   * (`trailingLines`) — дословное сохранение исходника.
+   */
+  private emitLeadingLines(item: A.ModuleItem, depth: number): void {
+    for (const line of (item as { leadingLines?: string[] }).leadingLines ?? []) this.emitLine(line, null, depth);
+  }
+
+  private emitTrailingLines(item: A.ModuleItem, depth: number): void {
+    for (const line of (item as { trailingLines?: string[] }).trailingLines ?? []) this.emitLine(line, null, depth);
+  }
+
   private emitModuleItem(item: A.ModuleItem, depth: number): void {
     switch (item.kind) {
       case "TypeAliasDecl":
       case "PlatformTypeMap":
         return; // стирается полностью
       case "Directive":
-        return; // строка-директива не участвует в генерации
+        // Препроцессор и прочие директивы исходника — дословно.
+        this.emitLine(item.text, item.span.start.line, 0);
+        return;
+      case "RawLine":
+        // Пустая строка или комментарий на своей строке — дословно.
+        this.emitLine(item.text, item.span.start.line, 0);
+        return;
       case "FunctionDecl":
         return this.emitFunction(item, depth);
       case "ProcedureDecl":
@@ -93,31 +115,53 @@ class Emitter {
   }
 
   private emitFunctionNamed(fn: A.FunctionDecl, name: string, depth: number): void {
+    this.emitDirectives(fn.directives, depth);
+    // Строки между директивой и заголовком (комментарий-описание метода).
+    for (const c of fn.leadingComments ?? []) this.emitLine(c, null, depth);
+    for (const line of fn.headerLines ?? []) this.emitLine(line, null, depth);
     const params = fn.params.map((p) => this.emitParam(p)).join(", ");
     const exportKw = fn.export ? " Экспорт" : "";
     const savedOuter = this.currentOuter;
     this.currentOuter = name;
-    this.emitLine(`Функция ${name}(${params})${exportKw}`, fn.span.start.line, depth);
+    this.emitLine(`Функция ${name}(${params})${exportKw}`, fn.span.start.line, depth, fn.trailingComments);
+    this.emitOwnLines(fn.ownLines, depth);
     this.emitBody(fn.body, depth + 1);
     this.emitLine("КонецФункции", null, depth);
+    this.emitTrailingLines(fn, depth);
     this.currentOuter = savedOuter;
   }
 
   private emitProcedureNamed(fn: A.ProcedureDecl, name: string, depth: number): void {
+    this.emitDirectives(fn.directives, depth);
+    for (const c of fn.leadingComments ?? []) this.emitLine(c, null, depth);
+    for (const line of fn.headerLines ?? []) this.emitLine(line, null, depth);
     const params = fn.params.map((p) => this.emitParam(p)).join(", ");
     const exportKw = fn.export ? " Экспорт" : "";
     const savedOuter = this.currentOuter;
     this.currentOuter = name;
-    this.emitLine(`Процедура ${name}(${params})${exportKw}`, fn.span.start.line, depth);
+    this.emitLine(`Процедура ${name}(${params})${exportKw}`, fn.span.start.line, depth, fn.trailingComments);
+    this.emitOwnLines(fn.ownLines, depth);
     this.emitBody(fn.body, depth + 1);
     this.emitLine("КонецПроцедуры", null, depth);
+    this.emitTrailingLines(fn, depth);
     this.currentOuter = savedOuter;
   }
 
+  /** Строки-комментарии внутри заголовка метода (`Функция П() // …`). */
+  private emitOwnLines(lines: string[] | undefined, depth: number): void {
+    for (const line of lines ?? []) this.emitLine(line, null, depth);
+  }
+
+  /** Директивы компилятора 1С (`&НаСервере`) — точно перед методом. */
+  private emitDirectives(directives: string[] | undefined, depth: number): void {
+    for (const d of directives ?? []) this.emitLine(d, null, depth);
+  }
+
   private emitParam(p: A.Param): string {
-    // Type annotation is erased; default value survives.
-    if (p.defaultValue) return `${p.name} = ${this.emitExpr(p.defaultValue)}`;
-    return p.name;
+    // Type annotation is erased; `Знач` и значение по умолчанию сохраняются.
+    const byValue = p.byValue ? "Знач " : "";
+    if (p.defaultValue) return `${byValue}${p.name} = ${this.emitExpr(p.defaultValue)}`;
+    return `${byValue}${p.name}`;
   }
 
   private emitBody(body: A.Statement[], depth: number): void {
@@ -150,11 +194,19 @@ class Emitter {
         return;
       case "LocalTypeAlias":
         return; // тип стирается полностью
+      case "Preprocessor":
+        // `#Если … #КонецЕсли` внутри тела — дословно, как в исходнике.
+        this.emitLine(stmt.text, stmt.span.start.line, depth);
+        return;
+      case "RawLine":
+        // Пустая строка или комментарий — дословно (отступ уже в тексте).
+        this.emitLine(stmt.text, stmt.span.start.line, 0);
+        return;
       case "VarDeclStatement": {
         // Decision A: declaration without initializer is not emitted at all.
         if (stmt.init === null) return;
         if (this.emitFunctionalAssignment(stmt.name, stmt.init, stmt.span.start.line, depth)) return;
-        this.emitLine(`${stmt.name} = ${this.emitExpr(stmt.init)};`, stmt.span.start.line, depth);
+        this.emitLine(`${stmt.name} = ${this.emitExpr(stmt.init)};`, stmt.span.start.line, depth, stmt.trailingComments);
         return;
       }
       case "AssignStatement":
@@ -164,10 +216,15 @@ class Emitter {
         ) {
           return;
         }
-        this.emitLine(`${this.emitLValue(stmt.target)} = ${this.emitExpr(stmt.value)};`, stmt.span.start.line, depth);
+        this.emitLine(
+          `${this.emitLValue(stmt.target)} = ${this.emitExpr(stmt.value)};`,
+          stmt.span.start.line,
+          depth,
+          stmt.trailingComments,
+        );
         return;
       case "LegacyVarDecl":
-        this.emitLine(`Перем ${stmt.names.join(", ")};`, stmt.span.start.line, depth);
+        this.emitLine(`Перем ${stmt.names.join(", ")};`, stmt.span.start.line, depth, stmt.trailingComments);
         return;
       case "BreakStatement":
         this.emitLine("Прервать;", stmt.span.start.line, depth);
@@ -396,6 +453,22 @@ class Emitter {
     this.emitLine("КонецЕсли;", null, depth);
   }
 
+  /**
+   * Аргументы вызова: `, ` или `,` — как в исходнике (особенно знак
+   * пропущенного аргумента `Метод(, X)`).
+   */
+  private emitArgs(args: A.Expr[], spaces: boolean[] | undefined, fallback: boolean | undefined): string {
+    // Пропущенный аргумент (`Метод(, X)`) — пустая позиция между запятыми.
+    let res = "";
+    for (let i = 0; i < args.length; i++) {
+      if (i > 0) res += (spaces?.[i - 1] ?? (fallback !== false)) ? ", " : ",";
+      const a = args[i]!;
+      if (a.kind === "UndefinedLiteral" && a.emptyArg) continue;
+      res += this.emitExpr(a);
+    }
+    return res;
+  }
+
   private emitLValue(lv: A.LValue): string {
     return this.emitExpr(lv);
   }
@@ -410,8 +483,6 @@ class Emitter {
         return e.raw;
       case "BooleanLiteral":
         return e.value ? "Истина" : "Ложь";
-      case "UndefinedLiteral":
-        return "Неопределено";
       case "NullLiteral":
         return "NULL";
       case "NameExpression":
@@ -422,15 +493,16 @@ class Emitter {
       case "IndexAccessExpression":
         return `${this.emitExpr(e.object)}[${this.emitExpr(e.index)}]`;
       case "CallExpression": {
-        const args = e.args.map((a) => this.emitExpr(a)).join(", ");
-        return `${this.emitExpr(e.callee)}(${args})`;
+        return `${this.emitExpr(e.callee)}(${this.emitArgs(e.args, e.commaSpaces, e.spaceAfterComma)})`;
       }
       case "NewExpression": {
         const name = e.typeName.join(".");
-        if (e.args.length === 0) return `Новый ${name}`;
-        const args = e.args.map((a) => this.emitExpr(a)).join(", ");
-        return `Новый ${name}(${args})`;
+        if (e.args.length === 0) return e.parens ? `Новый ${name}()` : `Новый ${name}`;
+        return `Новый ${name}(${this.emitArgs(e.args, e.commaSpaces, e.spaceAfterComma)})`;
       }
+      case "UndefinedLiteral":
+        // Как значение `Неопределено` — `Неопределено`.
+        return "Неопределено";
       case "UnaryExpression": {
         // `Не` is word-like; +/- attach without space.
         if (e.operator === "Не") return `Не ${this.emitExpr(e.operand)}`;

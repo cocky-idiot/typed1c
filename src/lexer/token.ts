@@ -12,6 +12,8 @@ export type TokenType =
   | "keyword"
   | "operator"
   | "punct"
+  /** Строковый комментарий `// …` (для дословного сохранения исходника). */
+  | "comment"
   | "eof";
 export interface Token {
   type: TokenType;

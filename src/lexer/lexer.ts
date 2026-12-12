@@ -7,7 +7,9 @@
 //    preserved; `value` keeps the literal content, including newlines).
 //  * Dates are single-quoted literals: '20260101' and '20260101120000'.
 //  * Comments: `//` to end of line. Block comments `/* ... */` are not part of
-//    1C and are rejected to keep the grammar closed.
+//    1C and are rejected to keep the grammar closed. Комментарии сохраняются
+//    как токены (`type: "comment"`) — парсер привязывает их к исходным
+//    строкам, чтобы `.bsl → .tsl → .bsl` печатал их дословно.
 
 import { DiagnosticBag } from "../diagnostics.js";
 import type { Position, Span } from "../ast/span.js";
@@ -28,6 +30,9 @@ export interface LexResult {
 
 export function lex(file: string, source: string): LexResult {
   const diagnostics = new DiagnosticBag();
+  // BOM (U+FEFF) в начале файла — не часть текста программы: пропускаем,
+  // иначе лексер не узнаёт первый идентификатор.
+  if (source.startsWith("\uFEFF")) source = source.slice(1);
   const tokens: Token[] = [];
   let offset = 0;
   let line = 1;
@@ -68,9 +73,13 @@ export function lex(file: string, source: string): LexResult {
       continue;
     }
 
-    // comments
+    // comments (сохраняются как токены: исходник печатается обратно дословно)
     if (source[offset] === "/" && source[offset + 1] === "/") {
+      const start = pos();
+      const from = offset;
       while (!eof() && source[offset] !== "\n") advance();
+      const text = source.slice(from, offset);
+      tokens.push({ type: "comment", lexeme: text, key: text, span: makeSpan(start) });
       continue;
     }
 

@@ -20,10 +20,12 @@ test("default parameter value parses and is not a comparison", () => {
 КонецФункции`;
   const { file, diagnostics } = parse("t.tsl", src);
   assert.deepEqual(diagnostics.items, []);
-  const proc = file.items[0]!;
+  // Пустая строка в начале файла сохраняется как `RawLine`.
+  const decls = file.items.filter((i) => i.kind === "ProcedureDecl" || i.kind === "FunctionDecl");
+  const proc = decls[0]!;
   if (proc.kind !== "ProcedureDecl") throw new Error("expected procedure");
   assert.equal(proc.params[0]!.defaultValue?.kind, "StringLiteral");
-  const fn = file.items[1]!;
+  const fn = decls[1]!;
   if (fn.kind !== "FunctionDecl") throw new Error("expected function");
   assert.equal(fn.params[0]!.defaultValue?.kind, "NumberLiteral");
   assert.equal(fn.body[0]!.kind, "ReturnStatement");

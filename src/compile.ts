@@ -21,6 +21,8 @@ export interface CompileOptions {
    * Если задан, проверяются поля выборок `"ВЫБРАТЬ …"` (Playground, LSP).
    */
   queryColumns?: CheckOptions["queryColumns"];
+  /** Режим совместимости с обычным 1С до 8.3.9 (мягкие проверки). */
+  compat?: boolean;
 }
 
 export interface CompileResult {
@@ -45,7 +47,12 @@ export function compile(source: string, options: CompileOptions = {}): CompileRe
   if (!diagnostics.hasErrors) {
     check(
       ast,
-      { strict: options.strict ?? false, returnCheck: options.returnCheck, queryColumns: options.queryColumns },
+      {
+        strict: options.strict ?? false,
+        returnCheck: options.returnCheck,
+        queryColumns: options.queryColumns,
+        compat: options.compat,
+      },
       diagnostics,
     );
   }

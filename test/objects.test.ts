@@ -50,11 +50,15 @@ test("Файл properties and wrong assignment are detected", () => {
   assert.ok(errors(src).some((m) => m.includes("Строка") && m.includes("Число")));
 });
 
-test("unknown argument count on platform method is reported", () => {
+test("unknown argument count on platform method is a warning (W3050)", () => {
+  // Сигнатуры платформы в MVP неполны — несовпадение арности не должно быть
+  // ошибкой на валидном 1С (иначе `.bsl` нельзя проверять как `.tsl`).
   const src = `
 Процедура P()
   З: Запрос = Новый Запрос;
   З.УстановитьПараметр(1);
 КонецПроцедуры`;
-  assert.ok(errors(src).some((m) => m.includes("Ожидалось аргументов")));
+  const d = run(src);
+  assert.ok(d.items.some((x) => x.code === "W3050" && x.message.includes("Арность вызова")));
+  assert.ok(!errors(src).some((m) => m.includes("Арность")));
 });
