@@ -10,7 +10,7 @@
 import { readFileSync } from "node:fs";
 import { extname } from "node:path";
 import { buildMetadataModel } from "../tooling/query-model.js";
-import { parseQuery } from "../tooling/query.js";
+import { parseQuery, renderQueryTypeAlias } from "../tooling/query.js";
 import { extractQueries } from "../tooling/query-extract.js";
 
 interface Args {
@@ -18,27 +18,32 @@ interface Args {
   files: string[];
   json: boolean;
   coverage: boolean;
+  /** Режим `--types`: печатать декларации `Тип … = ТекстЗапроса<…>`. */
+  types: boolean;
 }
 
 function usage(): string {
   return `tsl queries — типы колонок запросов 1С из исходников
 
 Usage:
-  tsl queries <file.bsl|file.tsl>... --decls <file.tsl> [--json] [--coverage]
+  tsl queries <file.bsl|file.tsl>... --decls <file.tsl> [--json] [--coverage] [--types]
 
 Options:
   --decls <file>   декларации из \`tsl decls\` (можно несколько)
   --json           машинный вывод: [{file, line, columns: [{name, type}]}]
   --coverage       только сводка покрытия
+  --types          готовая декларация для каждого запроса:
+                   \`Тип Отчёт_Файл_788 = ТекстЗапроса<Структура<{…}>>\`
 `;
 }
 
 function parseArgs(argv: string[]): Args | null {
-  const args: Args = { decls: [], files: [], json: false, coverage: false };
+  const args: Args = { decls: [], files: [], json: false, coverage: false, types: false };
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i]!;
     if (a === "-h" || a === "--help") return null;
     else if (a === "--json") args.json = true;
+    else if (a === "--types") args.types = true;
     else if (a === "--coverage") args.coverage = true;
     else if (a === "--decls") {
       const v = argv[++i];
@@ -48,6 +53,13 @@ function parseArgs(argv: string[]): Args | null {
   }
   if (args.decls.length === 0 || args.files.length === 0) return null;
   return args;
+}
+
+/** Имя типа запроса: `<Модуль>_<Строка>` (без расширения и каталогов). */
+function queryTypeName(file: string, line: number): string {
+  const base = file.split(/[\\/]/).pop() ?? "Модуль";
+  const name = base.replace(/\.[^.]+$/, "").replace(/[^A-Za-zА-Яа-яЁё0-9_]/g, "_");
+  return `${name}_${line}`;
 }
 
 function formatType(t: ReturnType<typeof parseQuery>["columns"][number]["type"]): string {
@@ -104,6 +116,11 @@ function main(): number {
         continue;
       }
       if (args.coverage) continue;
+      if (args.types) {
+        process.stdout.write(`// ${file}:${q.line}\n`);
+        process.stdout.write(renderQueryTypeAlias(queryTypeName(file, q.line), parsed.columns) + "\n");
+        continue;
+      }
 
       process.stdout.write(`${file}:${q.line} — колонок ${parsed.columns.length}, типизировано ${typed}\n`);
       for (const c of parsed.columns) {
@@ -116,6 +133,12 @@ function main(): number {
 
   if (args.json) {
     process.stdout.write(JSON.stringify(json, null, 2) + "\n");
+    return 0;
+  }
+  // В режиме деклараций итоговая сводка — только в stderr (stdout — валидный .tsl).
+  if (args.types) {
+    const pctT = totalColumns > 0 ? Math.round((typedColumns / totalColumns) * 100) : 0;
+    process.stderr.write(`// запросов ${totalQueries}, полностью ${fullyTyped}, колонок ${typedColumns} из ${totalColumns} (${pctT}%)\n`);
     return 0;
   }
 

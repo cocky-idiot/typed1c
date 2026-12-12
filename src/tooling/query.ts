@@ -123,8 +123,45 @@ function lex(src: string): Tok[] {
     }
     i++;
   }
+  // `) КАК Т` внутри списка колонок: `Т` — маркер дат в параметрах
+  // виртуальных таблиц (`Остатки(&Дата, ) КАК Т`), а не имя колонки.
+  for (let i = 0; i < out.length; i++) {
+    const t = out[i]!;
+    if (t.kind !== "keyword" || t.key !== "как") continue;
+    const name = out[i + 1];
+    if (name?.kind !== "ident") continue;
+    if (out[i - 1]?.kind !== "punct" || out[i - 1]!.text !== ")") continue;
+    const sep = out[i + 2];
+    const isSeparated = sep === undefined || sep.kind === "eof" || (sep.kind === "punct" && sep.text === ",");
+    if (!isSeparated) continue;
+    if (!inColumnList(out, i)) continue;
+    // Не маркер дат и не `Параметр КАК Поле`: в списке колонок должно быть
+    // имя свойства виртуальной таблицы (`Дата`/`Период`), обычно `Период`.
+    if (!/^(период|дата)$/i.test(name.text)) continue;
+    out[i + 1] = { ...name, kind: "date" };
+  }
   push("eof", "");
   return out;
+}
+
+/**
+ * Находится ли позиция `i` в списке колонок (`ВЫБРАТЬ … ИЗ`): после последнего
+ * `ВЫБРАТЬ` и до первого `ИЗ`/`ПОМЕСТИТЬ` на том же уровне.
+ */
+function inColumnList(toks: Tok[], i: number): boolean {
+  let depth = 0;
+  for (let j = i - 1; j >= 0; j--) {
+    const t = toks[j]!;
+    if (t.kind === "punct") {
+      if (t.text === ")") depth++;
+      else if (t.text === "(") depth--;
+      continue;
+    }
+    if (depth !== 0 || t.kind !== "keyword") continue;
+    if (t.key === "выбрать") return true;
+    if (t.key === "из" || t.key === "поместить") return false;
+  }
+  return false;
 }
 
 // ===== парсер =====
@@ -132,6 +169,18 @@ function lex(src: string): Tok[] {
 class QueryParser {
   private pos = 0;
   private readonly aliasToTable = new Map<string, string>();
+  /**
+   * Разбор идёт по списку колонок `ВЫБРАТЬ … ИЗ`: псевдонимы источников из
+   * текущего (и последующих `ИЗ`) там ещё не действуют.
+   */
+  private inColumnList = false;
+  /**
+   * Псевдонимы источников этого запроса (`ИЗ`/`СОЕДИНЕНИЕ`), уже разобранные.
+   * При разборе списка колонок они ещё не известны, поэтому типы там
+   * разрешаются «по виртуальной таблице» — по единственному имени ВТ.
+   */
+  private sourceTables: string[] = [];
+
 
   constructor(
     private readonly toks: Tok[],
@@ -211,6 +260,10 @@ class QueryParser {
     }
 
     const exprs: { name: string; type: ColumnType }[] = [];
+    // Список колонок идёт до `ИЗ`: псевдонимы этого запроса ещё не известны.
+    // Тип `А.Поле` берём из уже найденных по тексту источников (`А` → таблица).
+    this.inColumnList = true;
+    this.sourceTables = [];
     for (;;) {
       if (this.isPunct("*")) {
         this.pos++;
@@ -218,11 +271,13 @@ class QueryParser {
       } else {
         const expr = this.parseExpr();
         const asName = this.takeAsName();
-        // Имя без `КАК`: у простой цепочки — последний сегмент, иначе «Колонка».
+        // Имя без `КАК`: у цепочки `А.Поле` — последний сегмент; у выражения
+        // (`СУММА(…)`, литерал, подзапрос) — «Колонка».
         exprs.push({ name: asName ?? (expr.name || "Колонка"), type: expr.type });
       }
       if (!this.eatPunct(",")) break;
     }
+    this.inColumnList = false;
 
     let into: string | undefined;
     if (this.eatKw("поместить")) {
@@ -277,13 +332,29 @@ class QueryParser {
       this.pos++;
     }
     const table = parts.join(".");
+    // Виртуальная таблица регистра: `РегистрНакопления.X.Остатки(&П…)`.
+    let args = "";
+    if (this.isPunct("(")) {
+      const from = this.pos;
+      let depth = 0;
+      do {
+        if (this.isPunct("(")) depth++;
+        else if (this.isPunct(")")) depth--;
+        this.pos++;
+      } while (depth > 0 && this.cur().kind !== "eof");
+      args = this.toks
+        .slice(from, this.pos)
+        .map((t) => t.text)
+        .join("");
+    }
     let alias = parts[parts.length - 1]!;
     if (this.eatKw("как")) {
       alias = this.cur().text;
       this.pos++;
     }
-    sources.push({ alias, table });
+    sources.push({ alias, table: table + args });
     if (!this.aliasToTable.has(alias.toLowerCase())) this.aliasToTable.set(alias.toLowerCase(), table);
+    this.sourceTables.push(table);
   }
 
   private parseExpr(): { name: string; type: ColumnType } {
@@ -393,7 +464,10 @@ class QueryParser {
 
   /** Тип `Псевдоним.Поле` / `Поле` / `ВТ.Поле`. */
   private resolveChain(parts: string[]): { name: string; type: ColumnType } {
-    return { name: parts[parts.length - 1]!, type: this.typeOfChain(parts) };
+    // Имя колонки — только у цепочки `Псевдоним.Поле`; одиночный идентификатор
+    // это поле текущего источника (без имени) либо голое имя в выражении.
+    const isField = parts.length >= 2;
+    return { name: isField ? parts[parts.length - 1]! : "", type: this.typeOfChain(parts) };
   }
 
   /**
@@ -404,20 +478,56 @@ class QueryParser {
    */
   private typeOfChain(parts: string[]): ColumnType {
     const [first, ...rest] = parts as [string, ...string[]];
+    // Голое имя (`СУММА(...)`, звёздочка) — поля нет.
+    if (rest.length === 0) return { kind: "dynamic" };
     const key = first.toLowerCase();
+    let cols: Map<string, ColumnType> | null = null;
 
     const temp = this.tempTables.get(key);
     if (temp) {
-      // Колонка ВТ; `ВТ.Поле.Подполе` — разыменование от типа колонки.
-      const head = temp.get(rest[0]!.toLowerCase()) ?? { kind: "dynamic" as const };
-      return this.deref(head, rest.slice(1));
+      cols = temp;
+    } else {
+      // `Источник(…)` (виртуальная таблица регистра) — база до первого `(`.
+      const tableRaw = this.aliasToTable.get(key);
+      const table = tableRaw?.split("(")[0]?.replace(/[.)]+$/, "").trim();
+      // В списке колонок псевдонимы ещё не разобраны — остаётся поиск по
+      // таблицам из предпрохода (`А.Поле` указывает на них).
+      if (table) {
+        cols = this.meta.tableColumns(table);
+      } else if (this.inColumnList) {
+        for (const t of this.sourceTables) {
+          const c = this.meta.tableColumns(t);
+          if (c) cols = new Map([...(cols ?? []), ...c]);
+        }
+      }
     }
 
-    const table = this.aliasToTable.get(key);
-    if (!table) return { kind: "dynamic" };
-    const cols = this.meta.tableColumns(table);
-    const head = cols?.get(rest[0]!.toLowerCase()) ?? { kind: "dynamic" as const };
+    let head: ColumnType;
+    if (cols) {
+      head = cols.get(rest[0]!.toLowerCase()) ?? { kind: "dynamic" as const };
+    } else if (rest.length === 1) {
+      // Колонки текущего источника неизвестны (`*`, ВТ из ОБЪЕДИНЕНИЯ):
+      // ищем единственное совпадение поля по псевдонимам этого запроса.
+      head = this.uniqueColumn(rest[0]!);
+    } else {
+      return { kind: "dynamic" };
+    }
     return this.deref(head, rest.slice(1));
+  }
+
+  /** Поле `name` ровно в одном источнике запроса (для `SELECT *`-контекстов). */
+  private uniqueColumn(name: string): ColumnType {
+    const key = name.toLowerCase();
+    let found: ColumnType | null = null;
+    for (const table of this.aliasToTable.values()) {
+      const base = table.split("(")[0]!.trim();
+      const cols = this.meta.tableColumns(base);
+      const t = cols?.get(key);
+      if (!t) continue;
+      if (found) return { kind: "dynamic" };
+      found = t;
+    }
+    return found ?? { kind: "dynamic" };
   }
 
   /** Разрешить `Подполе` (и далее) в типе `base`; ссылки — через `refColumns`. */
@@ -570,6 +680,70 @@ function collectAliases(toks: Tok[]): Map<string, string> {
 /**
  * Убирает обёртку строкового литерала и `|`-разметку многострочного литерала 1С.
  */
+/**
+ * Разобрать пакет запросов по всем секциям: для `ПОМЕСТИТЬ` — типы временных
+ * таблиц по имени, для запросов без `ПОМЕСТИТЬ` — колонки результата.
+ * `into` возвращает типы временных таблиц, объявленных в пакете.
+ */
+export function parseBatch(text: string, meta: MetadataModel): ParsedQuery & {
+  intoTables: Map<string, ResultColumn[]>;
+} {
+  const clean = stripQueryDecorations(text);
+  const toks = lex(clean);
+  const aliases = collectAliases(toks);
+  const tempTypes = new Map<string, ResultColumn[]>();
+  const tempForParser = new Map<string, Map<string, ColumnType>>();
+  const model: MetadataModel = {
+    tableColumns: (t) => meta.tableColumns(t),
+    refColumns: (r) => meta.refColumns?.(r) ?? null,
+  };
+  const p = new QueryParser(toks, model, tempForParser, aliases);
+  const result = p.parse();
+  // Переводим временные таблицы обратно в список колонок.
+  for (const [name, cols] of tempForParser) {
+    tempTypes.set(name, [...cols].map(([n, type]) => ({ name: n, type })));
+  }
+  return {
+    columns: result.columns,
+    sources: result.sources,
+    into: result.into,
+    errors: result.errors,
+    intoTables: tempTypes,
+  };
+}
+
+/**
+ * Тип колонок запроса в форме, пригодной для аннотации `.tsl`:
+ * `СправочникСсылка.X` при выводе через декларации записывается как
+ * `XСсылка`, `ПеречислениеСсылка.X` — как `XЗначение` (так их обычные поля
+ * реквизитов можно использовать и в коде).
+ */
+export function columnTypeToSource(t: ColumnType): string {
+  switch (t.kind) {
+    case "primitive":
+      return t.name;
+    case "dynamic":
+      return "Любой";
+    case "union":
+      return t.members.map(columnTypeToSource).join(" | ");
+    case "ref": {
+      const m = /^(СправочникСсылка|ДокументСсылка|ПеречислениеСсылка)\.(.+)$/.exec(t.ref);
+      if (m) {
+        const suffix = m[1] === "ПеречислениеСсылка" ? "Значение" : "Ссылка";
+        return `${m[2]}${suffix}`;
+      }
+      // Приведение к регистру исходного имени — по декларациям конвейера.
+      return t.ref;
+    }
+  }
+}
+
+/** Готовая декларация `Тип <Имя> = ТекстЗапроса<Структура<…>>;` для колонок. */
+export function renderQueryTypeAlias(name: string, columns: ResultColumn[]): string {
+  const fields = columns.map((c) => `\t${c.name}: ${columnTypeToSource(c.type)}`).join(",\n");
+  return `Тип ${name} = ТекстЗапроса<Структура<{\n${fields}\n}>>;`;
+}
+
 export function stripQueryDecorations(text: string): string {
   let t = text.trim();
   if (t.startsWith('"')) {

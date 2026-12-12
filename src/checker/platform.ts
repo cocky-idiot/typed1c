@@ -73,6 +73,19 @@ export function methodsFor(base: Type): Map<string, MethodSig> {
     m.set("identifier", { returnType: T.STRING });
     return m;
   }
+  // Результат запроса с известными колонками: методы результата/выборки
+  // (как у платформенного объекта) + поля-колонки.
+  if (base.kind === "QueryResult") {
+    for (const f of base.columns.fields.values()) {
+      m.set(f.name.toLowerCase(), { returnType: f.type });
+    }
+    const objMethods = objectMethodsFor(base.name);
+    if (objMethods) {
+      for (const [k, v] of objMethods) if (!m.has(k)) m.set(k, v);
+    }
+    // `ТаблицаЗначений` с известными колонками — тоже коллекция строк.
+    return m;
+  }
   // `Структура` field access wins over the generic collection methods.
   if (base.kind === "Struct") {
     for (const f of base.fields.values()) {
@@ -194,6 +207,9 @@ function hashList(entries: [string, BuiltinFunction][]): [string, BuiltinFunctio
 
 /** Type name resolution for annotations and `Новый`. */
 export function resolveTypeName(parts: string[]): Type {
+  // `СправочникСсылка.X` / `ДокументСсылка.X` / типы платформы с точкой —
+  // имена, которых нет в модели типов: для проверки это «Любой».
+  if (parts.length > 1) return T.ANY;
   const head = parts[0]!.toLowerCase();
   switch (head) {
     case "число":

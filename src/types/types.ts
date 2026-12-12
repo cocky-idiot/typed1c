@@ -13,7 +13,8 @@ export type Type =
   | NullableNullType
   | UndefinedType
   | NeverType
-  | TypeParamType;
+  | TypeParamType
+  | QueryResultType;
 
 export interface PrimitiveType {
   kind: "Primitive";
@@ -52,6 +53,18 @@ export interface GenericType {
   /** Canonical collection name: Массив | Соответствие | ТаблицаЗначений */
   name: string;
   args: Type[];
+}
+
+/**
+ * Результат запроса с известным составом колонок: `Выборка<Колонки>`,
+ * `РезультатЗапроса<Колонки>`, `ТаблицаЗначений<Колонки>`. Тип колонок —
+ * `Struct`; `name` — вид результата (в `.bsl` не выводится, всё стирается).
+ */
+export interface QueryResultType {
+  kind: "QueryResult";
+  /** `Выборка` | `РезультатЗапроса` | `ТаблицаЗначений`. */
+  name: string;
+  columns: StructType;
 }
 
 /** A user-declared type variable (from `Функция F<T>(...)` / `Тип X<T> = ...`). */
@@ -163,6 +176,10 @@ export function equalTypes(a: Type, b: Type): boolean {
           : a.params.length === f.params.length && a.params.every((t, i) => equalTypes(t, f.params![i]!));
       return sameParams && equalTypes(a.returnType, f.returnType);
     }
+    case "QueryResult": {
+      const q = b as QueryResultType;
+      return a.name.toLowerCase() === q.name.toLowerCase() && equalTypes(a.columns, q.columns);
+    }
     case "TypeParam":
       return a.name.toLowerCase() === (b as TypeParamType).name.toLowerCase();
     default:
@@ -258,6 +275,12 @@ export function typeToString(t: Type): string {
       return `${t.name}<${t.args.map(typeToString).join(", ")}>`;
     case "Collection":
       return t.element ? `${t.name}<${typeToString(t.element)}>` : t.name;
+    case "QueryResult": {
+      const fields = [...t.columns.fields.values()]
+        .map((f) => `${f.name}: ${typeToString(f.type)}`)
+        .join(", ");
+      return `${t.name}<{ ${fields} }>`;
+    }
     case "Struct": {
       const fields = [...t.fields.values()]
         .map((f) => `${f.name}${f.optional ? "?" : ""}: ${typeToString(f.type)}`)

@@ -67,13 +67,33 @@ export function buildMetadataModel(files: string[]): MetadataModel {
   }
 
   // Таблицы по платформенным именам: `Справочник.Номенклатура` → колонки.
+  // Регистры (`РегистрНакопления.X.Остатки`) — своим именем, без перевода вида.
   const tables = new Map<string, TableInfo>();
   for (const [platformNameLower, aliasName] of platformAlias) {
     const info = byName.get(aliasName.toLowerCase());
     if (!info) continue;
-    const tableName = platformNameToTable(platformNameLower);
+    const tableName = platformNameToTable(platformNameLower) ?? registerTableName(platformNameLower);
     if (!tableName) continue;
     tables.set(tableName.toLowerCase(), info);
+  }
+
+  // Поля значений перечисления: `Имя`, `Наименование` и сами значения.
+  // `#1c Перечисления.X = XЗначения` (структура со значениями) и
+  // `#1c ПеречислениеСсылка.X = XЗначение` (значение-«ссылка»).
+  const enumByRef = new Map<string, Map<string, ColumnType>>();
+  for (const [platformNameLower, aliasName] of platformAlias) {
+    if (!platformNameLower.startsWith("перечислениессылка.")) continue;
+    const enumName = platformNameLower.slice("перечислениессылка.".length);
+    const valueType = byName.get(aliasName.toLowerCase());
+    const holder = byName.get(`перечисления.${enumName}`);
+    const cols = new Map<string, ColumnType>([
+      ["имя", { kind: "primitive", name: "Строка" }],
+      ["наименование", { kind: "primitive", name: "Строка" }],
+    ]);
+    // Сами значения (`Перечисления.X.Значение`) — члены-структуры значения.
+    for (const [k, v] of holder?.columns ?? []) cols.set(k, v);
+    if (valueType) for (const [k, v] of valueType.columns) cols.set(k, v);
+    enumByRef.set(platformNameLower, cols);
   }
 
   // Табличные части: привязка `#1c Справочник.X.ТЧ = XТабличнаяЧасть_ТЧ`.
@@ -89,7 +109,12 @@ export function buildMetadataModel(files: string[]): MetadataModel {
     tableColumns(table: string): Map<string, ColumnType> | null {
       const normalized = table.toLowerCase();
       const direct = tables.get(normalized);
-      if (direct) return withStandardFields(direct.columns, table);
+      // Регистры и их виртуальные таблицы: привязки `#1c РегистрНакопления.X.Остатки`.
+      const register = tables.get(normalized);
+      if (register) {
+        if (normalized.startsWith("регистр")) return new Map(register.columns);
+        return withStandardFields(register.columns, table);
+      }
       // `Справочник.X.ТЧ` — табличная часть объекта X.
       const parts = table.split(".");
       if (parts.length >= 3) {
@@ -104,17 +129,27 @@ export function buildMetadataModel(files: string[]): MetadataModel {
     },
 
     refColumns(ref: string): Map<string, ColumnType> | null {
-      // `Любой`/`Строка` и прочие скаляры — разыменования нет.
-      if (!ref.includes(".")) return null;
-      // `СправочникСсылка.X` / `ДокументСсылка.X` → таблица `Справочник.X`.
-      const table = platformNameToTable(ref.toLowerCase());
-      if (!table) return null;
-      const normalized = table.toLowerCase();
-      const info = byName.get(normalized) ?? tables.get(normalized);
-      if (!info) return null;
-      return withStandardFields(info.columns, table);
+      if (ref.includes(".")) {
+        // `СправочникСсылка.X` / `ДокументСсылка.X` → таблица `Справочник.X`.
+        const table = platformNameToTable(ref.toLowerCase());
+        const info = table ? (byName.get(table.toLowerCase()) ?? tables.get(table.toLowerCase())) : undefined;
+        // Регистры — не справочники: стандартных полей у них нет.
+        if (info) return table!.startsWith("регистр") ? new Map(info.columns) : withStandardFields(info.columns, table!);
+        // `ПеречислениеСсылка.X`: `Имя`, `Наименование`, значения (`X.Имя`).
+        const en = enumByRef.get(ref.toLowerCase());
+        if (en) return en;
+      }
+      return null;
     },
   };
+}
+
+/**
+ * Привязка регистра уже платформенным именем таблицы:
+ * `РегистрНакопления.ТоварыНаСкладах`, `РегистрСведений.X.СрезПоследних`.
+ */
+function registerTableName(platformNameLower: string): string | null {
+  return /^(регистрнакопления|регистрсведений)\./.test(platformNameLower) ? platformNameLower : null;
 }
 
 /** `СправочникСсылка.Номенклатура` → `Справочник.Номенклатура`. */
@@ -167,12 +202,37 @@ function toColumnType(te: A.TypeExpr, aliases: Map<string, A.TypeExpr>, depth: n
         const target = aliases.get(head);
         if (target) return toColumnType(target, aliases, depth + 1);
       }
-      // Платформенная ссылка (`Catalog.X` и т.п.) — квалифицированное имя.
-      return { kind: "ref", ref: te.parts.join(".") };
+      // Платформенная ссылка (`Catalog.X` и т.п.) — квалифицированное имя,
+      // приведённое к виду платформы: `Catalog.X` → `СправочникСсылка.X`.
+      return { kind: "ref", ref: canonicalRefName(te.parts.join(".")) };
     }
     default:
       return { kind: "dynamic" };
   }
+}
+
+/**
+ * `Catalog.Валюты` → `СправочникСсылка.Валюты`, `Document.X` →
+ * `ДокументСсылка.X`, `Enum.X` → `ПеречислениеСсылка.X` — одно платформенное
+ * имя на все виды, как в `describe` и в `#1c`-привязках.
+ */
+function canonicalRefName(name: string): string {
+  const m = /^([A-Za-z]+)\.(.+)$/.exec(name);
+  if (!m) return name;
+  const kind = m[1]!.toLowerCase();
+  const prefix =
+    kind === "catalog"
+      ? "СправочникСсылка"
+      : kind === "document"
+        ? "ДокументСсылка"
+        : kind === "enum"
+          ? "ПеречислениеСсылка"
+          : kind === "exchangeplan"
+            ? "ПланОбменаСсылка"
+            : kind === "chartofcharacteristictypes"
+              ? "ПланВидовХарактеристикСсылка"
+              : null;
+  return prefix ? `${prefix}.${m[2]}` : name;
 }
 
 /** `валютыссылкаданные` → `{ kind: "ref", ref: "СправочникСсылка.Валюты" }`. */

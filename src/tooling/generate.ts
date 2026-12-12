@@ -15,6 +15,7 @@
 
 import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
 import { join } from "node:path";
+import { baseTableColumns, virtualTables } from "./virtual-tables.js";
 
 // ===== declaration model =====
 
@@ -62,14 +63,37 @@ export interface ObjectDecl {
   parameterStructs: ParameterStructDecl[];
   /** Значения перечисления (для `Перечисления.X.Значение`). */
   enumValues?: string[];
+  /** Регистр: тип накопления (`Balance`/`Turnovers`) или периодичность сведений. */
+  register?: RegisterInfo;
+}
+
+/** Данные регистра, нужные для виртуальных таблиц в запросах. */
+export interface RegisterInfo {
+  /** `AccumulationRegisters` / `InformationRegisters`. */
+  kind: ConfigKind;
+  /** Накопительный: `Balance` (остатки) или `Turnovers` (обороты). */
+  balance?: boolean;
+  /** Сведений: периодичность (`Day`, `Second`, …) или `null` (непериодический). */
+  periodicity: string | null;
+  dimensions: AttributeDecl[];
+  resources: AttributeDecl[];
 }
 
 // ===== XML helpers =====
 
-const KINDS = ["Catalogs", "Documents", "ExchangePlans", "ChartOfCharacteristicTypes", "Enums"] as const;
+const KINDS = [
+  "Catalogs",
+  "Documents",
+  "ExchangePlans",
+  "ChartOfCharacteristicTypes",
+  "Enums",
+  "AccumulationRegisters",
+  "InformationRegisters",
+] as const;
 export type ConfigKind = (typeof KINDS)[number];
 
-function block(xml: string, tag: string): string | null {
+/** Экспорт для вспомогательных инструментов (query-model). */
+export function block(xml: string, tag: string): string | null {
   const re = new RegExp(`<${tag}[\\s>]`);
   const open = re.exec(xml);
   if (!open) return null;
@@ -193,6 +217,77 @@ function enumAttributes(_values: string[]): AttributeDecl[] {
     { name: "Имя", type: { kind: "primitive", type: "Строка" }, tabularParts: [] },
     { name: "Наименование", type: { kind: "primitive", type: "Строка" }, tabularParts: [] },
   ];
+}
+
+/**
+ * Данные регистра для виртуальных таблиц: `<Dimensions>`/`<Resources>` —
+ * прямые дети `ChildObjects` регистра (отдельно от `<Attributes>`).
+ */
+function registerInfoOf(kind: string, root: string, allAttributes: AttributeDecl[]): RegisterInfo | undefined {
+  if (kind !== "AccumulationRegisters" && kind !== "InformationRegisters") return undefined;
+  // В XML регистра измерения/ресурсы — не в `<ChildObjects>`, а прямыми
+  // элементами `<Dimension>`/`<Resource>`.
+const scope = root;
+  const dimensionNames = new Set(
+    [...scope.matchAll(/<Dimension\b[\s\S]*?<\/Dimension>/g)].map((m) => propName(m[0]!)).filter((n): n is string => !!n),
+  );
+  const resourceNames = new Set(
+    [...scope.matchAll(/<Resource\b[\s\S]*?<\/Resource>/g)].map((m) => propName(m[0]!)).filter((n): n is string => !!n),
+  );
+  const dimensions = allAttributes.filter((a) => dimensionNames.has(a.name));
+  const resources = allAttributes.filter((a) => resourceNames.has(a.name));
+  if (kind === "AccumulationRegisters") {
+    return {
+      kind,
+      balance: simpleProperty(root, "RegisterType") !== "Turnovers",
+      periodicity: null,
+      dimensions,
+      resources,
+    };
+  }
+  const periodicity = simpleProperty(root, "InformationRegisterPeriodicity");
+  return {
+    kind,
+    periodicity: periodicity && periodicity !== "Nonperiodical" ? periodicity : null,
+    dimensions,
+    resources,
+  };
+}
+
+function isRegisterKind(kind: string): boolean {
+  return kind === "AccumulationRegisters" || kind === "InformationRegisters";
+}
+
+/**
+ * Поля регистра: `<Dimension>`, `<Resource>`, `<Attribute>` — прямые элементы
+ * в корне XML (не в `<ChildObjects>`, как у справочников и документов).
+ */
+function parseDirectFieldBlocks(root: string): AttributeDecl[] {
+  const out: AttributeDecl[] = [];
+  for (const tag of ["Dimension", "Resource", "Attribute"]) {
+    for (const m of root.matchAll(new RegExp(`<${tag} [^>]*>[\\s\\S]*?</${tag}>`, "g"))) {
+      const chunk = m[0]!;
+      const name = propName(chunk);
+      if (!name) continue;
+      out.push({ name, type: parseV8Type(chunk), tabularParts: [] });
+    }
+  }
+  return out;
+}
+
+/** Прямые дочерние блоки `<Tag …>…</Tag>` вне вложенных одноимённых. */
+function childObjects(container: string, tag: string): string[] {
+  const out: string[] = [];
+  const re = new RegExp(`<${tag}\\b[\\s\\S]*?</${tag}>`, "g");
+  for (const m of container.matchAll(re)) out.push(m[0]);
+  return out;
+}
+
+/** Простое свойство вида `<Name>value</Name>` (не внутри вложенных блоков). */
+function simpleProperty(xml: string, name: string): string | null {
+  const props = block(xml, "Properties") ?? xml;
+  const m = new RegExp(`<${name}>([^<]*)</${name}>`).exec(props);
+  return m ? m[1]!.trim() : null;
 }
 
 function parseAttributes(container: string | null): AttributeDecl[] {
@@ -408,16 +503,23 @@ export function loadObject(configDir: string, kind: string, dirName: string, xml
     join(objectDir, "Ext", "ManagerModule.bsl"),
     join(objectDir, "ManagerModule.bsl"),
   ].find((p) => existsSync(p)) ?? null;
+  const attributes =
+    kind.toLowerCase() === "enums"
+      ? enumAttributes(parseEnumValues(root))
+      : isRegisterKind(kind)
+        ? parseDirectFieldBlocks(root)
+        : parseAttributes(root);
   const obj: ObjectDecl = {
     name,
     kind,
     synonyms: { ru: synonym(root) ?? name, en: name },
-    attributes: kind.toLowerCase() === "enums" ? enumAttributes(parseEnumValues(root)) : parseAttributes(root),
+    attributes,
     enumValues: kind.toLowerCase() === "enums" ? parseEnumValues(root) : undefined,
     tabularSections: parseTabularSections(root),
     managerModulePath,
     routines: [],
     parameterStructs: [],
+    register: registerInfoOf(kind, root, attributes),
   };
   if (managerModulePath) {
     const scan = scanModule(readFileSync(managerModulePath, "utf8"));
@@ -460,6 +562,8 @@ export function renderDeclarations(objects: ObjectDecl[], options: RenderOptions
       out.push(refStructs.types);
       out.push(refStructs.maps);
     }
+    const regDecls = renderRegisterTables(obj);
+    if (regDecls) out.push(regDecls);
     const aliasBase = (aliasCount.get(obj.name.toLowerCase()) ?? 0) > 1 ? `${obj.name}${kindSuffix(obj.kind)}` : obj.name;
     if (managerAliases) out.push(`Тип ${aliasBase}Менеджер = ${obj.name}.Менеджер;`);
     if (notes && obj.attributes.length > 0) {
@@ -537,6 +641,29 @@ function renderReferenceStructs(obj: ObjectDecl): { types: string; maps: string 
     ...tsMaps,
   ].join("\n");
   return { types: withTs, maps };
+}
+
+/**
+ * Декларации таблиц регистра: физическая (`РегистрНакопления.X`) и виртуальные
+ * (`…X.Остатки`, `…X.Обороты`, `…X.СрезПоследних`) — для типизации запросов.
+ */
+function renderRegisterTables(obj: ObjectDecl): string | null {
+  const info = obj.register;
+  if (!info) return null;
+  const prefix = info.kind === "AccumulationRegisters" ? "РегистрНакопления" : "РегистрСведений";
+  const tables: { table: string; columns: AttributeDecl[] }[] = [
+    { table: `${prefix}.${obj.name}`, columns: baseTableColumns(info) },
+    ...virtualTables(info.kind, obj.name, info).map((t) => ({ table: t.table, columns: t.columns })),
+  ];
+  const lines: string[] = [];
+  for (const t of tables) {
+    const fields = t.columns.map((a) => `\t${safeFieldName(a.name)}: ${renderRefType(a.type)}`);
+    if (fields.length === 0) continue;
+    const alias = `${obj.name}Таблица_${t.table.split(".").slice(2).join("_")}`;
+    lines.push(`Тип ${alias} = Структура<{\n${fields.join(",\n")}\n}>;`);
+    lines.push(`#1c ${t.table} = ${alias};`);
+  }
+  return lines.length > 0 ? lines.join("\n") : null;
 }
 
 /** Суффикс вида метаданных для уникализации одноимённых объектов. */

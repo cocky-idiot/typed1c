@@ -71,6 +71,17 @@ export class Checker {
   private readonly typeAliases = new Map<string, { decl: A.TypeAliasDecl; params: string[] }>();
   /** Платформенное имя (в нижнем регистре) → имя объявленного типа. */
   private readonly platformTypeMap = new Map<string, string>();
+  /**
+   * Тип результата выбираемых запросов: `Текст` запроса → колонки.
+   * Заполняется из объявлений (`Тип ТекстX = ТекстЗапроса<…>` +
+   * `#1c … = ТекстX`) и при бесспорных присваиваниях в переменные.
+   */
+  private readonly queryTextTypes = new Map<string, T.StructType>();
+  /** Переменная (в нижнем регистре) → тип текста запроса, если он известен. */
+  private readonly queryTextVars = new Map<string, T.StructType>();
+  /** Переменная → колонки её результата (`РезультатЗапроса<…>`). */
+  private readonly queryResultVars = new Map<string, T.StructType>();
+  private fileName = "<module>";
 
   constructor(
     private readonly diagnostics: DiagnosticBag,
@@ -82,6 +93,9 @@ export class Checker {
     this.routines.clear();
     this.typeAliases.clear();
     this.platformTypeMap.clear();
+    this.queryTextTypes.clear();
+    this.queryTextVars.clear();
+    this.queryResultVars.clear();
     this.pushScope();
     // Привязки платформенных типов (`#1c СправочникСсылка.X = Имя;`).
     for (const item of file.items) {
@@ -104,6 +118,16 @@ export class Checker {
         continue;
       }
       this.typeAliases.set(key, { decl: item, params: item.typeParams });
+    }
+    // Тип результата запроса: `#1c ТекстОстатков = …ТекстЗапроса<…>`.
+    // Ключом служит имя привязки (метка текста), а не сам текст: одно и то же
+    // имя переменной может нести разные запросы в разных процедурах.
+    for (const item of file.items) {
+      if (item.kind !== "PlatformTypeMap") continue;
+      const type = this.typeAliases.get(item.aliasName.toLowerCase())?.decl.type;
+      if (!type) continue;
+      const kind = queryColumnsOfTypeExpr(type, this.typeAliases);
+      if (kind) this.queryTextTypes.set(item.platformName.toLowerCase(), kind);
     }
     // Hoist routine signatures.
     const seenRoutines = new Map<string, A.FunctionDecl | A.ProcedureDecl>();
@@ -558,6 +582,8 @@ export class Checker {
           return calleeT.returnType;
         }
         if (e.callee.kind === "PropertyAccessExpression") {
+          const qr = this.queryCallType(e.callee) ?? this.evolveQueryCall(e.callee, this.inferExprType(e.callee.object));
+          if (qr) return qr;
           const recvT = this.inferExprType(e.callee.object);
           const meth = methodsFor(recvT).get(e.callee.property.toLowerCase());
           if (meth) {
@@ -571,6 +597,20 @@ export class Checker {
         return T.ANY;
       }
       case "PropertyAccessExpression": {
+        const textHint = this.queryTextForMember(e);
+        if (textHint) return textHint;
+        // Колонки результата по имени переменной (`Выборка.Поле`) — до проверки
+        // «открытости»: у известной выборки неизвестное поле — ошибка.
+        // Если объект — callee вызова, диагностикой займётся CallExpression.
+        if (e.object.kind === "NameExpression" && !this.isCalleeOfCall(e)) {
+          const cols = this.queryResultVars.get(e.object.name.toLowerCase());
+          if (cols) {
+            const field = queryColumnType(cols, e.property);
+            if (field !== null) return field;
+            this.diagnostics.error(e.span, `Результат запроса не содержит колонки "${e.property}"`, "E3032");
+            return T.ANY;
+          }
+        }
         // `Перечисления.X` — привязанный из метаданных тип (структура значений).
         const enumMapped = this.platformTypeForPath(e);
         if (enumMapped) return enumMapped;
@@ -712,6 +752,8 @@ export class Checker {
   }
 
   private checkRoutine(decl: A.FunctionDecl | A.ProcedureDecl): void {
+    // Подсказки типов текстов запросов из объявлений модуля (`#1c … =
+    // <ТекстЗапроса<…>>`): локально в routine, чтобы схема не текла.
     // Состояние потока и контекста возврата — на всё время проверки этой
     // routine (важно для вложенных функций: наружу ничего не должно утечь).
     const savedFlow = this.flow;
@@ -730,6 +772,11 @@ export class Checker {
           : T.ANY
         : T.UNDEFINED;
     this.currentIsFunction = decl.kind === "FunctionDecl";
+    // Псевдонимы текстов запросов — на время проверки routine (переменные
+    // разных процедур не должны «видеть» чужие типы).
+    this.queryTextVars.clear();
+    this.queryResultVars.clear();
+    this.scanQueryTextHint(decl);
     this.flow = makeState();
     this.loopStack.length = 0;
     this.loopDepth = 0;
@@ -866,6 +913,7 @@ export class Checker {
       }
       case "AssignStatement": {
         const valueType = this.checkExpr(stmt.value);
+        this.noteQueryAssignment(stmt.target, stmt.value, valueType);
         this.checkAssignmentTarget(stmt.target, valueType);
         if (stmt.target.kind === "NameExpression") {
           const key = stmt.target.name.toLowerCase();
@@ -1177,11 +1225,170 @@ export class Checker {
    * Type of `obj.prop`, or `null` when the member is unknown. Struct fields
    * and platform/built-in properties are supported.
    */
+  // ===== результаты запросов =====
+
+  /**
+   * Подсказки типов для текстов запросов из объявлений:
+   *   `Тип ТекстХ = ТекстЗапроса<Колонки>;` + `#1c ТекстХ = ТекстХ;`
+   * — затем `Запрос.Текст = ТекстХ` и `Запрос.Выполнить()` получают колонки.
+   * Проверяется только текущая routine: подсказки не должны течь между ними.
+   */
+  private scanQueryTextHint(routine: A.FunctionDecl | A.ProcedureDecl): void {
+    const visit = (stmts: A.Statement[]): void => {
+      for (const s of stmts) {
+        if (s.kind === "AssignStatement") {
+          const t = s.target;
+          if (
+            t.kind === "PropertyAccessExpression" &&
+            t.property.toLowerCase() === "текст" &&
+            t.object.kind === "NameExpression" &&
+            s.value.kind === "NameExpression"
+          ) {
+            const hint = this.queryTextTypes.get(s.value.name.toLowerCase());
+            if (hint) this.queryTextVars.set(t.object.name.toLowerCase(), hint);
+          }
+          // `Результат = Запрос.Выполнить()` и `Выборка = Результат.Выбрать()`:
+          // колонки известны, раз известен текст запроса.
+          if (t.kind === "NameExpression" && s.value.kind === "CallExpression") {
+            const cols = this.resultColumnsOfCall(s.value);
+            if (cols) this.queryResultVars.set(t.name.toLowerCase(), cols);
+          }
+        }
+        if (s.kind === "IfStatement") {
+          for (const b of s.branches) visit(b.body);
+          if (s.elseBody) visit(s.elseBody);
+        } else if (s.kind === "TryStatement") {
+          visit(s.tryBody);
+          visit(s.catchBody);
+        } else if (s.kind === "WhileStatement" || s.kind === "ForStatement" || s.kind === "ForEachStatement") {
+          visit(s.body);
+        } else if (s.kind === "NestedRoutine") {
+          visit(s.routine.body);
+        }
+      }
+    };
+    visit(routine.body);
+  }
+
+  /** Тип текста для `Запрос.Текст`, если переменной запроса известен текст. */
+  private queryTextForMember(e: A.PropertyAccessExpression): T.Type | null {
+    if (e.property.toLowerCase() !== "текст") return null;
+    if (e.object.kind !== "NameExpression") return null;
+    const hint = this.queryTextVars.get(e.object.name.toLowerCase());
+    if (!hint) return null;
+    return { kind: "QueryResult", name: "ТекстЗапроса", columns: hint };
+  }
+
+  /**
+   * `Запрос.Выполнить()` → `РезультатЗапроса<{…}>`, если текст этого запроса
+   * известен. Иначе `null` (проверка платформенными объявлениями).
+   */
+  private queryCallType(callee: A.PropertyAccessExpression): T.Type | null {
+    const method = callee.property.toLowerCase();
+    const columns = this.queryColumnsOf(callee.object);
+    if (!columns) return null;
+    if (method === "выполнить" || method === "выполнитьпакет") {
+      return { kind: "QueryResult", name: "РезультатЗапроса", columns };
+    }
+    return null;
+  }
+
+  /**
+   * Методы результата с известными колонками: `Выбрать()` → `Выборка<…>`,
+   * `Выгрузить()` → `ТаблицаЗначений<…>`. Для остальных — `null`.
+   */
+  private evolveQueryCall(callee: A.PropertyAccessExpression, recvT: T.Type): T.Type | null {
+    if (recvT.kind !== "QueryResult") return null;
+    const method = callee.property.toLowerCase();
+    const resultKind = recvT.name.toLowerCase();
+    if (resultKind === "результатзапроса" && method === "выбрать") {
+      return { kind: "QueryResult", name: "ВыборкаИзРезультатаЗапроса", columns: recvT.columns };
+    }
+    if (resultKind === "результатзапроса" && method === "выгрузить") {
+      return { kind: "QueryResult", name: "ТаблицаЗначений", columns: recvT.columns };
+    }
+    return null;
+  }
+
+  /**
+   * Колонки вызова над запросом/результатом: `Запрос.Выполнить()` (текст
+   * известен), `Результат.Выбрать()`/`.Выгрузить()` и цепочки из них.
+   */
+  private resultColumnsOfCall(call: A.CallExpression): T.StructType | null {
+    if (call.callee.kind !== "PropertyAccessExpression") return null;
+    const callee = call.callee;
+    const method = callee.property.toLowerCase();
+    // `X.Метод()`: колонки у `X` — результат или известный текст его запроса.
+    let owner: T.StructType | null = null;
+    if (callee.object.kind === "CallExpression") {
+      owner = this.resultColumnsOfCall(callee.object);
+    } else if (callee.object.kind === "NameExpression") {
+      const key = callee.object.name.toLowerCase();
+      owner = this.queryResultVars.get(key) ?? null;
+      if (!owner && method.startsWith("выполнить")) owner = this.queryTextVars.get(key) ?? null;
+    }
+    if (!owner) return null;
+    if (method.startsWith("выполнить") || method === "выбрать" || method === "выгрузить") return owner;
+    return null;
+  }
+
+  /** Колонки результата у выражения (`Результат`, `Выборка`, …). */
+  private queryColumnsOf(object: A.Expr): T.StructType | null {
+    if (object.kind !== "NameExpression") return null;
+    return this.queryResultVars.get(object.name.toLowerCase()) ?? null;
+  }
+
+  /**
+   * Запоминание при присваивании:
+   *   `Запрос.Текст = <текст с типом ТекстЗапроса<…>>` → колонки у `Запрос`;
+   *   `Результат = Запрос.Выполнить()`, `Выборка = Результат.Выбрать()` →
+   *   колонки у результата и у промежуточного звена (`Результат`).
+   */
+  private noteQueryAssignment(target: A.LValue, value: A.Expr, valueType: T.Type): void {
+    if (target.kind === "PropertyAccessExpression") {
+      if (target.property.toLowerCase() !== "текст") return;
+      if (target.object.kind !== "NameExpression") return;
+      if (value.kind === "StringLiteral") return;
+      if (valueType.kind === "QueryResult") {
+        this.queryTextVars.set(target.object.name.toLowerCase(), valueType.columns);
+      }
+      return;
+    }
+    if (target.kind !== "NameExpression") return;
+
+    // Цепочки вызовов: `Запрос.Выполнить().Выбрать()` — сначала внешний метод,
+    // затем внутренний; колонки одинаковы.
+    const chainTargets = (e: A.Expr): string[] => {
+      if (e.kind !== "CallExpression" || e.callee.kind !== "PropertyAccessExpression") return [];
+      const obj = e.callee.object;
+      const own = obj.kind === "NameExpression" ? [obj.name] : [];
+      return [...own, ...chainTargets(obj)];
+    };
+    const cols =
+      value.kind === "CallExpression"
+        ? this.resultColumnsOfCall(value)
+        : valueType.kind === "QueryResult"
+          ? valueType.columns
+          : null;
+    if (!cols) return;
+    this.queryResultVars.set(target.name.toLowerCase(), cols);
+    for (const name of chainTargets(value)) this.queryResultVars.set(name.toLowerCase(), cols);
+  }
+
   private propertyTypeFor(objT: T.Type, prop: string): T.Type | null {
     if (objT.kind === "Struct") {
       const field = objT.fields.get(prop.toLowerCase());
       if (!field) return null;
       return field.optional ? T.union([field.type, T.UNDEFINED]) : field.type;
+    }
+    // Результат запроса: колонки известны — как у структуры.
+    if (objT.kind === "QueryResult") {
+      return queryColumnType(objT.columns, prop);
+    }
+    // `Запрос` без известного текста: `Результат = Запрос.Выполнить()` и т.п.
+    if (objT.kind === "Collection" && objT.name.toLowerCase() === "запрос") {
+      const known = this.queryTextTypes.get(prop.toLowerCase());
+      if (known) return { kind: "QueryResult", name: "РезультатЗапроса", columns: known };
     }
     if (objT.kind === "Collection" || objT.kind === "Generic") {
       const meth = methodsFor(objT).get(prop.toLowerCase());
@@ -1325,6 +1532,23 @@ export class Checker {
         // Method call on a value: resolve receiver type.
         if (e.callee.kind === "PropertyAccessExpression") {
           const recvT = this.checkExpr(e.callee.object);
+          // `Запрос.Выполнить()` — если текст этого запроса известен
+          // (объявленный `#1c`-привязкой или присвоением), результат типизирован.
+          // `Запрос.Выполнить()` → `РезультатЗапроса<{…}>`; `Результат.Выбрать()`
+          // и `.Выгрузить()` дают `Выборка`/`ТаблицаЗначений` с теми же колонками.
+          const qr = this.queryCallType(e.callee);
+          if (qr) return qr;
+          const evolved = this.evolveQueryCall(e.callee, recvT);
+          if (evolved) return evolved;
+          // `Выборка.Следующий()` и прочие методы результата — как у платформы.
+          if (recvT.kind === "QueryResult") {
+            const sig = methodsFor({ kind: "Collection", name: recvT.name }).get(e.callee.property.toLowerCase());
+            if (sig) {
+              if (sig.params) this.checkCallArgs(sig.params, argTypes, e.span);
+              return sig.returnType;
+            }
+            return T.ANY;
+          }
           const meth = methodsFor(recvT).get(e.callee.property.toLowerCase());
           if (meth && isPropertySig(meth)) {
             // A property accessed with a call: no arguments expected.
@@ -1365,6 +1589,28 @@ export class Checker {
         if (enumMapped) {
           this.options.onType?.(e.span, enumMapped);
           return enumMapped;
+        }
+        // `ПеременнаяЗапроса.Текст` — известный тип текста (из объявления).
+        const textHint = this.queryTextForMember(e);
+        if (textHint) {
+          this.options.onType?.(propertySpan(e.span, e.property), textHint);
+          return textHint;
+        }
+        // Колонки результата по имени переменной (`Выборка.Поле`): у известной
+        // выборки неизвестное поле — ошибка, до общего правила «открытости».
+        if (e.object.kind === "NameExpression") {
+          const cols = this.queryResultVars.get(e.object.name.toLowerCase());
+          if (cols) {
+            const field = this.isCalleeOfCall(e) ? null : queryColumnType(cols, e.property);
+            if (field !== null) {
+              this.options.onType?.(propertySpan(e.span, e.property), field);
+              return field;
+            }
+            if (!this.isCalleeOfCall(e)) {
+              this.diagnostics.error(e.span, `Результат запроса не содержит колонки "${e.property}"`, "E3032");
+              return T.ANY;
+            }
+          }
         }
         const objT = this.checkExpr(e.object);
         // Если это callee вызова (…), диагностику выдаст CallExpression.
@@ -2039,6 +2285,96 @@ function excludeType(t: T.Type, target: T.Type): T.Type {
 function typeFromTypeName(name: string): T.Type | null {
   return resolveTypeName([name]);
 }
+
+/**
+ * `ТекстЗапроса<{ … }>` → колонки результата (структура), иначе `null`.
+ * В `.bsl` `ТекстЗапроса` стирается до `Строка` — это только тип-контракт.
+ */
+function queryKindOfTypeExpr(te: A.TypeExpr): T.StructType | null {
+  if (te.kind !== "GenericType") return null;
+  if (te.name.parts.length !== 1) return null;
+  if (te.name.parts[0]!.toLowerCase() !== "текстзапроса") return null;
+  const arg = te.args[0];
+  return arg && arg.kind === "StructType" ? structFromFields(arg.fields) : null;
+}
+
+/** Развернуть `ТекстЗапроса<ИмяПсевдонима>` через объявления типов. */
+function queryColumnsOfTypeExpr(
+  te: A.TypeExpr,
+  aliases: Map<string, { decl: A.TypeAliasDecl }>,
+): T.StructType | null {
+  if (te.kind !== "GenericType" || te.name.parts.length !== 1) return null;
+  if (te.name.parts[0]!.toLowerCase() !== "текстзапроса") return null;
+  let arg = te.args[0];
+  const seen = new Set<string>();
+  while (arg && arg.kind === "NamedType" && arg.parts.length === 1) {
+    const key = arg.parts[0]!.toLowerCase();
+    if (seen.has(key)) return null;
+    seen.add(key);
+    arg = aliases.get(key)?.decl.type;
+  }
+  return arg && arg.kind === "StructType" ? structFromFields(arg.fields) : null;
+}
+
+/** Колонка результата запроса: поле структуры (без опциональности). */
+function queryColumnType(columns: T.StructType, name: string): T.Type | null {
+  return columns.fields.get(name.toLowerCase())?.type ?? null;
+}
+
+/** `Структура<{ … }>` в модели типов чекера. */
+function structFromFields(fields: A.StructFieldType[]): T.StructType {
+  const map = new Map<string, T.StructField>();
+  for (const f of fields) {
+    const type = resolveTypeExprForQuery(f.type);
+    map.set(f.name.toLowerCase(), {
+      name: f.name,
+      key: f.name.toLowerCase(),
+      type: f.optional ? T.union([type, T.UNDEFINED]) : type,
+      optional: f.optional ?? false,
+    });
+  }
+  return { kind: "Struct", fields: map };
+}
+
+/** Тип в аннотации → модель типов чекера (для колонок запроса). */
+function resolveTypeExprForQuery(te: A.TypeExpr): T.Type {
+  switch (te.kind) {
+    case "NamedType": {
+      if (te.parts.length === 1) {
+        const name = te.parts[0]!;
+        const prim = QUERY_PRIMITIVES[name.toLowerCase()];
+        if (prim) return prim;
+        const resolved = resolveTypeName(te.parts);
+        return resolved ?? T.ANY;
+      }
+      return resolveTypeName(te.parts) ?? T.ANY;
+    }
+    case "GenericType":
+      if (te.name.parts.length === 1) {
+        const n = te.name.parts[0]!.toLowerCase();
+        if (n === "массив") {
+          return { kind: "Collection", name: "Массив", element: te.args[0] ? resolveTypeExprForQuery(te.args[0]) : undefined };
+        }
+      }
+      return T.ANY;
+    case "StructType":
+      return structFromFields(te.fields);
+    case "UnionType":
+      return T.union(te.members.map(resolveTypeExprForQuery));
+    case "FuncType":
+      return T.ANY;
+  }
+}
+
+const QUERY_PRIMITIVES: Record<string, T.Type> = {
+  строка: T.STRING,
+  число: T.NUMBER,
+  булево: T.BOOLEAN,
+  дата: T.DATE,
+  неопределено: T.UNDEFINED,
+  null: T.NULL,
+  любой: T.ANY,
+};
 
 export function check(file: A.SourceFile, options: CheckOptions, diagnostics = new DiagnosticBag()): DiagnosticBag {
   new Checker(diagnostics, options).checkModule(file);
