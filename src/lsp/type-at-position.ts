@@ -33,9 +33,17 @@ export interface AnalyzeResult {
  * `compile` is reused for generation/diagnostics; the checker is run a second
  * time with a type hook to record positions.
  */
-export function analyze(source: string, opts: { file?: string; strict?: boolean } = {}): AnalyzeResult {
+export function analyze(
+  source: string,
+  opts: {
+    file?: string;
+    strict?: boolean;
+    /** Разбор текста запроса (`tsl queries --decls`) — для Playground. */
+    queryColumns?: (text: string) => { columns: { name: string; type: import("../tooling/query.js").ColumnType }[] };
+  } = {},
+): AnalyzeResult {
   const file = opts.file ?? "<playground>";
-  const compiled = compile(source, { file, strict: opts.strict });
+  const compiled = compile(source, { file, strict: opts.strict, queryColumns: opts.queryColumns });
   const diagnostics = compiled.diagnostics.map(formatDiagnostic);
 
   const { file: ast } = parse(file, source);
@@ -45,6 +53,7 @@ export function analyze(source: string, opts: { file?: string; strict?: boolean 
     ast,
     {
       strict: opts.strict ?? false,
+      queryColumns: opts.queryColumns,
       onType: (span, type) => observations.push({ span, type }),
     },
     bag,

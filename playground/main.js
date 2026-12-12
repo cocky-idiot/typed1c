@@ -1,6 +1,8 @@
 import { compile } from "../dist/src/compile.js";
 import { analyze, typeAtObservations } from "../dist/src/lsp/type-at-position.js";
 import { createEditor } from "./editor.js";
+import { queryColumns, renderColumnTable, formatColumnType, queryModel } from "./query-demo.js";
+import { parseQuery } from "../dist/src/tooling/query.js";
 
 const EXAMPLES = {
   "Типы и структуры": `Тип СтрокаЗаказа = Структура<{ Код: Строка, Скидка?: Число }>;
@@ -68,6 +70,31 @@ const EXAMPLES = {
 	Y: Строка = Первый(Числа);
 КонецПроцедуры
 `,
+  "Типы запроса": `Процедура ПоказатьОстатки()
+	// Наведите курсор на имена в «Запрос» — плашка сверху покажет тип.
+	// Внизу — таблица колонок для каждого литерала «ВЫБРАТЬ …».
+	Текст = "ВЫБРАТЬ
+		|	Т.Номенклатура КАК Номенклатура,
+		|	Т.Количество КАК Количество,
+		|	ВЫРАЗИТЬ(Т.Цена КАК ЧИСЛО(15, 2)) КАК Цена,
+		|	ВЫБОР КОГДА Т.Количество > 0 ТОГДА ИСТИНА ИНАЧЕ ЛОЖЬ КОНЕЦ КАК Есть,
+		|	ЕСТЬNULL(Т.Сумма, 0) КАК Сумма
+		|ИЗ Документ.ЗаказКлиента.Товары КАК Т";
+
+	Запрос = Новый Запрос(Текст);
+	Выборка = Запрос.Выполнить().Выбрать();
+	Пока Выборка.Следующий() Цикл
+		// Наведите курсор на поле — плашка покажет тип колонки
+		Номенклатура: СправочникСсылка.Номенклатура = Выборка.Номенклатура;
+		Количество: Число = Выборка.Количество;
+	КонецЦикла;
+
+	// Второй запрос — литерал прямо в конструкторе:
+	//   Запрос2.Выполнить().Выбрать().Артикул → Строка
+	Запрос2 = Новый Запрос("ВЫБРАТЬ Н.Артикул КАК Артикул, Н.Наименование КАК Наименование
+		|ИЗ Справочник.Номенклатура КАК Н");
+КонецПроцедуры
+`,
   "Запрос": `Процедура ЗагрузитьДанные(Текст: Строка)
 	Запрос: Запрос = Новый Запрос;
 	Запрос.Текст = Текст;
@@ -92,6 +119,8 @@ const state = {
   observations: [],
 };
 
+const QUERY_LITERAL = /"\s*ВЫБРАТЬ/;
+
 const els = {
   input: document.getElementById("input"),
   inputHighlight: document.getElementById("input-highlight"),
@@ -99,6 +128,8 @@ const els = {
   output: document.getElementById("output"),
   outputPanel: document.getElementById("output-panel"),
   diagnostics: document.getElementById("diagnostics"),
+  queryPanel: document.getElementById("query-panel"),
+  queryList: document.getElementById("query-list"),
   status: document.getElementById("status"),
   strict: document.getElementById("strict"),
   example: document.getElementById("example"),
@@ -121,6 +152,41 @@ function escapeHtml(s) {
   return s.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
 }
 
+/** Разбор всех литералов `"ВЫБРАТЬ …"` в исходнике: колонки и их типы. */
+function renderQueryTypes(source) {
+  if (!els.queryPanel || !els.queryList) return;
+  const blocks = [];
+  const re = /"([^"]*(?:""[^"]*)*)"/g;
+  let m;
+  while ((m = re.exec(source)) !== null) {
+    const raw = m[1].replace(/""/g, '"').replace(/\n\s*\|/g, "\n");
+    if (!QUERY_LITERAL.test('"' + raw)) continue;
+    if (!/^\s*ВЫБРАТЬ/i.test(raw)) continue;
+    blocks.push(raw);
+  }
+  if (blocks.length === 0) {
+    els.queryPanel.classList.add("hidden");
+    return;
+  }
+  els.queryPanel.classList.remove("hidden");
+  els.queryList.innerHTML = blocks
+    .map((text, i) => {
+      const parsed = parseQuery(text, queryModel);
+      const rows = parsed.columns
+        .map(
+          (c) =>
+            `<tr><td>${escapeHtml(c.name)}</td><td><code>${escapeHtml(formatColumnType(c.type))}</code></td></tr>`,
+        )
+        .join("");
+      const title = text.replace(/\s+/g, " ").trim().slice(0, 90);
+      return `<details${i === 0 ? " open" : ""}>
+        <summary>Запрос ${i + 1}: <code>${escapeHtml(title)}…</code></summary>
+        <table class="query-columns"><thead><tr><th>Колонка</th><th>Тип</th></tr></thead><tbody>${rows}</tbody></table>
+      </details>`;
+    })
+    .join("");
+}
+
 function scheduleCompile() {
   clearTimeout(state.timer);
   state.timer = setTimeout(doCompile, 120);
@@ -140,8 +206,12 @@ function doCompile() {
   const source = editor.getText();
   let result;
   try {
-    result = compile(source, { file: "playground.tsl", strict: state.strict });
-    state.observations = analyze(source, { file: "playground.tsl", strict: state.strict }).observations;
+    result = compile(source, { file: "playground.tsl", strict: state.strict, queryColumns });
+    state.observations = analyze(source, {
+      file: "playground.tsl",
+      strict: state.strict,
+      queryColumns,
+    }).observations;
   } catch (e) {
     state.observations = [];
     els.typePill.classList.add("hidden");
@@ -168,6 +238,8 @@ function doCompile() {
       `OK${warnings.length ? ` (предупреждений: ${warnings.length})` : ""} · строк BSL: ${result.bsl.split("\n").length - 1}`;
     els.status.className = "status status-ok";
   }
+
+  renderQueryTypes(source);
 
   els.diagnostics.innerHTML = result.diagnostics
     .map((d) => {

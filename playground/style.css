@@ -291,3 +291,39 @@ main {
 @media (max-width: 860px) {
   main { grid-template-columns: 1fr; }
 }
+
+/* Колонки запросов */
+.query-list {
+  padding: 8px 14px 14px;
+  font: 12px/1.5 ui-monospace, "SF Mono", Menlo, Consolas, monospace;
+}
+.query-list details {
+  margin-bottom: 8px;
+}
+.query-list summary {
+  cursor: pointer;
+  color: var(--muted, #8a8f98);
+  padding: 4px 0;
+}
+.query-list summary code {
+  color: var(--fg, #d6d9e0);
+}
+table.query-columns {
+  border-collapse: collapse;
+  margin: 6px 0 5px 14px;
+  min-width: 380px;
+}
+table.query-columns th,
+table.query-columns td {
+  border-bottom: 1px solid var(--border, #2a2f38);
+  padding: 3px 12px 3px 0;
+  text-align: left;
+}
+table.query-columns th {
+  color: var(--muted, #8a8f98);
+  font-weight: 500;
+}
+table.query-columns code {
+  color: #7cc4ff;
+}
+.diagnostics-panel.hidden { display: none; }

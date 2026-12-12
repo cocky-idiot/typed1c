@@ -4,6 +4,7 @@
 
 import { parse } from "./parser/parser.js";
 import { check } from "./checker/checker.js";
+import type { CheckOptions } from "./checker/checker.js";
 import { emit } from "./codegen/emitter.js";
 import { DiagnosticBag } from "./diagnostics.js";
 import type { Diagnostic } from "./diagnostics.js";
@@ -15,6 +16,11 @@ export interface CompileOptions {
   strict?: boolean;
   /** Return-coverage policy; defaults to `warn` (or `error` under strict). */
   returnCheck?: "off" | "warn" | "error";
+  /**
+   * Разбор текста запроса в колонки с типами (по декларациям метаданных).
+   * Если задан, проверяются поля выборок `"ВЫБРАТЬ …"` (Playground, LSP).
+   */
+  queryColumns?: CheckOptions["queryColumns"];
 }
 
 export interface CompileResult {
@@ -37,7 +43,11 @@ export function compile(source: string, options: CompileOptions = {}): CompileRe
   const file = options.file ?? "<playground>";
   const { file: ast, diagnostics } = parse(file, source);
   if (!diagnostics.hasErrors) {
-    check(ast, { strict: options.strict ?? false, returnCheck: options.returnCheck }, diagnostics);
+    check(
+      ast,
+      { strict: options.strict ?? false, returnCheck: options.returnCheck, queryColumns: options.queryColumns },
+      diagnostics,
+    );
   }
 
   const hasErrors = diagnostics.hasErrors;

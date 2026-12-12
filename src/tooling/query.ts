@@ -483,6 +483,11 @@ class QueryParser {
       this.pos++;
       return { name: "", type: { kind: "primitive", name: "Null" } };
     }
+    // `ИСТИНА`/`ЛОЖЬ` — булевы литералы запроса.
+    if (t.kind === "ident" && /^(истина|ложь)$/i.test(t.text)) {
+      this.pos++;
+      return { name: "", type: { kind: "primitive", name: "Булево" } };
+    }
     // `ВЫБОР КОГДА … ТОГДА … [ИНАЧЕ …] КОНЕЦ` — объединение типов ветвей.
     if (t.kind === "keyword" && t.key === "выбор") return this.parseCase();
 
