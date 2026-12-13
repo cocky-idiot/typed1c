@@ -67,6 +67,14 @@ export class StdioConnection implements Connection {
         this.closeHandler?.();
       }
     });
+    // Клиент закрыл поток (EPIPE) — это нормальный конец сессии.
+    this.input.on("error", () => {
+      this.closed = true;
+      this.closeHandler?.();
+    });
+    this.output.on("error", () => {
+      this.closed = true;
+    });
   }
 
   private drain(): void {
@@ -96,9 +104,14 @@ export class StdioConnection implements Connection {
   }
 
   send(msg: JsonRpcResponse | JsonRpcNotification): void {
+    if (this.closed) return;
     const body = JSON.stringify(msg);
     const payload = `Content-Length: ${Buffer.byteLength(body, "utf8")}\r\n\r\n${body}`;
-    this.output.write(payload);
+    try {
+      this.output.write(payload);
+    } catch {
+      this.closed = true;
+    }
   }
 }
 

@@ -75,6 +75,8 @@ const URI_SCHEME = "file:" as const;
 
 export class TypedBslServer {
   private readonly docs = new Map<string, Document>();
+  /** Соединение закрыто — дальше писать в него нельзя. */
+  private closed = false;
   /**
    * Кэш проверки: `didOpen`/`didChange` перепроверяют документ один раз, а
    * `completion`/`hover`/`definition` берут готовое. Иначе каждый запрос
@@ -89,6 +91,9 @@ export class TypedBslServer {
 
   listen(): void {
     this.conn.onMessage((msg) => this.dispatch(msg));
+    this.conn.onClose(() => {
+      this.closed = true;
+    });
     this.conn.listen();
   }
 
@@ -318,6 +323,8 @@ export class TypedBslServer {
   }
 
   private publishDiagnosticsFrom(res: CheckedDoc): void {
+    // Клиент мог закрыть соединение (`tsl serve`, отладочные пробы) — не шумим.
+    if (this.closed) return;
     const uri = res.uri;
     const diagnostics = res.bag.items.map((d) => ({
       range: spanToRange(d.span),

@@ -1,0 +1,170 @@
+// Провайдер автодополнения через штатный API VS Code.
+//
+// VS Code не показывает предложения, если LSP не подключён его собственным
+// клиентом; зато `registerCompletionItemProvider` он вызывает гарантированно.
+// Поэтому подсказки делаем здесь, а сам разбор — тот же `tsl lsp`
+// (запрос `textDocument/completion` через open stdio-соединение).
+
+const vscode = require("vscode");
+const cp = require("node:child_process");
+const path = require("node:path");
+const os = require("node:os");
+
+const LANGUAGE_ID = "tsl";
+
+/** Простой stdio-клиент для запросов completion к серверу. */
+class CompletionBridge {
+  constructor(cliRoot, compat) {
+    this.cliRoot = cliRoot;
+    this.compat = compat;
+    this.proc = null;
+    this.buffer = Buffer.alloc(0);
+    this.nextId = 1;
+    this.pending = new Map();
+    this.docs = new Map();
+  }
+
+  start() {
+    const script = path.join(this.cliRoot, "dist", "src", "cli", "lsp.js");
+    const args = [script, ...(this.compat ? ["--compat"] : [])];
+    this.proc = cp.spawn(process.execPath, args, {
+      stdio: ["pipe", "pipe", "pipe"],
+      env: { ...process.env, ELECTRON_RUN_AS_NODE: "1" },
+    });
+    this.proc.stdout.on("data", (d) => this.onData(d));
+    this.proc.stderr.on("data", () => {});
+    this.proc.on("exit", () => {
+      this.proc = null;
+      this.docs.clear();
+    });
+    this.send({ jsonrpc: "2.0", id: this.nextId++, method: "initialize", params: { capabilities: {} } });
+    this.send({ jsonrpc: "2.0", method: "initialized", params: {} });
+  }
+
+  send(msg) {
+    if (!this.proc) return;
+    const body = JSON.stringify(msg);
+    this.proc.stdin.write(`Content-Length: ${Buffer.byteLength(body)}\r\n\r\n${body}`);
+  }
+
+  request(method, params, timeoutMs = 20000) {
+    return new Promise((resolve) => {
+      if (!this.proc) {
+        resolve({ items: [] });
+        return;
+      }
+      const id = this.nextId++;
+      const timer = setTimeout(() => {
+        this.pending.delete(id);
+        resolve({ items: [] });
+      }, timeoutMs);
+      this.pending.set(id, (res) => {
+        clearTimeout(timer);
+        resolve(res);
+      });
+      this.send({ jsonrpc: "2.0", id, method, params });
+    });
+  }
+
+  onData(chunk) {
+    this.buffer = Buffer.concat([this.buffer, chunk]);
+    for (;;) {
+      const head = this.buffer.indexOf("\r\n\r\n");
+      if (head < 0) return;
+      const m = /Content-Length:\s*(\d+)/i.exec(this.buffer.slice(0, head).toString("ascii"));
+      if (!m) {
+        this.buffer = this.buffer.slice(head + 4);
+        continue;
+      }
+      const len = Number(m[1]);
+      if (this.buffer.length < head + 4 + len) return;
+      const body = this.buffer.slice(head + 4, head + 4 + len).toString("utf8");
+      this.buffer = this.buffer.slice(head + 4 + len);
+      this.onMessage(JSON.parse(body));
+    }
+  }
+
+  onMessage(msg) {
+    if (msg.id === undefined) return;
+    const resolve = this.pending.get(msg.id);
+    if (!resolve) return;
+    this.pending.delete(msg.id);
+    const items = Array.isArray(msg.result) ? msg.result : msg.result?.items ?? [];
+    resolve({ items });
+  }
+
+  async complete(document, position) {
+    if (!this.proc) this.start();
+    const uri = document.uri.toString();
+    const text = document.getText();
+    if (!this.docs.has(uri) || !this.docs.get(uri)) {
+      this.docs.set(uri, true);
+      this.send({
+        jsonrpc: "2.0",
+        method: "textDocument/didOpen",
+        params: { textDocument: { uri, languageId: LANGUAGE_ID, version: document.version, text } },
+      });
+    } else {
+      this.send({
+        jsonrpc: "2.0",
+        method: "textDocument/didChange",
+        params: {
+          textDocument: { uri, version: document.version },
+          contentChanges: [{ text }],
+        },
+      });
+    }
+    const res = await this.request("textDocument/completion", {
+      textDocument: { uri },
+      position: { line: position.line, character: position.character },
+    });
+    return res.items;
+  }
+
+  stop() {
+    if (this.proc) this.proc.kill();
+    this.proc = null;
+  }
+}
+
+/** Пакет typed1c: настройка `cliRoot`, `node_modules` проекта, рядом с плагином. */
+function findCliRoot(workspaceRoot) {
+  const cfg = vscode.workspace.getConfiguration("typedBsl");
+  const raw = cfg.get("cliRoot", "~/projects/typed1c");
+  const fromSettings = raw && raw.startsWith("~") ? path.join(os.homedir(), raw.slice(1)) : raw;
+  const candidates = [fromSettings, path.join(workspaceRoot ?? "", "node_modules", "typed1c"),
+    path.resolve(__dirname, "..", "..", "..")];
+  return candidates.find((p) => p && require("node:fs").existsSync(path.join(p, "dist", "src", "cli", "lsp.js"))) ?? null;
+}
+
+function activateCompletion(context, log) {
+  const workspaceRoot = vscode.workspace.workspaceFolders?.[0]?.uri.fsPath;
+  const cliRoot = findCliRoot(workspaceRoot);
+  if (!cliRoot) {
+    log("completion: не найден пакет typed1c (typedBsl.cliRoot)");
+    return;
+  }
+  const compat = vscode.workspace.getConfiguration("typedBsl").get("compat", true);
+  const bridge = new CompletionBridge(cliRoot, compat);
+
+  const provider = vscode.languages.registerCompletionItemProvider(
+    { language: LANGUAGE_ID },
+    {
+      async provideCompletionItems(document, position) {
+        const t0 = Date.now();
+        const items = await bridge.complete(document, position);
+        log(`completion: ${items.length} за ${Date.now() - t0} мс: ${items.map((i) => i.label).slice(0, 6).join(", ")}`);
+        return items.map((i) => {
+          const item = new vscode.CompletionItem(i.label, i.kind === 2 ? vscode.CompletionItemKind.Method : vscode.CompletionItemKind.Property);
+          item.detail = i.detail;
+          item.filterText = i.label;
+          return item;
+        });
+      },
+    },
+    ".",
+  );
+  context.subscriptions.push(provider, { dispose: () => bridge.stop() });
+}
+
+module.exports = { activateCompletion };
