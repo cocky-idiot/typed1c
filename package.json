@@ -9,7 +9,8 @@
     "tsl-decls": "./dist/src/cli/decls.js",
     "tsl-project": "./dist/src/cli/project.js",
     "tsl-lsp": "./dist/src/cli/lsp.js",
-    "tsl-queries": "./dist/src/cli/queries.js"
+    "tsl-queries": "./dist/src/cli/queries.js",
+    "tsl-debug": "./dist/src/cli/debug.js"
   },
   "main": "./dist/index.js",
   "scripts": {

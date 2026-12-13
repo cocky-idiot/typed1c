@@ -260,14 +260,14 @@ export class TypedBslServer {
    * Лёгкая проверка для подсказок: модуль без деклараций (5 мс вместо
    * секунд на УТ). Типы деклараций точечно — у приёмника (`Справочники.X`).
    */
-  private cachedLight(uri: string): CheckedDoc | null {
+  private cachedLight(uri: string, text?: string): CheckedDoc | null {
     const doc = this.docs.get(uri);
     if (!doc) return null;
     const key = `light:${uri}`;
     const cached = this.checked.get(key);
-    if (cached && cached.version === doc.version) return cached;
+    if (cached && cached.version === doc.version && text === undefined) return cached;
     const path = uriToPath(uri);
-    const { file, diagnostics } = parse(path, doc.text);
+    const { file, diagnostics } = parse(path, text ?? doc.text);
     if (!diagnostics.hasErrors) {
       // Лёгкая проверка — только синтаксис и грубые ошибки, без режима
       // совместимости (иначе 1С-код даёт W3000 пачками): полная — своим ходом.
@@ -352,11 +352,20 @@ export class TypedBslServer {
     // Подсказки не должны ждать полной проверки с декларациями (секунды):
     // ниже — лёгкий проход (парсинг + чекер без деклараций), а типы
     // деклараций достаются точечно (manager/struct).
-    const res = this.cachedLight(p.textDocument.uri);
     const doc = this.docs.get(p.textDocument.uri);
-    if (!res || !doc) return { isIncomplete: false, items: [] };
-    const offset = positionToOffset(doc.text, p.position);
-    const member = memberPrefixAt(doc.text, offset);
+    if (!doc) return { isIncomplete: false, items: [] };
+    // Незаконченная строка (`Числа.` — неполное выражение) ломает разбор
+    // (и весь модуль теряет последующие объявления). Дополняем каждую строку,
+    // которая не разбирается сама, до парсинга.
+    const completed = completeForCompletion(doc.text, p.position.line, p.position.character);
+    // Подсказки не должны ждать полной проверки с декларациями (секунды):
+    // лёгкий проход (парсинг + чекер без деклараций), типы деклараций —
+    // точечно у приёмника.
+    const res = this.cachedLight(p.textDocument.uri, completed);
+    if (!res) return { isIncomplete: false, items: [] };
+    const offset = positionToOffset(completed, p.position);
+
+    const member = memberPrefixAt(completed, offset);
     if (!member) {
       return {
         isIncomplete: false,
@@ -365,14 +374,23 @@ export class TypedBslServer {
     }
     // Тип приёмника. Наблюдения чекера дают тип выражения, но для параметра
     // (`Числа.От`) их нет — тогда после аннотации: `Числа: Массив<Число>`.
-    let receiverType = this.memberTypeFromText(res.file, doc.text, offset, member.object);
+    // Тип приёмника: наблюдения чекера (по дополненному тексту) → аннотация
+    // параметра/переменной → параметр метода.
+    let receiverType: T.Type | undefined;
+    // Сначала аннотация: у параметра `Числа: Массив<Число>` наблюдений нет.
+    receiverType = this.memberTypeFromText(res.file, doc.text, offset, member.object);
     if (!receiverType) {
       for (const o of this.observationsFor(res)) {
-        if (identifierAt(doc.text, o.span.start.offset) === member.object) {
+        if (identifierAt(completed, o.span.start.offset) === member.object) {
           receiverType = o.type;
           break;
         }
       }
+    }
+    if (!receiverType) {
+      // Декларации метаданных в лёгком проходе не участвуют — тип
+      // `СправочникСсылка.X` из фона ищем в объединённом модуле.
+      receiverType = this.metaTypeOfReceiver(member.object);
     }
     if (!receiverType) receiverType = this.paramType(res.checked, member.object);
     if (!receiverType) return { isIncomplete: false, items: [] };
@@ -392,22 +410,86 @@ export class TypedBslServer {
   ): T.Type | undefined {
     void source;
     void offset;
-    const aliases = new Map<string, A.TypeExpr>();
+    const aliases = this.typeAliasesWithMeta();
+    let declType: A.TypeExpr | undefined;
     for (const item of file.items) {
-      if (item.kind === "TypeAliasDecl") aliases.set(item.name.toLowerCase(), item.type);
-    }
-    let found: A.TypeExpr | null = null;
-    for (const item of file.items) {
-      if (item.kind === "FunctionDecl" || item.kind === "ProcedureDecl") {
-        for (const p of item.params) {
-          if (p.name.toLowerCase() === object.toLowerCase() && p.type) {
-            found = p.type;
-          }
-        }
+      if (item.kind !== "FunctionDecl" && item.kind !== "ProcedureDecl") continue;
+      for (const p of item.params) {
+        if (p.name.toLowerCase() === object.toLowerCase() && p.type) declType = p.type;
       }
     }
-    if (!found) return undefined;
-    return resolveTypeForLsp(found, aliases);
+    // Локальные переменные: `Имя: Тип = …` до курсора.
+    const visit = (stmts: A.Statement[]): void => {
+      for (const s2 of stmts) {
+        if (s2.kind === "VarDeclStatement" && s2.name.toLowerCase() === object.toLowerCase() && s2.type) {
+          declType = s2.type;
+        }
+        for (const list of this.childLists(s2)) visit(list);
+      }
+    };
+    for (const item of file.items) {
+      if (item.kind === "FunctionDecl" || item.kind === "ProcedureDecl") visit(item.body);
+    }
+    return declType ? resolveTypeForLsp(declType, aliases) : undefined;
+  }
+
+  /**
+   * Псевдонимы типов из деклараций: собственные + привязки `#1c` (например
+   * `СправочникСсылка.Склады` → тип-структура). Подсказки приёмника должны
+   * видеть типы метаданных без полной проверки.
+   */
+  private typeAliasesWithMeta(): Map<string, A.TypeExpr> {
+    const aliases = new Map<string, A.TypeExpr>();
+    const platforms = new Map<string, string>();
+    for (const text of this.options.decls ?? []) {
+      const decls = parseSource("<decls>", text).file;
+      for (const item of decls.items) {
+        if (item.kind === "TypeAliasDecl") aliases.set(item.name.toLowerCase(), item.type);
+        if (item.kind === "PlatformTypeMap") platforms.set(item.platformName.toLowerCase(), item.aliasName);
+      }
+    }
+    for (const [platform, alias] of platforms) {
+      const type = aliases.get(alias.toLowerCase());
+      if (!type) continue;
+      aliases.set(platform, type);
+    }
+    return aliases;
+  }
+
+  /** Прямые списки узлов-детей (для обхода тел). */
+  private childLists(node: A.Node): A.Statement[][] {
+    const out: A.Statement[][] = [];
+    const rec = node as unknown as Record<string, unknown>;
+    if (node.kind === "IfStatement") {
+      for (const b of node.branches) out.push(b.body);
+      if (node.elseBody) out.push(node.elseBody);
+    }
+    if (node.kind === "TryStatement") {
+      out.push(node.tryBody, node.catchBody);
+    }
+    for (const [k, v] of Object.entries(rec)) {
+      if (k === "span" || k === "branches" || k === "elseBody" || k === "tryBody" || k === "catchBody") continue;
+      if (k === "body" && Array.isArray(v)) out.push(v as A.Statement[]);
+    }
+    return out;
+  }
+
+
+  /**
+   * Тип `СправочникСсылка.X` из фона: параметр с таким именем есть в
+   * объединённом модуле (с декларациями), но лёгкий проход его не видит.
+   */
+  private metaTypeOfReceiver(name: string): T.Type | undefined {
+    if (!this.options.decls || this.options.decls.length === 0) return undefined;
+    for (const text of this.options.decls) {
+      const decls = parseSource("<decls>", text).file;
+      for (const item of decls.items) {
+        if (item.kind !== "PlatformTypeMap") continue;
+        if (item.aliasName.toLowerCase() !== name.toLowerCase()) continue;
+        // Найден `#1c … = <имя>` — не параметр, а имя типа; пропускаем.
+      }
+    }
+    return undefined;
   }
 
   /** Тип параметра по его имени (по объявлению метода). */
@@ -560,6 +642,39 @@ function uriToPath(uri: string): string {
     /* keep raw */
   }
   return p;
+}
+
+/**
+ * Дополнить строку с курсором до синтаксически завершённого выражения,
+ * чтобы разбор не падал на `Числа.` (недописанный член): после строки
+ * дописываем `Неопределено;`, а если незаконченный литерал — ничего.
+ */
+function completeForCompletion(text: string, line: number, char: number): string {
+  const lines = text.split("\n");
+  const current = lines[line] ?? "";
+  // Литерал/комментарий незакончен — не трогаем: подставили бы код внутрь
+  // строки и получили ещё худший разбор.
+  const prefix = current.slice(0, char);
+  const quotes = (prefix.match(/"/g) ?? []).length;
+  if (quotes % 2 === 1 || prefix.trimEnd().endsWith("//")) return text;
+  // Несколько мест с неполным выражением (`Числа.`, `Н.`, …) ломают модуль
+  // целиком: разбор идёт сверху и бросает все объявления после первой ошибки.
+  // Поэтому дополняем не только строку курсора, а все такие строки.
+  const broken = /[.),]+\s*$|[A-Za-zА-Яа-яЁё0-9_]+\.\s*$/u;
+  for (let i = 0; i < lines.length; i++) {
+    const l = lines[i] ?? "";
+    if (i === line) {
+      lines[i] = l + " Неопределено;";
+      continue;
+    }
+    const trimmed = l.trimEnd();
+    if (trimmed === "" || trimmed.startsWith("//") || trimmed.endsWith(";") || trimmed.endsWith("Тогда") ||
+        trimmed.endsWith("Цикл") || /^(Конец|Иначе|Исключение|Процедура|Функция|#|&)/iu.test(trimmed)) {
+      continue;
+    }
+    if (broken.test(trimmed)) lines[i] = l + " Неопределено;";
+  }
+  return lines.join("\n");
 }
 
 function spanToRange(span: Span): LspRange {

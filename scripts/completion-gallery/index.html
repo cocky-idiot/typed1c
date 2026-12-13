@@ -1,0 +1,35 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+  <meta charset="utf-8">
+  <title>tsl completion — галерея</title>
+  <style>
+    body { font: 14px/1.4 system-ui, sans-serif; margin: 24px; background: #111; color: #ddd; }
+    h1 { font-size: 18px; font-weight: 600; }
+    .case { border: 1px solid #2a2a2a; border-radius: 6px; padding: 12px 16px; margin: 12px 0; }
+    .case h2 { font-size: 14px; margin: 0 0 8px; color: #7fd; }
+    pre { background: #1b1b1b; padding: 8px 10px; border-radius: 4px; margin: 6px 0; overflow-x: auto; }
+    .ok { color: #8f8; } .bad { color: #f88; }
+    .items { color: #ccc; }
+  </style>
+</head>
+<body>
+<h1>Автодополнение tsl: галерея реальных мест</h1>
+<p>Для каждого места — что набрано, позиция и что отдаёт сервер. Обновляется
+скриптом <code>node scripts/completion-gallery.mjs &lt;file.tsl&gt;</code>.</p>
+<div id="root"></div>
+<script src="completion-gallery.data.js"></script>
+<script>
+  const root = document.getElementById("root");
+  for (const c of window.GALLERY) {
+    const div = document.createElement("div");
+    div.className = "case";
+    div.innerHTML = `<h2>${c.title}</h2>
+      <pre>${c.source.split("\n").map((l, i) => (i === c.line ? "▶ " + l : "  " + l)).join("\n")}</pre>
+      <div>позиция: ${c.line}:${c.char} ${c.items.length ? `<span class="ok">${c.items.length} шт</span>` : `<span class="bad">0</span>`}</div>
+      <div class="items">${c.items.map((i) => i.label).join(", ") || "—"}</div>`;
+    root.appendChild(div);
+  }
+</script>
+</body>
+</html>
