@@ -32,10 +32,16 @@ class TslLspClient {
     // цепляться отладчиком к серверу (см. launch.json «Attach to tsl lsp»).
     const inspectPort = (vscode.workspace.getConfiguration("typedBsl").get("lspInspect") ?? "").toString();
     const nodeArgs = inspectPort ? [`--inspect=${inspectPort}`] : [];
-    this.proc = cp.spawn("node", [...nodeArgs, this.serverPath, ...this.args], {
+    // `ELECTRON_RUN_AS_NODE=1` обязателен, если `process.execPath` — Electron
+    // (VS Code OSS): иначе он запускает окно вместо Node-скрипта и молчит.
+    const spawned = cp.spawn(process.execPath, [...nodeArgs, this.serverPath, ...this.args], {
       stdio: ["pipe", "pipe", "pipe"],
       cwd: this.cwd,
+      env: { ...process.env, ELECTRON_RUN_AS_NODE: "1" },
     });
+    this.proc = spawned;
+    log(`LSP executable: ${process.execPath}${inspectPort ? ` --inspect=${inspectPort}` : ""}`);
+    if (process.env.CDBG3) log(`LSP proc: exe=${process.execPath} execArgv=${JSON.stringify(process.execArgv)}`);
     this.proc.stdout.on("data", (chunk) => this.onData(chunk));
     this.proc.stderr.on("data", (chunk) => log(`LSP stderr: ${chunk.toString().trimEnd()}`));
     this.proc.on("error", (e) => log(`LSP не запустился: ${e.message}`));
