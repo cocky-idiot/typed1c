@@ -6,6 +6,13 @@ const cp = require("node:child_process");
 
 const LANGUAGE_ID = "tsl";
 
+/** Канал «Typed BSL» в Output — чтобы видеть, что и почему происходит. */
+let channel = null;
+function log(line) {
+  if (!channel) channel = vscode.window.createOutputChannel("Typed BSL");
+  channel.appendLine(line);
+}
+
 class TslLspClient {
   constructor(serverPath, args, cwd) {
     this.serverPath = serverPath;
@@ -18,14 +25,16 @@ class TslLspClient {
   }
 
   start() {
-    this.proc = cp.spawn(process.execPath, [this.serverPath, ...this.args], {
-      stdio: ["pipe", "pipe", "inherit"],
+    log(`LSP: ${process.execPath} ${this.serverPath} ${this.args.join(" ")}`);
+    log(`LSP cwd: ${this.cwd}`);
+    this.proc = cp.spawn("node", [this.serverPath, ...this.args], {
+      stdio: ["pipe", "pipe", "pipe"],
       cwd: this.cwd,
     });
     this.proc.stdout.on("data", (chunk) => this.onData(chunk));
-    this.proc.on("exit", (code, signal) => {
-      if (code !== 0) console.error(`typed-bsl: lsp завершился (${code ?? signal})`);
-    });
+    this.proc.stderr.on("data", (chunk) => log(`LSP stderr: ${chunk.toString().trimEnd()}`));
+    this.proc.on("error", (e) => log(`LSP не запустился: ${e.message}`));
+    this.proc.on("exit", (code, signal) => log(`LSP завершился (${code ?? signal})`));
     this.send({ jsonrpc: "2.0", id: this.nextId++, method: "initialize", params: { capabilities: {} } });
     this.send({ jsonrpc: "2.0", method: "initialized", params: {} });
     for (const [uri, text] of this.docs) {
@@ -86,7 +95,12 @@ class TslLspClient {
   }
 
   onMessage(msg) {
+    if (msg.id !== undefined) {
+      log(`LSP ответ на #${msg.id}: ${msg.error ? "ошибка " + msg.error.message : "ok"}`);
+      return;
+    }
     if (msg.method !== "textDocument/publishDiagnostics") return;
+    log(`LSP диагностика для ${msg.params.uri}: ${msg.params.diagnostics.length}`);
     const uri = vscode.Uri.parse(msg.params.uri);
     const diags = msg.params.diagnostics.map((d) => {
       const range = new vscode.Range(d.range.start.line, d.range.start.character, d.range.end.line, d.range.end.character);
@@ -95,7 +109,9 @@ class TslLspClient {
       diag.source = "typed-bsl";
       return diag;
     });
-    this.collection.set(uri, diags);
+    // Коллекция создаётся в `activateLsp`; до неё (или при перезапуске
+    // окна) сервер может прислать диагностику — тогда её некуда положить.
+    if (collection) collection.set(uri, diags);
   }
 }
 
@@ -120,12 +136,15 @@ function activateLsp(context) {
   ].filter(Boolean);
   const serverPath =
     cliRoots.map((r) => path.join(r, "dist", "src", "cli", "lsp.js")).find((p) => fs.existsSync(p)) ?? null;
+  log(`Расширение активировано. cliRoot=${cfg.get("cliRoot", "(нет)")}, папки: ${roots.join(", ") || "(нет)"}`);
   if (!serverPath) {
+    log("LSP-скрипт не найден ни в cliRoot, ни в node_modules, ни рядом с плагином");
     vscode.window.showWarningMessage(
       "Typed BSL: не найден dist/src/cli/lsp.js — задайте typedBsl.cliRoot или соберите typed1c (npm run build)",
     );
     return;
   }
+  log(`LSP-скрипт: ${serverPath}`);
   const args = [];
   const decls = cfg.get("decls", "decls.tsl");
   const declsFull = decls.startsWith("/") ? decls : path.join(roots[0] ?? ".", decls);
@@ -158,6 +177,8 @@ function activateLsp(context) {
 
 function deactivateLsp() {
   if (client) client.stop();
+  client = null;
+  collection = null;
 }
 
 module.exports = { activateLsp, deactivateLsp };
