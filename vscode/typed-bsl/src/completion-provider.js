@@ -22,6 +22,8 @@ class CompletionBridge {
     this.nextId = 1;
     this.pending = new Map();
     this.docs = new Map();
+    this.ready = Promise.resolve();
+    this.onReady = null;
   }
 
   start() {
@@ -37,8 +39,11 @@ class CompletionBridge {
       this.proc = null;
       this.docs.clear();
     });
-    this.send({ jsonrpc: "2.0", id: this.nextId++, method: "initialize", params: { capabilities: {} } });
-    this.send({ jsonrpc: "2.0", method: "initialized", params: {} });
+    const initId = this.nextId++;
+    this.send({ jsonrpc: "2.0", id: initId, method: "initialize", params: { capabilities: {} } });
+    this.ready = new Promise((resolve) => {
+      this.onReady = resolve;
+    });
   }
 
   send(msg) {
@@ -86,6 +91,15 @@ class CompletionBridge {
 
   onMessage(msg) {
     if (msg.id === undefined) return;
+    if (msg.result && msg.result.capabilities) {
+      // Ответ на initialize — можно слать didOpen/initialized/completion.
+      this.send({ jsonrpc: "2.0", method: "initialized", params: {} });
+      if (this.onReady) {
+        this.onReady();
+        this.onReady = null;
+      }
+      return;
+    }
     const resolve = this.pending.get(msg.id);
     if (!resolve) return;
     this.pending.delete(msg.id);
@@ -95,6 +109,7 @@ class CompletionBridge {
 
   async complete(document, position) {
     if (!this.proc) this.start();
+    await this.ready;
     const uri = document.uri.toString();
     const text = document.getText();
     if (!this.docs.has(uri) || !this.docs.get(uri)) {
@@ -152,6 +167,7 @@ function activateCompletion(context, log) {
     {
       async provideCompletionItems(document, position) {
         const t0 = Date.now();
+        log(`completion вызов: ${document.fileName.split("/").pop()} ${position.line}:${position.character} «${document.lineAt(position.line).text.slice(Math.max(0, position.character - 12), position.character)}»`);
         const items = await bridge.complete(document, position);
         log(`completion: ${items.length} за ${Date.now() - t0} мс: ${items.map((i) => i.label).slice(0, 6).join(", ")}`);
         return items.map((i) => {
