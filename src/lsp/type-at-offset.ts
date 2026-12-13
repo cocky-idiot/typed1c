@@ -20,7 +20,7 @@ export interface TypeAtOffset {
   span: Span;
 }
 
-interface Observation {
+export interface Observation {
   span: Span;
   type: Type;
 }
@@ -28,7 +28,8 @@ interface Observation {
 export interface QueryTypeAtOffsetOptions {
   strict: boolean;
   moduleName: string;
-  queryColumns: (text: string) => { columns: { name: string; type: ColumnType }[] };
+  /** Разбор текста запроса; без него колонки литералов не типизируются. */
+  queryColumns?: (text: string) => { columns: { name: string; type: ColumnType }[] };
 }
 
 /**

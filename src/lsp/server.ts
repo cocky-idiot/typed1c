@@ -20,6 +20,10 @@ import { inferTypeAt } from "./infer.js";
 import { queryTypeDeclarations } from "./query-types.js";
 import { collectObservations, typeAtOffset } from "./type-at-offset.js";
 import type { ColumnType } from "../tooling/query.js";
+import * as T from "../types/types.js";
+import { filterByPrefix, memberPrefixAt, membersOf, moduleNames } from "./completion.js";
+import type { CompletionItem } from "./completion.js";
+import { resolveTypeForLsp } from "./infer-types.js";
 import type { Connection, JsonRpcRequest, JsonRpcNotification, JsonRpcResponse } from "./connection.js";
 
 export interface ServerOptions {
@@ -83,6 +87,7 @@ export class TypedBslServer {
               hoverProvider: true,
               definitionProvider: true,
               codeActionProvider: true,
+              completionProvider: { triggerCharacters: ["."] },
             },
             serverInfo: { name: "typed-bsl", version: "0.1.0" },
           });
@@ -110,6 +115,9 @@ export class TypedBslServer {
           return;
         case "textDocument/hover":
           this.reply(id, this.hover(msg.params));
+          return;
+        case "textDocument/completion":
+          this.reply(id, this.completion(msg.params));
           return;
         case "textDocument/definition":
           this.reply(id, this.definition(msg.params));
@@ -167,16 +175,16 @@ export class TypedBslServer {
 
   // ===== diagnostics =====
 
-  private checkDocument(uri: string): { file: A.SourceFile; bag: DiagnosticBag; module: string } | null {
+  private checkDocument(uri: string): { file: A.SourceFile; checked: A.SourceFile; bag: DiagnosticBag; module: string } | null {
     const doc = this.docs.get(uri);
     if (!doc) return null;
     const path = uriToPath(uri);
     const { file, diagnostics } = parse(path, doc.text);
     const module = moduleNameOf(path);
+    // Декларации конфигурации (в т.ч. собранные генератором из XML) —
+    // фон: типы метаданных доступны, их диагностика не показывается.
+    let checked: A.SourceFile = file;
     if (!diagnostics.hasErrors) {
-      // Декларации конфигурации (в т.ч. собранные генератором из XML) —
-      // фон: типы метаданных доступны, их диагностика не показывается.
-      let checked = file;
       if (this.options.decls && this.options.decls.length > 0 && !isDeclsPath(path)) {
         const items: A.SourceFile["items"] = [];
         for (const text of this.options.decls) items.push(...parseSource("<decls>", text).file.items);
@@ -190,7 +198,7 @@ export class TypedBslServer {
         queryColumns: this.options.queryColumns,
       }).checkModule(checked);
     }
-    return { file, bag: diagnostics, module };
+    return { file, checked, bag: diagnostics, module };
   }
 
   /** Чекер модуля с подключённым разбором запросов (для hover и действий). */
@@ -217,6 +225,96 @@ export class TypedBslServer {
       jsonrpc: "2.0",
       method: "textDocument/publishDiagnostics",
       params: { uri, diagnostics },
+    });
+  }
+
+  // ===== completion =====
+
+  /**
+   * Подсказки при наборе: после `Имя.` — члены типа из деклараций
+   * (методы `Массив`, поля структур, результата запроса), отдельно —
+   * процедуры/функции и параметры модуля.
+   */
+  private completion(params: unknown): { isIncomplete: boolean; items: CompletionItem[] } {
+    const p = params as { textDocument: { uri: string }; position: LspPosition };
+    const res = this.checkDocument(p.textDocument.uri);
+    const doc = this.docs.get(p.textDocument.uri);
+    if (!res || !doc) return { isIncomplete: false, items: [] };
+    const offset = positionToOffset(doc.text, p.position);
+    const member = memberPrefixAt(doc.text, offset);
+    if (!member) {
+      return {
+        isIncomplete: false,
+        items: filterByPrefix(moduleNames(res.file, offset), identifierPrefixAt(doc.text, offset)),
+      };
+    }
+    // Тип приёмника. Наблюдения чекера дают тип выражения, но для параметра
+    // (`Числа.От`) их нет — тогда после аннотации: `Числа: Массив<Число>`.
+    let receiverType = this.memberTypeFromText(res.file, doc.text, offset, member.object);
+    if (!receiverType) {
+      for (const o of this.observationsFor(res)) {
+        if (identifierAt(doc.text, o.span.start.offset) === member.object) {
+          receiverType = o.type;
+          break;
+        }
+      }
+    }
+    if (!receiverType) receiverType = this.paramType(res.checked, member.object);
+    if (!receiverType) return { isIncomplete: false, items: [] };
+    return { isIncomplete: false, items: filterByPrefix(membersOf(receiverType), member.prefix) };
+  }
+
+  /**
+   * Тип приёмника по аннотации в тексте до курсора: `Числа: Массив<Число>`
+   * (параметр или локальная переменная). Наблюдения чекера для `Числа.От`
+   * не появляются — аннотация есть, выражения нет.
+   */
+  private memberTypeFromText(
+    file: A.SourceFile,
+    source: string,
+    offset: number,
+    object: string,
+  ): T.Type | undefined {
+    void source;
+    const aliases = new Map<string, A.TypeExpr>();
+    for (const item of file.items) {
+      if (item.kind === "TypeAliasDecl") aliases.set(item.name.toLowerCase(), item.type);
+    }
+    let found: A.TypeExpr | null = null;
+    for (const item of file.items) {
+      if (item.kind === "FunctionDecl" || item.kind === "ProcedureDecl") {
+        for (const p of item.params) {
+          if (p.name.toLowerCase() === object.toLowerCase() && p.type && p.nameSpan && p.nameSpan.start.offset <= offset) {
+            found = p.type;
+          }
+        }
+      }
+    }
+    if (!found) return undefined;
+    return resolveTypeForLsp(found, aliases);
+  }
+
+  /** Тип параметра по его имени (по объявлению метода). */
+  private paramType(file: A.SourceFile, name: string): T.Type | undefined {
+    for (const item of file.items) {
+      if (item.kind !== "FunctionDecl" && item.kind !== "ProcedureDecl") continue;
+      for (const p of item.params) {
+        if (p.name.toLowerCase() === name.toLowerCase() && p.type) return resolveTypeForLsp(p.type);
+      }
+    }
+    return undefined;
+  }
+
+  /** Наблюдения чекера: тип каждого выражения (`Числа` → `Массив<Число>`). */
+  private observationsFor(res: {
+    file: A.SourceFile;
+    checked: A.SourceFile;
+    module: string;
+  }): { span: Span; type: T.Type }[] {
+    return collectObservations(res.checked, {
+      strict: this.options.strict,
+      moduleName: res.module,
+      queryColumns: this.options.queryColumns,
     });
   }
 
@@ -369,6 +467,12 @@ export function positionToOffset(text: string, pos: LspPosition): number {
 }
 
 /** Identifier at/near the offset (letters/digits/underscore). */
+/** Идентификатор, который набирается перед курсором (`Чис|` → `Чис`). */
+export function identifierPrefixAt(text: string, offset: number): string {
+  const m = /[A-Za-zА-Яа-яЁё_][A-Za-zА-Яа-яЁё0-9_]*$/.exec(text.slice(0, offset));
+  return m ? m[0] : "";
+}
+
 export function identifierAt(text: string, offset: number): string | null {
   const isIdent = (c: string | undefined): boolean => c !== undefined && /[\p{L}\p{N}_]/u.test(c);
   let start = offset;
