@@ -15,6 +15,7 @@ import type * as A from "../ast/nodes.js";
 import type { Span } from "../ast/span.js";
 import { DiagnosticBag } from "../diagnostics.js";
 import { Checker } from "../checker/checker.js";
+import { parse as parseSource } from "../parser/parser.js";
 import { inferTypeAt } from "./infer.js";
 import { queryTypeDeclarations } from "./query-types.js";
 import { collectObservations, typeAtOffset } from "./type-at-offset.js";
@@ -28,6 +29,14 @@ export interface ServerOptions {
    * Если не задан, типы литералов `"ВЫБРАТЬ …"` не выводятся.
    */
   queryColumns?: (text: string) => { columns: { name: string; type: ColumnType }[] };
+  /**
+   * Тексты деклараций конфигурации (`tsl decls`; собранные генератором из
+   * XML или прочитанные из `decls.tsl`). Проверяются впереди модуля —
+   * типы метаданных (`СправочникСсылка.X`) доступны в файле.
+   */
+  decls?: string[];
+  /** Мягкие проверки для обычного 1С-кода (как `tsl check --compat`). */
+  compat?: boolean;
 }
 
 interface Document {
@@ -62,6 +71,7 @@ export class TypedBslServer {
   }
 
   private dispatch(msg: JsonRpcRequest | JsonRpcNotification): void {
+    if (process.env.LSPDBG) process.stderr.write(`LSP <- ${msg.method}\n`);
     const id = "id" in msg ? msg.id : undefined;
     const isRequest = id !== undefined;
     try {
@@ -164,11 +174,21 @@ export class TypedBslServer {
     const { file, diagnostics } = parse(path, doc.text);
     const module = moduleNameOf(path);
     if (!diagnostics.hasErrors) {
+      // Декларации конфигурации (в т.ч. собранные генератором из XML) —
+      // фон: типы метаданных доступны, их диагностика не показывается.
+      let checked = file;
+      if (this.options.decls && this.options.decls.length > 0 && !isDeclsPath(path)) {
+        const items: A.SourceFile["items"] = [];
+        for (const text of this.options.decls) items.push(...parseSource("<decls>", text).file.items);
+        checked = { kind: "SourceFile", file: path, items: [...items, ...file.items], span: file.span };
+      }
       new Checker(diagnostics, {
         strict: this.options.strict,
+        compat: this.options.compat,
+        returnCheck: "off",
         moduleName: module,
         queryColumns: this.options.queryColumns,
-      }).checkModule(file);
+      }).checkModule(checked);
     }
     return { file, bag: diagnostics, module };
   }
@@ -307,6 +327,11 @@ export class TypedBslServer {
 }
 
 /** Имя модуля для меток запросов: последний сегмент пути без расширения. */
+/** Файл сам — декларации (не модуль): его ошибки не показываем. */
+function isDeclsPath(path: string): boolean {
+  return /(^|[\\/])decls\.tsl$/i.test(path);
+}
+
 function moduleNameOf(path: string): string {
   const base = path.split(/[\\/]/).pop() ?? path;
   return base.replace(/\.[^.]+$/, "");

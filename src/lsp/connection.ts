@@ -102,6 +102,53 @@ export class StdioConnection implements Connection {
   }
 }
 
+/** Транспорт LSP поверх TCP-сокета (для `tsl serve`). */
+export class TcpConnection implements Connection {
+  private buffer = Buffer.alloc(0);
+  private handler: ((msg: IncomingMessage) => void) | null = null;
+  private closeHandler: (() => void) | null = null;
+
+  constructor(private readonly socket: import("node:net").Socket) {}
+
+  onMessage(handler: (msg: IncomingMessage) => void): void {
+    this.handler = handler;
+  }
+
+  onClose(handler: () => void): void {
+    this.closeHandler = handler;
+  }
+
+  listen(): void {
+    this.socket.on("data", (chunk) => {
+      this.buffer = Buffer.concat([this.buffer, chunk]);
+      for (;;) {
+        const head = this.buffer.indexOf("\r\n\r\n");
+        if (head < 0) return;
+        const m = /Content-Length:\s*(\d+)/i.exec(this.buffer.slice(0, head).toString("ascii"));
+        if (!m) {
+          this.buffer = this.buffer.slice(head + 4);
+          continue;
+        }
+        const len = Number(m[1]);
+        if (this.buffer.length < head + 4 + len) return;
+        const body = this.buffer.slice(head + 4, head + 4 + len).toString("utf8");
+        this.buffer = this.buffer.slice(head + 4 + len);
+        try {
+          this.handler?.(JSON.parse(body) as IncomingMessage);
+        } catch {
+          /* не JSON — пропускаем */
+        }
+      }
+    });
+    this.socket.on("close", () => this.closeHandler?.());
+  }
+
+  send(msg: JsonRpcResponse | JsonRpcNotification): void {
+    const body = JSON.stringify(msg);
+    this.socket.write(`Content-Length: ${Buffer.byteLength(body, "utf8")}\r\n\r\n${body}`);
+  }
+}
+
 /** Frame a message exactly as LSP expects (also used by tests). */
 export function frameMessage(msg: JsonRpcResponse | JsonRpcNotification): string {
   const body = JSON.stringify(msg);

@@ -44,15 +44,30 @@ export interface BuildModelOptions {
   decls: string[];
 }
 
-export function buildMetadataModel(files: string[]): MetadataModel {
+export interface MetadataModelInput {
+  /** Пути к декларациям (`tsl queries`). */
+  paths?: string[];
+  /** Тексты деклараций (`tsl lsp`, playground): файлы не читаются. */
+  texts?: string[];
+}
+
+/**
+ * Модель метаданных из путей к `.tsl`-декларациям и/или их текстов.
+ * Прежний вызов `buildMetadataModel(paths)` сохранён (только пути).
+ */
+export function buildMetadataModel(input: string[] | MetadataModelInput): MetadataModel {
+  const opts = Array.isArray(input) ? { paths: input } : input;
+  const files = [
+    ...(opts.paths ?? []).map((f) => readFileSync(f, "utf8")),
+    ...(opts.texts ?? []),
+  ];
   const byName = new Map<string, TableInfo>();
   /** Табличные части: `Справочник.X.ТЧ` → колонки. */
   const tabularSections = new Map<string, TableInfo>();
   const platformAlias = new Map<string, string>(); // платф. имя → имя типа декларации
 
-  for (const file of files) {
-    const src = readFileSync(file, "utf8");
-    const { file: ast } = parse(file, src);
+  for (const [index, src] of files.entries()) {
+    const { file: ast } = parse(`<decls ${index + 1}>`, src);
     const typeAliases = new Map<string, A.TypeExpr>();
     for (const item of ast.items) {
       if (item.kind === "TypeAliasDecl") typeAliases.set(item.name.toLowerCase(), item.type);

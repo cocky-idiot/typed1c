@@ -1,0 +1,88 @@
+{
+  "name": "typed-bsl",
+  "displayName": "Typed BSL (tsl)",
+  "description": "Типы для 1С: диагностика tsl, hover типов, сборка .tsl → .bsl в проект EDT",
+  "version": "0.1.0",
+  "publisher": "typed-bsl",
+  "engines": {
+    "vscode": "^1.85.0"
+  },
+  "categories": ["Programming Languages", "Linters"],
+  "activationEvents": [
+    "onLanguage:tsl",
+    "workspaceContains:**/tsl.json",
+    "workspaceContains:**/src/tsl"
+  ],
+  "main": "./src/extension.js",
+  "contributes": {
+    "languages": [
+      {
+        "id": "tsl",
+        "aliases": ["Typed BSL", "tsl"],
+        "extensions": [".tsl"],
+        "configuration": "./language-configuration.json"
+      }
+    ],
+    "grammars": [
+      {
+        "language": "tsl",
+        "scopeName": "source.bsl",
+        "path": "./syntaxes/tsl.tmLanguage.json"
+      }
+    ],
+    "configuration": {
+      "title": "Typed BSL",
+      "properties": {
+        "typedBsl.decls": {
+          "type": "string",
+          "default": "decls.tsl",
+          "description": "Декларации из `tsl decls` (относительно корня проекта или workspace)"
+        },
+        "typedBsl.compat": {
+          "type": "boolean",
+          "default": true,
+          "description": "Мягкие проверки (обычный 1С-код)"
+        },
+        "typedBsl.strict": {
+          "type": "boolean",
+          "default": false,
+          "description": "Строгий режим проверки"
+        },
+        "typedBsl.serve": {
+          "type": "boolean",
+          "default": true,
+          "description": "Держать фон `tsl serve` (сборка .tsl → .bsl при сохранении и подключение к живому EDT)"
+        }
+      }
+    },
+    "commands": [
+      {
+        "command": "typedbsl.build",
+        "title": "Typed BSL: собрать .tsl → .bsl"
+      },
+      {
+        "command": "typedbsl.check",
+        "title": "Typed BSL: проверить (без записи)"
+      },
+      {
+        "command": "typedbsl.adopt",
+        "title": "Typed BSL: захватить .bsl в .tsl"
+      },
+      {
+        "command": "typedbsl.restartServer",
+        "title": "Typed BSL: перезапустить LSP"
+      }
+    ],
+    "menus": {
+      "editor/title/context": [
+        {
+          "when": "resourceLangId == tsl",
+          "command": "typedbsl.build"
+        }
+      ]
+    }
+  },
+  "scripts": {
+    "package": "vsce package"
+  }
+}

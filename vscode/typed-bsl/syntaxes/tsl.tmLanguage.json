@@ -1,0 +1,63 @@
+{
+  "name": "Typed BSL",
+  "scopeName": "source.bsl",
+  "fileTypes": ["tsl"],
+  "patterns": [
+    { "include": "#comments" },
+    { "include": "#directives" },
+    { "include": "#strings" },
+    { "include": "#numbers" },
+    { "include": "#keywords" },
+    { "include": "#types" },
+    { "include": "#functions" }
+  ],
+  "repository": {
+    "comments": {
+      "patterns": [
+        { "name": "comment.line.double-slash.bsl", "match": "//.*$" }
+      ]
+    },
+    "directives": {
+      "patterns": [
+        { "name": "keyword.control.preprocessor.bsl", "match": "^\\s*#\\w+.*$" },
+        { "name": "storage.modifier.bsl", "match": "^\\s*&\\w+.*$" }
+      ]
+    },
+    "strings": {
+      "patterns": [
+        { "name": "string.quoted.double.bsl", "begin": "\"", "end": "\"", "patterns": [{ "name": "constant.character.escape.bsl", "match": "\"\"" }] },
+        { "name": "string.continuation.bsl", "match": "^\\s*\\|.*$" },
+        { "name": "constant.other.date.bsl", "match": "'[^']*'" }
+      ]
+    },
+    "numbers": {
+      "patterns": [{ "name": "constant.numeric.bsl", "match": "\\b\\d+(\\.\\d+)?\\b" }]
+    },
+    "keywords": {
+      "patterns": [
+        {
+          "name": "keyword.control.bsl",
+          "match": "(?i)\\b(Процедура|Функция|КонецПроцедуры|КонецФункции|Если|Тогда|Иначе|ИначеЕсли|КонецЕсли|Для|Каждого|Из|По|Цикл|КонецЦикла|Пока|Попытка|Исключение|КонецПопытки|Возврат|Прервать|Продолжить|Перем|Экспорт|Знач|Новый|ВызватьИсключение)\\b"
+        },
+        {
+          "name": "keyword.operator.bsl",
+          "match": "(?i)\\b(И|Или|Не|Истина|Ложь|Неопределено|Null)\\b|<>|<=|>=|=|\\+|-|\\*|/|%"
+        }
+      ]
+    },
+    "types": {
+      "patterns": [
+        {
+          "name": "entity.name.type.bsl",
+          "match": "(?i)\\b(Строка|Число|Булево|Дата|Неопределено|Массив|Соответствие|Структура|ТаблицаЗначений|Запрос|СправочникСсылка\\.\\w+|ДокументСсылка\\.\\w+|ПеречислениеСсылка\\.\\w+|Перечисления\\.\\w+)\\b"
+        },
+        { "name": "keyword.control.type.bsl", "match": "(?i)\\bТип\\b" }
+      ]
+    },
+    "functions": {
+      "patterns": [
+        { "name": "entity.name.function.bsl", "match": "(?i)(?<=\\b(?:Процедура|Функция)\\s+)\\w+" }
+      ]
+    }
+  }
+}

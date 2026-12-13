@@ -1,0 +1,157 @@
+// Клиент LSP расширения Typed BSL (VS Code native API, без
+// vscode-languageclient): запускает `tsl lsp` и рисует диагностику.
+
+const vscode = require("vscode");
+const cp = require("node:child_process");
+
+const LANGUAGE_ID = "tsl";
+
+class TslLspClient {
+  constructor(serverPath, args) {
+    this.serverPath = serverPath;
+    this.args = args;
+    this.proc = null;
+    this.buffer = Buffer.alloc(0);
+    this.nextId = 1;
+    this.docs = new Map(); // uri → text
+  }
+
+  start() {
+    this.proc = cp.spawn(process.execPath, [this.serverPath, ...this.args], {
+      stdio: ["pipe", "pipe", "inherit"],
+    });
+    this.proc.stdout.on("data", (chunk) => this.onData(chunk));
+    this.send({ jsonrpc: "2.0", id: this.nextId++, method: "initialize", params: { capabilities: {} } });
+    this.send({ jsonrpc: "2.0", method: "initialized", params: {} });
+    for (const [uri, text] of this.docs) {
+      this.send({ jsonrpc: "2.0", method: "textDocument/didOpen", params: { textDocument: { uri, languageId: LANGUAGE_ID, version: 1, text } } });
+    }
+  }
+
+  stop() {
+    if (this.proc) {
+      this.proc.kill();
+      this.proc = null;
+    }
+  }
+
+  open(uri, text) {
+    this.docs.set(uri, text);
+    if (!this.proc) return;
+    this.send({ jsonrpc: "2.0", method: "textDocument/didOpen", params: { textDocument: { uri, languageId: LANGUAGE_ID, version: 1, text } } });
+  }
+
+  change(uri, text) {
+    this.docs.set(uri, text);
+    if (!this.proc) return;
+    this.send({
+      jsonrpc: "2.0",
+      method: "textDocument/didChange",
+      params: { textDocument: { uri, version: Date.now() }, contentChanges: [{ text }] },
+    });
+  }
+
+  close(uri) {
+    this.docs.delete(uri);
+    if (!this.proc) return;
+    this.send({ jsonrpc: "2.0", method: "textDocument/didClose", params: { textDocument: { uri } } });
+  }
+
+  send(msg) {
+    const body = JSON.stringify(msg);
+    this.proc.stdin.write(`Content-Length: ${Buffer.byteLength(body)}\r\n\r\n${body}`);
+  }
+
+  onData(chunk) {
+    this.buffer = Buffer.concat([this.buffer, chunk]);
+    for (;;) {
+      const head = this.buffer.indexOf("\r\n\r\n");
+      if (head < 0) return;
+      const m = /Content-Length:\s*(\d+)/i.exec(this.buffer.slice(0, head).toString("ascii"));
+      if (!m) {
+        this.buffer = this.buffer.slice(head + 4);
+        continue;
+      }
+      const len = Number(m[1]);
+      if (this.buffer.length < head + 4 + len) return;
+      const body = this.buffer.slice(head + 4, head + 4 + len).toString("utf8");
+      this.buffer = this.buffer.slice(head + 4 + len);
+      this.onMessage(JSON.parse(body));
+    }
+  }
+
+  onMessage(msg) {
+    if (msg.method !== "textDocument/publishDiagnostics") return;
+    const uri = vscode.Uri.parse(msg.params.uri);
+    const diags = msg.params.diagnostics.map((d) => {
+      const range = new vscode.Range(d.range.start.line, d.range.start.character, d.range.end.line, d.range.end.character);
+      const diag = new vscode.Diagnostic(range, d.message, d.severity === 1 ? vscode.DiagnosticSeverity.Error : vscode.DiagnosticSeverity.Warning);
+      diag.code = d.code;
+      diag.source = "typed-bsl";
+      return diag;
+    });
+    this.collection.set(uri, diags);
+  }
+}
+
+let client = null;
+let collection = null;
+
+function activateLsp(context) {
+  collection = vscode.languages.createDiagnosticCollection("typed-bsl");
+  context.subscriptions.push(collection);
+
+  const roots = (vscode.workspace.workspaceFolders ?? []).map((f) => f.uri.fsPath);
+  const serverPath = (() => {
+    for (const root of roots) {
+      const p = `${root}/node_modules/typed1c/dist/src/cli/lsp.js`;
+      try {
+        require("node:fs").accessSync(p);
+        return p;
+      } catch {
+        /* нет в этом root */
+      }
+    }
+    const own = require("node:path").resolve(__dirname, "..", "..", "..", "dist", "src", "cli", "lsp.js");
+    return require("node:fs").existsSync(own) ? own : null;
+  })();
+  if (!serverPath) {
+    return;
+  }
+  const cfg = vscode.workspace.getConfiguration("typedBsl");
+  const args = [];
+  const decls = cfg.get("decls", "decls.tsl");
+  const firstRoot = roots[0] ?? ".";
+  const declsFull = decls.startsWith("/") ? decls : `${firstRoot}/${decls}`;
+  args.push("--decls", declsFull);
+  if (cfg.get("compat", true)) args.push("--compat");
+  if (cfg.get("strict", false)) args.push("--strict");
+
+  client = new TslLspClient(serverPath, args);
+  client.start();
+
+  context.subscriptions.push(
+    vscode.workspace.onDidOpenTextDocument((doc) => {
+      if (doc.languageId === LANGUAGE_ID) client.open(doc.uri.toString(), doc.getText());
+    }),
+    vscode.workspace.onDidChangeTextDocument((e) => {
+      if (e.document.languageId === LANGUAGE_ID) client.change(e.document.uri.toString(), e.document.getText());
+    }),
+    vscode.workspace.onDidCloseTextDocument((doc) => {
+      if (doc.languageId === LANGUAGE_ID) {
+        client.close(doc.uri.toString());
+        collection.delete(doc.uri);
+      }
+    }),
+    { dispose: () => client && client.stop() },
+  );
+  for (const doc of vscode.workspace.textDocuments) {
+    if (doc.languageId === LANGUAGE_ID) client.open(doc.uri.toString(), doc.getText());
+  }
+}
+
+function deactivateLsp() {
+  if (client) client.stop();
+}
+
+module.exports = { activateLsp, deactivateLsp };

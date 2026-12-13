@@ -1265,6 +1265,16 @@ export class Checker {
         return;
       }
       case "CallStatement":
+        // `Запрос.УстановитьТекст("ВЫБРАТЬ …")` — колонки по литералу.
+        if (stmt.call.kind === "CallExpression" && stmt.call.callee.kind === "PropertyAccessExpression") {
+          const method = stmt.call.callee.property.toLowerCase();
+          if (method === "установитьтекст" || method === "установитьпараметр") {
+            const arg = stmt.call.args[0];
+            if (arg && arg.kind === "StringLiteral" && QUERY_LITERAL_RE.test(arg.value)) {
+              this.noteQueryText(arg.value);
+            }
+          }
+        }
         this.checkExpr(stmt.call);
         return;
     }
@@ -1594,6 +1604,22 @@ export class Checker {
     const cols = queryColumnsToStruct(columns);
     if (!cols) return;
     this.queryTextVars.set(`$${text.value}`, cols);
+  }
+
+  /**
+   * Текст запроса по литералу (аргумент `УстановитьТекст`): колонки —
+   * для цепочек `Запрос.Выполнить().Выбрать().Поле` и hover.
+   */
+  private noteQueryText(text: string): void {
+    if (this.queryTextVars.has(`$${text}`)) return;
+    let columns: ResultColumn[] = [];
+    try {
+      columns = this.options.queryColumns?.(text).columns ?? [];
+    } catch {
+      return;
+    }
+    const cols = queryColumnsToStruct(columns);
+    if (cols) this.queryTextVars.set(`$${text}`, cols);
   }
 
   private rememberQuery(text: string, queryVar: string, span: Span): void {
