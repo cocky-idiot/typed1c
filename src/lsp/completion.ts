@@ -54,6 +54,16 @@ export function membersOf(type: T.Type): CompletionItem[] {
   return out;
 }
 
+/**
+ * Идентификатор, который набирается перед курсором: `Чис|` → `Чис`.
+ * Для имён верхнего уровня (без точки) — по нему фильтруются переменные и
+ * функции модуля.
+ */
+export function wordPrefixAt(source: string, offset: number): string {
+  const m = /([A-Za-zА-Яа-яЁё_][A-Za-zА-Яа-яЁё0-9_]*)$/.exec(source.slice(0, offset));
+  return m ? m[1]! : "";
+}
+
 /** Имена, объявленные в модуле: процедуры/функции, параметры и локальные. */
 export function moduleNames(file: A.SourceFile, at: number): CompletionItem[] {
   const out: CompletionItem[] = [];

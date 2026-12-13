@@ -21,7 +21,7 @@ import { queryTypeDeclarations } from "./query-types.js";
 import { collectObservations, typeAtOffset } from "./type-at-offset.js";
 import type { ColumnType } from "../tooling/query.js";
 import * as T from "../types/types.js";
-import { filterByPrefix, memberPrefixAt, membersOf, moduleNames } from "./completion.js";
+import { filterByPrefix, memberPrefixAt, membersOf, moduleNames, wordPrefixAt } from "./completion.js";
 import type { CompletionItem } from "./completion.js";
 import { resolveTypeForLsp } from "./infer-types.js";
 import type { Connection, JsonRpcRequest, JsonRpcNotification, JsonRpcResponse } from "./connection.js";
@@ -367,9 +367,13 @@ export class TypedBslServer {
 
     const member = memberPrefixAt(completed, offset);
     if (!member) {
+      // `Чис|` — набирается имя переменной/функции: подсказываем локальные
+      // переменные и функции модуля, а также типы (если набирается имя типа).
+      const word = wordPrefixAt(completed, offset);
+      const names = moduleNames(res.file, offset);
       return {
         isIncomplete: false,
-        items: filterByPrefix(moduleNames(res.file, offset), identifierPrefixAt(doc.text, offset)),
+        items: filterByPrefix(names, word),
       };
     }
     // Тип приёмника. Наблюдения чекера дают тип выражения, но для параметра
