@@ -12,7 +12,7 @@ import * as T from "../types/types.js";
  * (`СправочникСсылка.X` → `XСсылка`) и подпись типа 1С. Имя объекта —
  * из `#1c` (в исходном написании), а не из lower-case ключа.
  */
-export function metadataAliases(decls: readonly string[]): Map<string, A.TypeExpr> {
+export function metadataAliases(decls: readonly string[], files?: readonly A.SourceFile[]): Map<string, A.TypeExpr> {
   const aliases = new Map<string, A.TypeExpr>();
   const platforms = new Map<string, string>();
   const displayName = new Map<string, string>();
@@ -24,13 +24,17 @@ export function metadataAliases(decls: readonly string[]): Map<string, A.TypeExp
     бизнеспроцессссылка: "БизнесПроцессСсылка",
     задачассылка: "ЗадачаСсылка",
   };
-  for (const text of decls) {
-    let file: A.SourceFile;
-    try {
-      file = parseSource("<decls>", text).file;
-    } catch {
-      continue;
+  const sources: A.SourceFile[] = files ? [...files] : [];
+  if (!files) {
+    for (const text of decls) {
+      try {
+        sources.push(parseSource("<decls>", text).file);
+      } catch {
+        // битые декларации — пропускаем
+      }
     }
+  }
+  for (const file of sources) {
     for (const item of file.items) {
       if (item.kind === "TypeAliasDecl") aliases.set(item.name.toLowerCase(), item.type);
       if (item.kind === "PlatformTypeMap") {

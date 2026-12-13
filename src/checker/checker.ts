@@ -1880,6 +1880,7 @@ export class Checker {
 
   private checkExpr(e: A.Expr): T.Type {
     const observed = this.checkExprCore(e);
+
     // Поле выборки уже записано своим диапазоном — не перекрываем его
     // типом всего выражения (`Выборка.Артикул`).
     if (this.suppressTop === e) this.suppressTop = null;

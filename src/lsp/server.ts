@@ -112,10 +112,26 @@ export class TypedBslServer {
   private readonly checked = new Map<string, CheckedDoc>();
   /** Псевдонимы деклараций (дорогие: 4 тыс. привязок) — строятся один раз. */
   private aliasesCache: Map<string, A.TypeExpr> | null = null;
+  /** Текст, для которого посчитан `light:`-кэш (текст запроса может меняться). */
+  private lightText = "";
+  /** Очередь фоновых проверок (по одному документу, без накопления). */
+  private backgroundJob: Promise<void> = Promise.resolve();
   /** Ключ кеша псевдонимов (тексты деклараций; не зависят от файла). */
   private aliasesCacheKey = "";
   /** Исходное написание имён объектов из `#1c`-привязок (для подписей). */
   private readonly platformNames = new Map<string, string>();
+  /** Разобранные декларации (дорогой разбор ~2 с: 12 тыс. объявлений). */
+  private declsFiles: A.SourceFile[] | null = null;
+  /**
+   * Наблюдения чекера на документ (совмещённый модуль с декларациями —
+   * ~8 с). Считаются один раз на версию; подсказки и hover их не ждут, если
+   * есть быстрый путь, но второе нажатие уже отвечает мгновенно.
+   */
+  private readonly observationsCache = new Map<string, { version: number; list: { span: Span; type: T.Type }[] }>();
+  /** Наблюдения лёгкого прохода (без деклараций) по версии документа. */
+  private readonly lightObsCache = new Map<string, { version: number; list: { span: Span; type: T.Type }[] }>();
+  /** Фоновые пересчёты наблюдений: "uri@версия" — уже считается. */
+  private readonly backgroundObs = new Set<string>();
 
   constructor(
     private readonly conn: Connection,
@@ -123,6 +139,9 @@ export class TypedBslServer {
   ) {}
 
   listen(): void {
+    // Декларации разбираем на старте, в фоне: первое нажатие уже получит
+    // готовые типы (разбор ~2 с, он не блокирует `initialize`).
+    setTimeout(() => this.typeAliasesWithMeta(), 0);
     this.conn.onMessage((msg) => this.dispatch(msg));
     this.conn.onClose(() => {
       this.closed = true;
@@ -253,15 +272,39 @@ export class TypedBslServer {
    * лёгкая диагностика уже отправлена, полная — в следующем цикле.
    */
   private publishFull(uri: string): void {
-    (async () => {
-      await new Promise<void>((r) => setImmediate(r));
-      const full = this.checkDocument(uri, false);
-      if (!full) return;
-      this.checked.set(uri, full);
-      this.publishDiagnosticsFrom(full);
-    })().catch(() => {
-      /* проверка не удалась — лёгкая диагностика уже отправлена */
+    // Одна фоновая задача на документ: новое изменение отменяет предыдущую
+    // (иначе проверки копятся в очереди и подсказки ждут их).
+    const version = this.docs.get(uri)?.version;
+    this.backgroundJob = this.backgroundJob
+      .then(() =>
+        new Promise<void>((r) => setImmediate(r)).then(() => {
+          if (this.docs.get(uri)?.version !== version) return;
+          const full = this.checkDocument(uri, false);
+          if (!full) return;
+          this.checked.set(uri, full);
+          this.publishDiagnosticsFrom(full);
+          // Наблюдения для подсказок/hover — тоже здесь: один проход вместо
+          // повторного разбора с декларациями на каждое нажатие.
+          this.computeObservations(uri, full);
+        }),
+      )
+      .catch(() => {
+        /* проверка не удалась — лёгкая диагностика уже отправлена */
+      });
+  }
+
+  /** Вычислить наблюдения текущей версии (для подсказок и hover). */
+  private computeObservations(uri: string, res: CheckedDoc): void {
+    if (!this.options.decls || this.options.decls.length === 0) return;
+    const doc = this.docs.get(uri);
+    if (!doc || doc.version !== res.version) return;
+    const list = collectObservations(res.checked, {
+      strict: this.options.strict,
+      compat: this.options.compat,
+      moduleName: res.module,
+      queryColumns: this.options.queryColumns,
     });
+    this.observationsCache.set(uri, { version: res.version, list });
   }
 
   private checkDocument(uri: string, _bump: boolean): CheckedDoc | null {
@@ -294,14 +337,18 @@ export class TypedBslServer {
    * Лёгкая проверка для подсказок: модуль без деклараций (5 мс вместо
    * секунд на УТ). Типы деклараций точечно — у приёмника (`Справочники.X`).
    */
-  private cachedLight(uri: string, text?: string): CheckedDoc | null {
+  private cachedLight(uri: string, text?: string, trace?: (step: string, ms: number) => void): CheckedDoc | null {
     const doc = this.docs.get(uri);
     if (!doc) return null;
     const key = `light:${uri}`;
+    const source = text ?? doc.text;
     const cached = this.checked.get(key);
-    if (cached && cached.version === doc.version && text === undefined) return cached;
+    if (cached && cached.version === doc.version && this.lightText === source) return cached;
     const path = uriToPath(uri);
-    const { file, diagnostics } = parse(path, text ?? doc.text);
+    const t0 = performance.now();
+    const { file, diagnostics } = parse(path, source);
+    trace?.("parse", performance.now() - t0);
+    const t1 = performance.now();
     if (!diagnostics.hasErrors) {
       // Лёгкая проверка — только синтаксис и грубые ошибки, без режима
       // совместимости (иначе 1С-код даёт W3000 пачками): полная — своим ходом.
@@ -311,6 +358,7 @@ export class TypedBslServer {
         moduleName: moduleNameOf(path),
       }).checkModule(file);
     }
+    trace?.("check", performance.now() - t1);
     const fresh: CheckedDoc = {
       version: doc.version,
       uri,
@@ -320,6 +368,7 @@ export class TypedBslServer {
       module: moduleNameOf(path),
     };
     this.checked.set(key, fresh);
+    this.lightText = source;
     return fresh;
   }
 
@@ -411,47 +460,50 @@ export class TypedBslServer {
         items: [...filterByPrefix(globalNames(word), word), ...filterByPrefix(names, word)],
       };
     }
-    // Тип приёмника. Наблюдения чекера дают тип выражения, но для параметра
-    // (`Числа.От`) их нет — тогда после аннотации: `Числа: Массив<Число>`.
-    // Тип приёмника: наблюдения чекера (по дополненному тексту) → аннотация
-    // параметра/переменной → параметр метода.
+    // Тип приёмника — из текста (дёшево, без проверки всего модуля):
+    // 1) аннотация параметра/переменной (`Числа: Массив<Число>`);
+    // 2) `Склад = Менеджер.X.Метод(…)` или `Склад = Функция(…)`;
+    // 3) путь менеджера прямо у курсора (`Справочники.Склады.`);
+    // 4) наблюдения чекера, если уже готовы (кэш версии); иначе — в фоне.
     let receiverType: T.Type | undefined;
-    // Сначала аннотация: у параметра `Числа: Массив<Число>` наблюдений нет.
     receiverType = this.memberTypeFromText(res.file, doc.text, offset, member.object);
     if (!receiverType) {
-      for (const o of this.observationsFor(res)) {
-        if (identifierAt(completed, o.span.start.offset) === member.object) {
-          receiverType = o.type;
-          break;
-        }
+      const refKey = managerRefKeyOf(member.object, completed, offset);
+      if (refKey) receiverType = this.metaTypeByPlatformKey(refKey) ?? undefined;
+    }
+    if (!receiverType || receiverType.kind === "Any" || receiverType.kind === "Unknown") {
+      const byPath = managerPathItems(completed, p.position.line, p.position.character, this.options.decls ?? []);
+      if (byPath) return { isIncomplete: false, items: filterByPrefix(byPath, member.prefix) };
+    }
+    if (!receiverType || receiverType.kind === "Any" || receiverType.kind === "Unknown") {
+      const observed = this.cachedObservation(doc.uri, completed, offset, member.object);
+      if (observed && observed.kind !== "Any" && observed.kind !== "Unknown") receiverType = observed;
+    }
+    if (!receiverType || receiverType.kind === "Any" || receiverType.kind === "Unknown") {
+      // Лёгкий проход по самому тексту: `Строка` в `Для Каждого … Из` и
+      // прочие локальные переменные, которые дёшево выводит чекер.
+      const lightObs = this.lightObservations(res);
+      for (const o of lightObs) {
+        if (identifierAt(completed, o.span.start.offset) !== member.object) continue;
+        if (o.type.kind === "Any" || o.type.kind === "Unknown") continue;
+        if (!receiverType || receiverType.kind === "Any" || receiverType.kind === "Unknown") receiverType = o.type;
       }
     }
-    if (!receiverType) {
-      // Декларации метаданных в лёгком проходе не участвуют — тип
-      // `СправочникСсылка.X` из фона ищем в объединённом модуле.
-      receiverType = this.metaTypeOfReceiver(member.object);
+    if (!receiverType || receiverType.kind === "Any") {
+      // Готовых наблюдений нет — считаем в фоне: следующее нажатие ответит
+      // мгновенно, а это не ждёт.
+      this.warmObservations(doc.uri, doc.version, completed);
     }
-    if (!receiverType) receiverType = this.paramType(res.checked, member.object);
+    if (!receiverType) return { isIncomplete: false, items: [] };
     // Ссылка на объект (`СправочникСсылка.X`): дисплейное имя уже есть, но
     // состав реквизитов — в декларациях; для подсказок пустой не годится.
-    if (receiverType && receiverType.kind === "Struct" && receiverType.meta && receiverType.fields.size === 0) {
+    if (receiverType.kind === "Struct" && receiverType.meta && receiverType.fields.size === 0) {
       const ref = referenceMembers(receiverType.meta.toLowerCase(), this.options.decls ?? []);
       if (ref) {
         const fields = new Map<string, T.StructField>();
         for (const [name, type] of ref) fields.set(name.toLowerCase(), { name, key: name.toLowerCase(), type, optional: false });
         receiverType = { kind: "Struct", fields, meta: receiverType.meta, alias: receiverType.alias };
       }
-    }
-    // Обособленное `Склад.` в 1С — вызов процедуры, а не выражение: в
-    // подсказках он ведёт на тип `СправочникСсылка.X`, когда известен по
-    // `Склад = Справочники.X.НайтиПоНаименованию(…)` до курсора.
-    if (receiverType && (receiverType.kind === "Any" || receiverType.kind === "Unknown")) {
-      const byPath = managerPathItems(completed, p.position.line, p.position.character, this.options.decls ?? []);
-      if (byPath) return { isIncomplete: false, items: filterByPrefix(byPath, member.prefix) };
-      const key = managerRefKeyOf(member.object, completed, offset);
-      const ref = key ? this.metaTypeByPlatformKey(key) : null;
-      if (ref) return { isIncomplete: false, items: filterByPrefix(membersOf(ref), member.prefix) };
-      if (!receiverType) return { isIncomplete: false, items: [] };
     }
     if (!receiverType) return { isIncomplete: false, items: [] };
     return { isIncomplete: false, items: filterByPrefix(membersOf(receiverType ?? T.ANY), member.prefix) };
@@ -498,19 +550,31 @@ export class TypedBslServer {
    * `СправочникСсылка.Склады` → тип-структура). Подсказки приёмника должны
    * видеть типы метаданных без полной проверки.
    */
-  private typeAliasesWithMeta(): Map<string, A.TypeExpr> {
-    const key = (this.options.decls ?? []).join("\u0000");
-    if (this.aliasesCache && this.aliasesCacheKey === key) return this.aliasesCache;
-    this.aliasesCacheKey = key;
-    const aliases = metadataAliases(this.options.decls ?? []);
-    // Исходное написание объектов — для подписей hover.
-    for (const decls of this.options.decls ?? []) {
-      for (const item of parseSource("<decls>", decls).file.items) {
-        if (item.kind !== "PlatformTypeMap") continue;
-        const dot = item.platformName.indexOf(".");
-        if (dot > 0) this.platformNames.set(item.platformName.toLowerCase(), item.platformName.slice(dot + 1));
+  /** Декларации, разобранные один раз на процесс. */
+  private decls(): A.SourceFile[] {
+    if (!this.declsFiles) {
+      this.declsFiles = [];
+      for (const text of this.options.decls ?? []) {
+        const file = parseSource("<decls>", text).file;
+        this.declsFiles.push(file);
+        // Исходное написание объектов (`Склады`) для подписей типов.
+        for (const item of file.items) {
+          if (item.kind !== "PlatformTypeMap") continue;
+          const dot = item.platformName.indexOf(".");
+          if (dot > 0) this.platformNames.set(item.platformName.toLowerCase(), item.platformName.slice(dot + 1));
+        }
       }
     }
+    return this.declsFiles;
+  }
+
+  private typeAliasesWithMeta(): Map<string, A.TypeExpr> {
+    // Ключ — сами декларации (они не меняются); строим один раз, а не каждое
+    // нажатие: склейка 46 тыс. строк в ключ сама по себе стоит секунды.
+    const key = String(this.options.decls?.length ?? 0);
+    if (this.aliasesCache && this.aliasesCacheKey === key) return this.aliasesCache;
+    this.aliasesCacheKey = key;
+    const aliases = metadataAliases(this.options.decls ?? [], this.decls());
     this.aliasesCache = aliases;
     return aliases;
   }
@@ -563,6 +627,63 @@ export class TypedBslServer {
   }
 
   /** Наблюдения чекера: тип каждого выражения (`Числа` → `Массив<Число>`). */
+  /** Наблюдения лёгкого прохода (без деклараций), кешируются по версии. */
+  private lightObservations(res: CheckedDoc): { span: Span; type: T.Type }[] {
+    const key = `lightObs:${res.uri}`;
+    const cached = this.lightObsCache.get(key);
+    if (cached && cached.version === res.version) return cached.list;
+    const list = collectObservations(res.checked, {
+      strict: this.options.strict,
+      moduleName: res.module,
+    });
+    this.lightObsCache.set(key, { version: res.version, list });
+    return list;
+  }
+
+  /**
+   * Наблюдения чекера по документу (совмещённый с декларациями модуль).
+   * Берутся только из кеша: сами не считаются — это ~8 с на УТ.
+   */
+  private cachedObservation(
+    uri: string,
+    text: string,
+    offset: number,
+    name: string,
+  ): T.Type | null {
+    const entry = this.observationsCache.get(uri);
+    if (!entry) return null;
+    return observationOf(entry.list, text, offset, name);
+  }
+
+  /** Посчитать наблюдения в фоне (один раз на версию документа). */
+  private warmObservations(uri: string, version: number, text: string): void {
+    if (!this.options.decls || this.options.decls.length === 0) return;
+    const done = this.observationsCache.get(uri);
+    if (done && done.version === version) return;
+    const key = `${uri}@${version}`;
+    if (this.backgroundObs.has(key)) return;
+    this.backgroundObs.add(key);
+    setTimeout(() => {
+      try {
+        const doc = this.docs.get(uri);
+        if (!doc || doc.version !== version) return;
+        const light = this.cachedLight(uri, text);
+        if (!light) return;
+        const merged = this.mergedFileWithDecls(text, light);
+        if (!merged) return;
+        const list = collectObservations(merged, {
+          strict: this.options.strict,
+          compat: this.options.compat,
+          moduleName: light.module,
+          queryColumns: this.options.queryColumns,
+        });
+        this.observationsCache.set(uri, { version, list });
+      } finally {
+        this.backgroundObs.delete(key);
+      }
+    }, 0);
+  }
+
   private observationsFor(res: {
     file: A.SourceFile;
     checked: A.SourceFile;
@@ -581,22 +702,26 @@ export class TypedBslServer {
     const p = params as { textDocument: { uri: string }; position: LspPosition };
     const doc = this.docs.get(p.textDocument.uri);
     if (!doc) return null;
-    // Как и подсказки: не ждём полной проверки; недописанные строки
-    // дополняем, чтобы разбор не терял объявления.
-    const completed = completeForCompletion(doc.text, p.position.line, p.position.character);
-    const res = this.cachedLight(p.textDocument.uri, completed);
+    // Наведение — по исходному тексту документа (без дополнения строки:
+    // иначе позиция съезжает и имя определяется не то).
+    const res = this.cachedLight(p.textDocument.uri);
     if (!res) return null;
-    const offset = positionToOffset(completed, p.position);
+    const text = doc.text;
+    const offset = positionToOffset(text, p.position);
 
     // 1) Тип, который вывел чекер (с декларациями — в фоне): для
     // `Склад = ПроверитьСклад(…)` это `СправочникСсылка.Склады`.
-    const info = this.typeAt(completed, offset, res);
+    const info = this.typeAt(text, offset, res);
     if (info) {
       return {
         contents: { kind: "markdown", value: `**${info.text}**: \`${info.type}\`` },
         range: spanToRange(info.span),
       };
     }
+
+    // 1б) Кеш наблюдений версии не готов — прогреваем сейчас (с этой версии
+    // документа), чтобы второе наведение было мгновенным.
+    this.warmObservations(doc.uri, doc.version, doc.text);
 
     // 2) По имени: аннотация параметра/переменной, функция модуля.
     const legacy = inferTypeAt(res.file, offset);
@@ -609,9 +734,9 @@ export class TypedBslServer {
 
     // 3) По подсказкам: переменная, принимающая возврат менеджера или
     // функции, — тип ссылки (см. `managerPathItems`).
-    const name = identifierAt(completed, offset);
+    const name = identifierAt(text, offset);
     if (name) {
-      const type = this.receiverTypeForHover(name, completed, offset, res);
+      const type = this.receiverTypeForHover(name, text, offset, res);
       if (type) {
         return { contents: { kind: "markdown", value: `**${name}**: \`${T.typeToString(type)}\`` } };
       }
@@ -628,37 +753,67 @@ export class TypedBslServer {
     offset: number,
     res: CheckedDoc,
   ): { text: string; type: string; span: Span } | null {
-    const observations = collectObservations(res.checked, {
+    // 1) Готовые наблюдения (кеш версии) и лёгкий проход — дёшево.
+    const observations = this.cachedObservationAll(res.uri, text);
+    // 2) Нет кеша — только лёгкий модуль, без деклараций: быстро, но без
+    //    типов конфигурации (они появятся на втором наведении).
+    const light = collectObservations(res.checked, {
       strict: this.options.strict,
       compat: this.options.compat,
       moduleName: res.module,
       queryColumns: this.options.queryColumns,
     });
-    // Наблюдения объединённого модуля (декларации впереди, как при проверке):
-    // так `Склад` и его поле получают тип конфигурации.
-    const merged = this.mergedFileWithDecls(text, res);
-    if (merged) {
-      for (const o of collectObservations(merged, {
-        strict: this.options.strict,
-        compat: this.options.compat,
-        moduleName: res.module,
-        queryColumns: this.options.queryColumns,
-      })) {
-        if (o.span.start.offset < text.length) observations.push(o);
-      }
+    observations.push(...light);
+
+    // Тип из текста (менеджер/функция/параметр) — на уровне имени и приоритетно.
+    const name0 = identifierAt(text, offset);
+    const fromText = name0 ? this.typeFromText(name0, text, offset) : null;
+    if (fromText) {
+      return {
+        text: name0!,
+        type: T.typeToString(this.withMetaDisplayType(fromText)),
+        span: identifierOffsetRange(text, offset) ?? { file: "", start: { line: 1, column: 1, offset }, end: { line: 1, column: 1, offset } },
+      };
     }
     let best: { span: Span; type: T.Type } | null = null;
     for (const o of observations) {
       if (offset < o.span.start.offset || offset > o.span.end.offset) continue;
       if (o.type.kind === "Any" || o.type.kind === "Unknown") continue;
+      // `Неопределено`/`Null` на самой строке — не тип переменной: наблюдение
+      // на `Сообщить(Склад.Наименование)` целиком её перекрывает.
+      // `Неопределено`/`Null` наблюдения на весь вызов — это результат
+      // вызова (`Сообщить(…)`), а не тип имени под курсором: пропускаем,
+      // чтобы не перекрывать наблюдение самого имени.
+      const obsText = text.slice(o.span.start.offset, o.span.end.offset);
+      if ((o.type.kind === "Undefined" || o.type.kind === "Null") && /[()]/.test(obsText)) continue;
       const size = o.span.end.offset - o.span.start.offset;
       if (!best || size < best.span.end.offset - best.span.start.offset) best = o;
     }
-    if (!best) return null;
+    if (!best) {
+      // Нет данных — считаем в фоне, а пока тип из текста (менеджер/функция).
+      // Для члена (`Склад.Наименование`) — член типа приёмника.
+      const memberHint = this.memberTypeFromTextAt(text, offset);
+      if (memberHint) {
+        return {
+          text: identifierAt(text, offset)!,
+          type: T.typeToString(this.withMetaDisplayType(memberHint)),
+          span: identifierOffsetRange(text, offset)!,
+        };
+      }
+      this.warmObservations(res.uri, res.version, text);
+      const nm = identifierAt(text, offset);
+      const fallback = nm ? this.typeFromText(nm, text, offset) : null;
+      if (fallback) {
+        return {
+          text: identifierAt(text, offset)!,
+          type: T.typeToString(this.withMetaDisplayType(fallback)),
+          span: identifierOffsetRange(text, offset) ?? { file: "", start: { line: 1, column: 1, offset }, end: { line: 1, column: 1, offset } },
+        };
+      }
+      return null;
+    }
     const identifier = identifierAt(text, offset);
     const word = identifier ? identifierOffsetRange(text, offset) : null;
-    // Подпись типа метаданных: объект — в исходном написании из привязки,
-    // префикс — в написании 1С.
     const type = best.type.kind === "Struct" && best.type.meta ? this.withMetaDisplay(best.type) : best.type;
     return {
       text: identifier ?? text.slice(best.span.start.offset, best.span.end.offset),
@@ -667,21 +822,19 @@ export class TypedBslServer {
     };
   }
 
+  /** Все наблюдения из кеша (плюс — ничего: без перепроверки модуля). */
+  private cachedObservationAll(uri: string, text: string): { span: Span; type: T.Type }[] {
+    const entry = this.observationsCache.get(uri);
+    if (!entry) return [];
+    return entry.list.filter((o) => o.span.start.offset < text.length);
+  }
+
   /** Текущий модуль с декларациями (типы модуля — первыми). */
   private mergedFileWithDecls(text: string, res: CheckedDoc): A.SourceFile | null {
     if (!this.options.decls || this.options.decls.length === 0) return null;
     const items: A.SourceFile["items"] = [];
     items.push(...res.file.items.filter((i) => i.kind === "TypeAliasDecl" || i.kind === "PlatformTypeMap"));
-    for (const declText of this.options.decls) {
-      const declFile = parseSource("<decls>", declText).file;
-      // Исходное написание объектов (`Склады`) для подписей типов.
-      for (const item of declFile.items) {
-        if (item.kind !== "PlatformTypeMap") continue;
-        const dot = item.platformName.indexOf(".");
-        if (dot > 0) this.platformNames.set(item.platformName.toLowerCase(), item.platformName.slice(dot + 1));
-      }
-      items.push(...declFile.items);
-    }
+    for (const declFile of this.decls()) items.push(...declFile.items);
     items.push(...res.file.items.filter((i) => i.kind !== "TypeAliasDecl" && i.kind !== "PlatformTypeMap"));
     return { kind: "SourceFile", file: res.file.file, items, span: res.file.span };
   }
@@ -689,8 +842,8 @@ export class TypedBslServer {
   /** Тип по привязке `#1c <ключ>` из деклараций (`СправочникСсылка.Склады`). */
   private metaTypeByPlatformKey(key: string): T.Type | null {
     const aliases = this.typeAliasesWithMeta();
-    for (const decls of this.options.decls ?? []) {
-      for (const item of parseSource("<decls>", decls).file.items) {
+    for (const declFile of this.decls()) {
+      for (const item of declFile.items) {
         if (item.kind !== "PlatformTypeMap") continue;
         if (item.platformName.toLowerCase() !== key.toLowerCase()) continue;
         const body = aliases.get(item.aliasName.toLowerCase());
@@ -698,6 +851,86 @@ export class TypedBslServer {
       }
     }
     return null;
+  }
+
+  /**
+   * Тип переменной/параметра по тексту: аннотация, а затем путь менеджера
+   * в присваивании (`Склад = Справочники.X.Метод(…)` / `Склад = Функция(…)`)
+   * или привязка `#1c` по имени (`Н: СправочникСсылка.Склады`).
+   */
+  private typeFromText(name: string, text: string, offset: number): T.Type | null {
+    const fromDecl = this.memberTypeFromTextText(text, offset, name);
+    if (fromDecl && fromDecl.kind !== "Any") return fromDecl;
+    // `Склад = Функция(…)` — возврат функции: её заголовок (`): Тип`) или
+    // тело функции в этом же файле.
+    const call = assignedCallOf(name, text);
+    if (call && !call.includes(".")) {
+      const annotated = functionReturnAnnotation(text, call);
+      if (annotated) {
+        const type = this.textTypeExpr(annotated);
+        return type ? resolveTypeForLsp(type, this.typeAliasesWithMeta()) : null;
+      }
+    }
+    const key = managerRefKeyOf(name, text, offset);
+    if (key) {
+      const ref = this.metaTypeByPlatformKey(key);
+      if (ref) return ref;
+    }
+    return null;
+  }
+
+  /**
+   * Тип члена (`Наименование` в `Склад.Наименование`): по тексту —
+   * тип приёмника × реквизит. `null` — если не член или тип не найден.
+   */
+  private memberTypeFromTextAt(text: string, offset: number): T.Type | null {
+    const name = identifierAt(text, offset);
+    if (!name) return null;
+    const before = text.slice(0, offset);
+    const dot = before.lastIndexOf(".");
+    if (dot < 0) return null;
+    if (!/[A-Za-zА-Яа-яЁё0-9_]/u.test(before[dot - 1] ?? "")) return null;
+    let start = dot;
+    while (start > 0 && /[A-Za-zА-Яа-яЁё0-9_]/u.test(before[start - 1]!)) start--;
+    const receiver = before.slice(start, dot);
+    if (!receiver) return null;
+    const receiverType = this.typeFromText(receiver, text, offset);
+    if (!receiverType || receiverType.kind !== "Struct") return null;
+    const field = receiverType.fields.get(name.toLowerCase());
+    return field ? (field.optional ? T.union([field.type, T.UNDEFINED]) : field.type) : null;
+  }
+
+  /** Аннотация имени в тексте (`П: СправочникСсылка.X`, `Х: Т = …`). */
+  private memberTypeFromTextText(text: string, offset: number, name: string): T.Type | null {
+    const before = text.slice(0, offset);
+    const esc = name.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+    // Аннотация без `(`: параметр/переменная, а не возврат функции
+    // (`Функция Ф(Имя: Строка)` не должен сделать `Имя` строкой-типом).
+    const ann = new RegExp(`(?:^|[\\n;])\\s*${esc}\\s*:\\s*([A-Za-zА-Яа-яЁё_][A-Za-zА-Яа-яЁё0-9_.]*(?:<[^>]*>)?)`, "giu");
+    let found: string | null = null;
+    for (let m = ann.exec(before); m; m = ann.exec(before)) found = m[1]!;
+    if (!found) return null;
+    const type = this.textTypeExpr(found);
+    return type ? resolveTypeForLsp(type, this.typeAliasesWithMeta()) : null;
+  }
+
+  /** Текст типа (`СправочникСсылка.Склады`, `Массив<Число>`) → `TypeExpr`. */
+  private textTypeExpr(text: string): A.TypeExpr | null {
+    const span: Span = { file: "<text>", start: { line: 1, column: 1, offset: 0 }, end: { line: 1, column: 1, offset: 0 } };
+    const generic = /^([A-Za-zА-Яа-яЁё_][A-Za-zА-Яа-яЁё0-9_]*)<(.+)>$/u.exec(text.trim());
+    if (generic) {
+      const args = generic[2]!.split(",").map((a) => this.textTypeExpr(a.trim()));
+      if (args.some((a) => a === null)) return null;
+      return {
+        kind: "GenericType",
+        name: { kind: "NamedType", parts: [generic[1]!], span },
+        args: args as A.TypeExpr[],
+        span,
+      };
+    }
+    const parts = text.trim().split(".");
+    if (parts.some((p) => !/^[A-Za-zА-Яа-яЁё_][A-Za-zА-Яа-яЁё0-9_]*$/u.test(p))) return null;
+    return { kind: "NamedType", parts, span };
   }
 
   /**
@@ -718,6 +951,10 @@ export class TypedBslServer {
   }
 
   /** Структура метаданных с подписью в написании 1С (`СправочникСсылка.Склады`). */
+  private withMetaDisplayType(type: T.Type): T.Type {
+    return type.kind === "Struct" && type.meta ? this.withMetaDisplay(type) : type;
+  }
+
   private withMetaDisplay(type: T.StructType): T.StructType {
     const meta = type.meta ?? "";
     const dot = meta.indexOf(".");
@@ -862,6 +1099,26 @@ function completeForCompletion(text: string, line: number, char: number): string
   return lines.join("\n");
 }
 
+/**
+ * Тип переменной `name` из наблюдений: ближайшее перед позицией наблюдение
+ * на её присваивание/декларацию, если оно не `Любой`.
+ */
+function observationOf(
+  list: { span: Span; type: T.Type }[],
+  text: string,
+  offset: number,
+  name: string,
+): T.Type | null {
+  let best: T.Type | null = null;
+  for (const o of list) {
+    if (o.span.start.offset > offset) continue;
+    if (identifierAt(text, o.span.start.offset) !== name) continue;
+    if (o.type.kind === "Any" || o.type.kind === "Unknown") continue;
+    best = o.type; // наблюдения идут в порядке обхода — последнее до курсора
+  }
+  return best;
+}
+
 /** Диапазон идентификатора под позицией (для подчёркивания в hover). */
 function identifierOffsetRange(text: string, offset: number): Span | null {
   const isIdent = (c: string | undefined): boolean => c !== undefined && /[\p{L}\p{N}_]/u.test(c);
@@ -885,7 +1142,7 @@ function identifierOffsetRange(text: string, offset: number): Span | null {
  * `Справочники.X` → тот же ключ. `null` — не нашли.
  */
 function managerRefKeyOf(name: string, text: string, offset: number): string | null {
-  const assignments = assignmentsOf(name, text.slice(0, offset));
+  const assignments = assignmentsOf(name, text);
   if (assignments.length === 0) return null;
   const callee = assignments[assignments.length - 1]!;
   const parts = callee.split(".");
@@ -907,12 +1164,40 @@ function managerRefKeyOf(name: string, text: string, offset: number): string | n
   return `${refPrefix(collection)}.${ret[2]!.toLowerCase()}`;
 }
 
-/** Вызовы в присваиваниях `name = Цепочка(` до позиции (последний — актуальный). */
-function assignmentsOf(name: string, before: string): string[] {
+/** Последний вызов в присваиваниях `name = Цепочка(` до позиции. */
+function assignedCallOf(name: string, before: string): string | null {
+  const calls = assignmentsOf(name, before);
+  return calls.length > 0 ? calls[calls.length - 1]! : null;
+}
+
+/** Аннотация возврата функции файла: `Функция Ф(…): Тип`. */
+function functionReturnAnnotation(text: string, name: string): string | null {
   const esc = name.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-  const re = new RegExp(`(?:^|[\\n;:])\\s*${esc}\\s*=\\s*([A-Za-zА-Яа-яЁё_][A-Za-zА-Яа-яЁё0-9_.]*)`, "giu");
+  const re = new RegExp(
+    `Функция\\s+${esc}\\s*\\([^)]*\\)\\s*:\\s*([A-Za-zА-Яа-яЁё_][A-Za-zА-Яа-яЁё0-9_.]*(?:<[^>]*>)?)`,
+    "iu",
+  );
+  const m = re.exec(text);
+  return m ? m[1]! : null;
+}
+
+/**
+ * Вызовы в присваиваниях `name = Цепочка(` до позиции — последний актуальный.
+ * Построчный поиск: регулярки по многострочному тексту ведут себя
+ * непредсказуемо, а присваивание в 1С всегда начинается в начале строки.
+ */
+function assignmentsOf(name: string, before: string): string[] {
   const out: string[] = [];
-  for (let m = re.exec(before); m; m = re.exec(before)) out.push(m[1]!);
+  for (const line of before.split("\n")) {
+    const text = line.trim();
+    const at = text.toLowerCase().indexOf(`${name.toLowerCase()} =`);
+    if (at < 0) continue;
+    const rest = text.slice(at + name.length + 1).trim();
+    if (!rest.startsWith("=")) continue;
+    const value = rest.slice(1).trim();
+    const m = /^([A-Za-zА-Яа-яЁё_][A-Za-zА-Яа-яЁё0-9_.]*)\s*\(/.exec(value);
+    if (m) out.push(m[1]!);
+  }
   return out;
 }
 
