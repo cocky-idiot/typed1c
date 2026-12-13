@@ -220,7 +220,10 @@ function activateLsp(context) {
     if (doc.languageId === LANGUAGE_ID) client.open(doc.uri.toString(), doc.getText());
   }
   // Ручной completion для отладочной команды.
-  return { completion: (...a) => (client ? client.completion(...a) : { items: [] }) };
+  return {
+    completion: (...a) => (client ? client.completion(...a) : { items: [] }),
+    log,
+  };
 }
 
 function deactivateLsp() {

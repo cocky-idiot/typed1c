@@ -99,6 +99,8 @@ function runBuild(target, check) {
 
 function activate(context) {
   const lsp = activateLsp(context);
+  // Точка входа для отладки: подтверждение активации в канал «Typed BSL».
+  lsp.log(`activate: ${new Date().toISOString()}`);
   // Команда «проверить дополнение»: печатает в Output, что отдал LSP
   // для позиции курсора — иначе VS Code молча показывает «нет предложений».
   context.subscriptions.push(
