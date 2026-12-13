@@ -89,6 +89,10 @@
       {
         "command": "typedbsl.restartServer",
         "title": "Typed BSL: перезапустить LSP"
+      },
+      {
+        "command": "typedbsl.debugCompletion",
+        "title": "Typed BSL: проверить дополнение в позиции курсора"
       }
     ],
     "menus": {

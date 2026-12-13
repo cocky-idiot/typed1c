@@ -98,8 +98,22 @@ function runBuild(target, check) {
 }
 
 function activate(context) {
-  // Диагностика/hover — через `tsl lsp` (нативный клиент без зависимостей).
-  activateLsp(context);
+  const lsp = activateLsp(context);
+  // Команда «проверить дополнение»: печатает в Output, что отдал LSP
+  // для позиции курсора — иначе VS Code молча показывает «нет предложений».
+  context.subscriptions.push(
+    vscode.commands.registerCommand("typedbsl.debugCompletion", async () => {
+      const editor = vscode.window.activeTextEditor;
+      if (!editor || editor.document.languageId !== "tsl") return;
+      const doc = editor.document;
+      const pos = editor.selection.active;
+      const res = await lsp.completion(doc.uri.toString(), doc.getText(), pos.line, pos.character);
+      const items = (res?.items ?? []).map((i) => `${i.label} ${i.detail ?? ""}`);
+      vscode.window.showInformationMessage(
+        `Typed BSL completion: ${items.length} — ${items.slice(0, 8).join("; ") || "(пусто)"}`,
+      );
+    }),
+  );
   context.subscriptions.push(
     vscode.commands.registerCommand("typedbsl.build", () => {
       const editor = vscode.window.activeTextEditor;

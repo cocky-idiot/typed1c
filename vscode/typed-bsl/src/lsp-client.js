@@ -22,6 +22,7 @@ class TslLspClient {
     this.buffer = Buffer.alloc(0);
     this.nextId = 1;
     this.docs = new Map(); // uri → text
+    this.pending = new Map(); // id → resolve(response)
   }
 
   start() {
@@ -59,6 +60,35 @@ class TslLspClient {
     this.send({ jsonrpc: "2.0", method: "textDocument/didOpen", params: { textDocument: { uri, languageId: LANGUAGE_ID, version: 1, text } } });
   }
 
+  /** Запрос к серверу с ожиданием ответа (для отладочной команды). */
+  request(method, params, timeoutMs = 4000) {
+    const id = this.nextId++;
+    return new Promise((resolve) => {
+      const timer = setTimeout(() => {
+        this.pending.delete(id);
+        log(`  ${method}: таймаут ${timeoutMs} мс`);
+        resolve({ error: { message: "timeout" } });
+      }, timeoutMs);
+      this.pending.set(id, (res) => {
+        clearTimeout(timer);
+        resolve(res);
+      });
+      this.send({ jsonrpc: "2.0", id, method, params });
+    });
+  }
+
+  /** Ручной `textDocument/completion` — для команды «проверить дополнение». */
+  async completion(uri, text, line, character) {
+    this.change(uri, text);
+    const res = await this.request("textDocument/completion", {
+      textDocument: { uri },
+      position: { line, character },
+    });
+    const items = Array.isArray(res.result) ? res.result : res.result?.items ?? [];
+    log(`COMPLETION (${line}:${character}) → ${items.length}: ${items.map((i) => i.label).slice(0, 10).join(", ")}`);
+    return { items };
+  }
+
   change(uri, text) {
     this.docs.set(uri, text);
     if (!this.proc) return;
@@ -76,6 +106,7 @@ class TslLspClient {
   }
 
   send(msg) {
+    log(`LSP → ${msg.method ?? "ответ #" + msg.id}`);
     const body = JSON.stringify(msg);
     this.proc.stdin.write(`Content-Length: ${Buffer.byteLength(body)}\r\n\r\n${body}`);
   }
@@ -100,6 +131,11 @@ class TslLspClient {
 
   onMessage(msg) {
     if (msg.id !== undefined) {
+      const resolve = this.pending.get(msg.id);
+      if (resolve) {
+        this.pending.delete(msg.id);
+        resolve(msg);
+      }
       log(`LSP ответ на #${msg.id}: ${msg.error ? "ошибка " + msg.error.message : "ok"}`);
       return;
     }
@@ -177,6 +213,8 @@ function activateLsp(context) {
   for (const doc of vscode.workspace.textDocuments) {
     if (doc.languageId === LANGUAGE_ID) client.open(doc.uri.toString(), doc.getText());
   }
+  // Ручной completion для отладочной команды.
+  return { completion: (...a) => (client ? client.completion(...a) : { items: [] }) };
 }
 
 function deactivateLsp() {
