@@ -144,14 +144,26 @@ export function managerPathItems(
   const offset = offsetOf(text, line, character);
   const before = text.slice(0, offset);
 
-  // 1) Прямой путь до курсора: `Справочники.Склады.`.
-  const direct = /([A-Za-zА-Яа-яЁё_][A-Za-zА-Яа-яЁё0-9_]*(?:\.[A-Za-zА-Яа-яЁё_][A-Za-zА-Яа-яЁё0-9_]*)+)\.$/.exec(before);
+  // 1) Прямой путь до курсора: само имя коллекции (`Справочники.`) или
+  //    менеджер (`Справочники.Склады.`).
+  // Префикс набираемого объекта тоже учитывается: `Справочники.Скл|`.
+  const direct = /([A-Za-zА-Яа-яЁё_][A-Za-zА-Яа-яЁё0-9_]*(?:\.[A-Za-zА-Яа-яЁё_][A-Za-zА-Яа-яЁё0-9_]*)*)\.([A-Za-zА-Яа-яЁё_0-9]*)$/.exec(before);
   if (direct) {
+    const prefix = direct[2] ?? "";
     const parts = direct[1]!.split(".");
-    const object = parts.pop()!;
-    const collection = parts.pop()!;
-    if (MANAGER_COLLECTIONS.includes(collection.toLowerCase())) {
-      return managerItems(`${collection}.${object}`, decls);
+    if (parts.length === 1 && MANAGER_COLLECTIONS.includes(parts[0]!.toLowerCase())) {
+      // `Справочники.` / `Справочники.Скл` — объекты коллекции из деклараций.
+      const objects = collectionObjects(parts[0]!.toLowerCase(), decls);
+      const filtered = prefix ? objects.filter((o) => o.label.toLowerCase().startsWith(prefix.toLowerCase())) : objects;
+      if (filtered.length > 0) return filtered;
+      if (prefix === "" && objects.length > 0) return objects;
+    }
+    if (parts.length >= 2) {
+      const object = parts.pop()!;
+      const collection = parts.pop()!;
+      if (MANAGER_COLLECTIONS.includes(collection.toLowerCase())) {
+        return managerItems(`${collection}.${object}`, decls);
+      }
     }
   }
 
@@ -193,6 +205,27 @@ export function managerPathItems(
   const collection = parts[parts.length - 3]!;
   if (!MANAGER_COLLECTIONS.includes(collection.toLowerCase())) return null;
   return managerItems(`${collection}.${object}`, decls);
+}
+
+/** Объекты коллекции менеджеров (`Справочники.` → `Склады`, `Валюты`, …). */
+function collectionObjects(collection: string, decls: readonly string[]): CompletionItem[] {
+  const seen = new Set<string>();
+  const out: CompletionItem[] = [];
+  for (const decl of decls) {
+    for (const line of decl.split("\n")) {
+      // `#1c Справочники.Склады = СкладыМенеджер;`
+      const m = /^\s*#1c\s+(?:Справочники|Документы|ПланыОбмена)\.([A-Za-zА-Яа-яЁё_][A-Za-zА-Яа-яЁё0-9_]*)\s*=/iu.exec(line);
+      if (!m) continue;
+      if (line.toLowerCase().indexOf(`${collection}.`) < 0) continue;
+      const name = m[1]!;
+      const key = name.toLowerCase();
+      if (seen.has(key)) continue;
+      seen.add(key);
+      out.push({ label: name, kind: KIND_VARIABLE, detail: "менеджер" });
+    }
+  }
+  out.sort((a, b) => a.label.localeCompare(b.label, "ru"));
+  return out;
 }
 
 /** Члены ссылки на объект (`СправочникСсылка.X`): реквизиты и методы. */
