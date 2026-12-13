@@ -2678,6 +2678,21 @@ export class Checker {
       const display = method.charAt(0).toUpperCase() + method.slice(1);
       fields.set(method, { name: display, key: method, type: fn, optional: false });
     }
+    // Методы модуля менеджера из деклараций (`Функция X_Метод(…)`). Возврат
+    // у большинства не указан (в конфигурации он выводится из тела модуля),
+    // поэтому такие методы `Любой` — но вызов уже типизирован составом.
+    for (const [key, routine] of this.routines) {
+      if (!key.startsWith(`${name}_`)) continue;
+      if (routine.decl === undefined || routine.decl.kind !== "FunctionDecl") continue;
+      const method = key.slice(name.length + 1);
+      if (method === "") continue;
+      const fn: T.FunctionType = {
+        kind: "Function",
+        params: routine.params ?? [],
+        returnType: this.ensureReturn(routine) ?? T.ANY,
+      };
+      fields.set(method, { name: method, key: method, type: fn, optional: false });
+    }
     return fields.size > 0 ? { kind: "Struct", fields } : null;
   }
 
