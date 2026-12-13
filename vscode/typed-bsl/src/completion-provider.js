@@ -14,9 +14,10 @@ const LANGUAGE_ID = "tsl";
 
 /** Простой stdio-клиент для запросов completion к серверу. */
 class CompletionBridge {
-  constructor(cliRoot, compat) {
+  constructor(cliRoot, compat, log) {
     this.cliRoot = cliRoot;
     this.compat = compat;
+    this.log = log ?? (() => {});
     this.proc = null;
     this.buffer = Buffer.alloc(0);
     this.nextId = 1;
@@ -141,7 +142,7 @@ class CompletionBridge {
       const dot = lineText.lastIndexOf(".");
       if (dot >= 0 && position.character > dot) col = dot + 1;
     }
-    log(`completion позиция → ${position.line}:${col} (было ${position.character}), отступ=${JSON.stringify(lineText.slice(0, col))}`);
+    this.log(`completion позиция → ${position.line}:${col} (было ${position.character}), отступ=${JSON.stringify(lineText.slice(0, col))}`);
     // Точка остаётся: `Числа.` → приёмник `Числа`, префикс `''`.
     // Галерея/CLI проверяют файл на диске, а VS Code — буфер редактора.
     // Для отладки сохраняем ровно то, что спрашиваем (текст и позицию),
@@ -185,22 +186,29 @@ function activateCompletion(context, log) {
     return;
   }
   const compat = vscode.workspace.getConfiguration("typedBsl").get("compat", true);
-  const bridge = new CompletionBridge(cliRoot, compat);
+  const bridge = new CompletionBridge(cliRoot, compat, log);
 
   const provider = vscode.languages.registerCompletionItemProvider(
     { language: LANGUAGE_ID },
     {
       async provideCompletionItems(document, position) {
         const t0 = Date.now();
-        log(`completion вызов: ${document.fileName.split("/").pop()} ${position.line}:${position.character} «${document.lineAt(position.line).text.slice(Math.max(0, position.character - 12), position.character)}»`);
-        const items = await bridge.complete(document, position);
-        log(`completion: ${items.length} за ${Date.now() - t0} мс: ${items.map((i) => i.label).slice(0, 6).join(", ")}`);
-        return items.map((i) => {
-          const item = new vscode.CompletionItem(i.label, i.kind === 2 ? vscode.CompletionItemKind.Method : vscode.CompletionItemKind.Property);
-          item.detail = i.detail;
-          item.filterText = i.label;
-          return item;
-        });
+        try {
+          log(`completion вызов: ${document.fileName.split("/").pop()} ${position.line}:${position.character} «${document.lineAt(position.line).text.slice(Math.max(0, position.character - 12), position.character)}»`);
+          const items = await bridge.complete(document, position);
+          log(`completion: ${items.length} за ${Date.now() - t0} мс: ${items.map((i) => i.label).slice(0, 6).join(", ")}`);
+          return items.map((i) => {
+            const item = new vscode.CompletionItem(i.label, i.kind === 2 ? vscode.CompletionItemKind.Method : vscode.CompletionItemKind.Property);
+            item.detail = i.detail;
+            item.filterText = i.label;
+            return item;
+          });
+        } catch (e) {
+          // Любая ошибка провайдера = «нет предложений» без объяснений:
+          // пишем её в канал и не роняем расширение.
+          log(`completion: ошибка ${(e && e.stack) || e}`);
+          return [];
+        }
       },
     },
     ".",
