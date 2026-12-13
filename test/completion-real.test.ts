@@ -53,8 +53,8 @@ test("автодополнение в реальных местах: метод�
   const cases = gallery(source, miniDecls());
   assert.equal(cases.length, 3);
   const labels = cases.map((c) => c.items.map((i) => i.label));
-  assert.ok(labels[0]!.includes("отобразить"), JSON.stringify(labels[0]));
+  assert.ok(labels[0]!.includes("Отобразить"), JSON.stringify(labels[0]));
   // Тип метаданных найден (полный набор методов менеджера — в decls-e2e).
   assert.ok(labels[1]!.length > 0, JSON.stringify(labels[1]));
-  assert.ok(labels[2]!.includes("цена"), JSON.stringify(labels[2]));
+  assert.ok(labels[2]!.includes("Цена"), JSON.stringify(labels[2]));
 });

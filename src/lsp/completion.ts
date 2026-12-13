@@ -3,7 +3,8 @@
 
 import type * as A from "../ast/nodes.js";
 import * as T from "../types/types.js";
-import { methodsFor } from "../checker/platform.js";
+import { GLOBALS, methodsFor } from "../checker/platform.js";
+import { canonicalMethodName, collectionKindOf } from "./method-names.js";
 
 export interface CompletionItem {
   label: string;
@@ -16,6 +17,7 @@ const KIND_METHOD = 2;
 const KIND_FUNCTION = 3;
 const KIND_VARIABLE = 6;
 const KIND_FIELD = 5;
+const KIND_VARIANT = 12;
 
 /** Имя перед курсором: `Числа.От|` → `{ object: "Числа", prefix: "От" }`. */
 export function memberPrefixAt(
@@ -32,6 +34,7 @@ export function memberPrefixAt(
 /** Члены типа объекта: методы (с сигнатурой в `detail`) и свойства. */
 export function membersOf(type: T.Type): CompletionItem[] {
   const out: CompletionItem[] = [];
+  const kind = collectionKindOf(type);
   for (const [name, sig] of methodsFor(type)) {
     if (sig.property) {
       out.push({ label: name, kind: KIND_FIELD, detail: T.typeToString(sig.returnType) });
@@ -39,18 +42,25 @@ export function membersOf(type: T.Type): CompletionItem[] {
     }
     const params = (sig.params ?? []).map((p) => T.typeToString(p)).join(", ");
     const ret = T.typeToString(sig.returnType);
+    // Подписи методов — как в 1С (`Отобразить`, а не внутренний ключ).
     out.push({
-      label: name,
+      label: kind ? canonicalMethodName(kind, name) ?? name : name,
       kind: KIND_METHOD,
       detail: `(${params}) → ${ret}`,
     });
   }
-  // Поля структур — как свойства.
+  // Поля структур — как свойства, в исходном написании (methodsFor даёт
+  // ключи в нижнем регистре, поэтому добавляем с `f.name`).
   if (type.kind === "Struct") {
     for (const f of type.fields.values()) {
       out.push({ label: f.name, kind: KIND_FIELD, detail: T.typeToString(f.type) });
     }
   }
+  // Убираем дубли полей (ключ из methodsFor + исходное написание).
+  const bySlug = new Map<string, CompletionItem>();
+  for (const item of out) bySlug.set(item.label.toLowerCase(), item);
+  return [...bySlug.values()];
+
   return out;
 }
 
@@ -62,6 +72,48 @@ export function membersOf(type: T.Type): CompletionItem[] {
 export function wordPrefixAt(source: string, offset: number): string {
   const m = /([A-Za-zА-Яа-яЁё_][A-Za-zА-Яа-яЁё0-9_]*)$/.exec(source.slice(0, offset));
   return m ? m[1]! : "";
+}
+
+/**
+ * Имена без точки: глобальные функции платформы (`СтрДлина`, `Сообщить`),
+ * коллекции метаданных (`Справочники`, `Документы`), типы (`Новый …`) и
+ * процедуры/функции модуля. Возвращает только имена с подходящим префиксом.
+ */
+export function globalNames(prefix: string): CompletionItem[] {
+  const p = prefix.toLowerCase();
+  const out: CompletionItem[] = [];
+  const seen = new Set<string>();
+  const add = (label: string, kind: number, detail?: string): void => {
+    const key = label.toLowerCase();
+    if (seen.has(key) || !key.startsWith(p)) return;
+    seen.add(key);
+    out.push({ label, kind, detail });
+  };
+  // Глобальные функции платформы (каноническое написание — с заглавной).
+  for (const [key, sig] of GLOBALS) {
+    if (key === "новый" || key === "неопределено") continue;
+    add(capitalize(key), KIND_FUNCTION, `(): ${T.typeToString(sig.returnType)}`);
+  }
+  // Коллекции метаданных: `Справочники`, `Документы`, `Перечисления`, …
+  for (const name of ["Справочники", "Документы", "Перечисления", "РегистрыСведений", "РегистрыНакопления"]) {
+    add(name, KIND_VARIABLE, "менеджеры");
+  }
+  // Встроенные типы — для `Новый …` и аннотаций.
+  for (const name of [
+    "Массив", "Соответствие", "Структура", "ТаблицаЗначений", "ДеревоЗначений",
+    "Запрос", "Строка", "Число", "Булево", "Дата", "Файл", "ТекстовыйДокумент",
+  ]) {
+    add(name, KIND_VARIABLE, "тип");
+  }
+  // Значения 1С — как в коде пишут: `Истина`, `Неопределено`, `NULL`.
+  for (const name of ["Истина", "Ложь", "Неопределено", "NULL", "Новый"]) {
+    add(name, KIND_VARIANT ?? KIND_VARIABLE);
+  }
+  return out;
+}
+
+function capitalize(name: string): string {
+  return name.charAt(0).toUpperCase() + name.slice(1);
 }
 
 /** Имена, объявленные в модуле: процедуры/функции, параметры и локальные. */

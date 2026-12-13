@@ -12,11 +12,12 @@ test("membersOf: методы Массив", () => {
     span: { file: "t", start: { line: 1, column: 1, offset: 0 }, end: { line: 1, column: 1, offset: 0 } },
   });
   const names = membersOf(type).map((m) => m.label);
-  assert.ok(names.includes("отобразить"), names.join(","));
-  assert.ok(names.includes("добавить"), names.join(","));
+  // Подсказки — в написании 1С (`Отобразить`), не внутренним ключом.
+  assert.ok(names.includes("Отобразить"), names.join(","));
+  assert.ok(names.includes("Добавить"), names.join(","));
   assert.deepEqual(
     filterByPrefix(membersOf(type), "От").map((m) => m.label),
-    ["отобразить", "отфильтровать"],
+    ["Отобразить", "Отфильтровать"],
   );
 });
 
