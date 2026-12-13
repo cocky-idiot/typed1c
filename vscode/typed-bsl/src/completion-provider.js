@@ -143,6 +143,17 @@ class CompletionBridge {
     }
     log(`completion позиция → ${position.line}:${col} (было ${position.character}), отступ=${JSON.stringify(lineText.slice(0, col))}`);
     // Точка остаётся: `Числа.` → приёмник `Числа`, префикс `''`.
+    // Галерея/CLI проверяют файл на диске, а VS Code — буфер редактора.
+    // Для отладки сохраняем ровно то, что спрашиваем (текст и позицию),
+    // чтобы можно было прогнать `debug.js` по этому снимку.
+    try {
+      require("node:fs").writeFileSync(
+        require("node:path").join(require("node:os").tmpdir(), "tsl-completion-snapshot.json"),
+        JSON.stringify({ file: document.uri.fsPath, line: position.line, char: col, text }, null, 0),
+      );
+    } catch {
+      /* снимок не критичен */
+    }
     const res = await this.request("textDocument/completion", {
       textDocument: { uri },
       position: { line: position.line, character: col },
