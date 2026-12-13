@@ -140,6 +140,12 @@ function activate(context) {
       if (res.status !== 0) vscode.window.showWarningMessage(`Typed BSL: ${(res.stderr || "").trim()}`);
       else vscode.window.showInformationMessage("Typed BSL: модуль захвачен в .tsl");
     }),
+    // Изменения документа — лог: видно, доходит ли клиент до VS Code.
+    vscode.workspace.onDidChangeTextDocument((e) => {
+      if (e.document.languageId === "tsl") {
+        lsp.log(`VS Code → изменение «${e.document.fileName.split("/").pop()}»`);
+      }
+    }),
     // При сохранении `.tsl` — «.bsl — тень» в проекте EDT.
     vscode.workspace.onDidSaveTextDocument((doc) => {
       if (!doc.fileName.endsWith(".tsl")) return;
