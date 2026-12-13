@@ -7,7 +7,10 @@
   "engines": {
     "vscode": "^1.85.0"
   },
-  "categories": ["Programming Languages", "Linters"],
+  "categories": [
+    "Programming Languages",
+    "Linters"
+  ],
   "activationEvents": [
     "onLanguage:tsl",
     "workspaceContains:**/tsl.json",
@@ -18,8 +21,13 @@
     "languages": [
       {
         "id": "tsl",
-        "aliases": ["Typed BSL", "tsl"],
-        "extensions": [".tsl"],
+        "aliases": [
+          "Typed BSL",
+          "tsl"
+        ],
+        "extensions": [
+          ".tsl"
+        ],
         "configuration": "./language-configuration.json"
       }
     ],
@@ -52,6 +60,11 @@
           "type": "boolean",
           "default": true,
           "description": "Держать фон `tsl serve` (сборка .tsl → .bsl при сохранении и подключение к живому EDT)"
+        },
+        "typedBsl.cliRoot": {
+          "type": "string",
+          "default": "~/projects/typed1c",
+          "description": "Каталог пакета typed1c (где лежит dist/src/cli)"
         }
       }
     },
@@ -84,5 +97,10 @@
   },
   "scripts": {
     "package": "vsce package"
+  },
+  "configurationDefaults": {
+    "files.associations": {
+      "*.tsl": "tsl"
+    }
   }
 }

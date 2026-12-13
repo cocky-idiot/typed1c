@@ -7,9 +7,10 @@ const cp = require("node:child_process");
 const LANGUAGE_ID = "tsl";
 
 class TslLspClient {
-  constructor(serverPath, args) {
+  constructor(serverPath, args, cwd) {
     this.serverPath = serverPath;
     this.args = args;
+    this.cwd = cwd;
     this.proc = null;
     this.buffer = Buffer.alloc(0);
     this.nextId = 1;
@@ -19,8 +20,12 @@ class TslLspClient {
   start() {
     this.proc = cp.spawn(process.execPath, [this.serverPath, ...this.args], {
       stdio: ["pipe", "pipe", "inherit"],
+      cwd: this.cwd,
     });
     this.proc.stdout.on("data", (chunk) => this.onData(chunk));
+    this.proc.on("exit", (code, signal) => {
+      if (code !== 0) console.error(`typed-bsl: lsp завершился (${code ?? signal})`);
+    });
     this.send({ jsonrpc: "2.0", id: this.nextId++, method: "initialize", params: { capabilities: {} } });
     this.send({ jsonrpc: "2.0", method: "initialized", params: {} });
     for (const [uri, text] of this.docs) {
@@ -101,33 +106,34 @@ function activateLsp(context) {
   collection = vscode.languages.createDiagnosticCollection("typed-bsl");
   context.subscriptions.push(collection);
 
+  const fs = require("node:fs");
+  const path = require("node:path");
+  const os = require("node:os");
   const roots = (vscode.workspace.workspaceFolders ?? []).map((f) => f.uri.fsPath);
-  const serverPath = (() => {
-    for (const root of roots) {
-      const p = `${root}/node_modules/typed1c/dist/src/cli/lsp.js`;
-      try {
-        require("node:fs").accessSync(p);
-        return p;
-      } catch {
-        /* нет в этом root */
-      }
-    }
-    const own = require("node:path").resolve(__dirname, "..", "..", "..", "dist", "src", "cli", "lsp.js");
-    return require("node:fs").existsSync(own) ? own : null;
-  })();
+  const cfg = vscode.workspace.getConfiguration("typedBsl");
+  const expand = (p) => (p && p.startsWith("~") ? path.join(os.homedir(), p.slice(1)) : p);
+  // Пакет typed1c: настройка `typedBsl.cliRoot`, `node_modules` проекта, рядом с плагином.
+  const cliRoots = [
+    expand(cfg.get("cliRoot", "~/projects/typed1c")),
+    ...roots.map((r) => path.join(r, "node_modules", "typed1c")),
+    path.resolve(__dirname, "..", "..", ".."),
+  ].filter(Boolean);
+  const serverPath =
+    cliRoots.map((r) => path.join(r, "dist", "src", "cli", "lsp.js")).find((p) => fs.existsSync(p)) ?? null;
   if (!serverPath) {
+    vscode.window.showWarningMessage(
+      "Typed BSL: не найден dist/src/cli/lsp.js — задайте typedBsl.cliRoot или соберите typed1c (npm run build)",
+    );
     return;
   }
-  const cfg = vscode.workspace.getConfiguration("typedBsl");
   const args = [];
   const decls = cfg.get("decls", "decls.tsl");
-  const firstRoot = roots[0] ?? ".";
-  const declsFull = decls.startsWith("/") ? decls : `${firstRoot}/${decls}`;
-  args.push("--decls", declsFull);
+  const declsFull = decls.startsWith("/") ? decls : path.join(roots[0] ?? ".", decls);
+  if (fs.existsSync(declsFull)) args.push("--decls", declsFull);
   if (cfg.get("compat", true)) args.push("--compat");
   if (cfg.get("strict", false)) args.push("--strict");
 
-  client = new TslLspClient(serverPath, args);
+  client = new TslLspClient(serverPath, args, roots[0]);
   client.start();
 
   context.subscriptions.push(

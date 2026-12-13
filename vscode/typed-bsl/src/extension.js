@@ -11,34 +11,58 @@ const fs = require("node:fs");
 const path = require("node:path");
 const { activateLsp } = require("./lsp-client.js");
 
+function expandHome(p) {
+  return p && p.startsWith("~") ? path.join(require("node:os").homedir(), p.slice(1)) : p;
+}
+
 function settings() {
   const cfg = vscode.workspace.getConfiguration("typedBsl");
   return {
     decls: cfg.get("decls", "decls.tsl"),
     compat: cfg.get("compat", true),
     strict: cfg.get("strict", false),
+    cliRoot: cfg.get("cliRoot", "~/projects/typed1c"),
   };
 }
 
-/** Корень проекта EDT: вверх от файла до `tsl.json` или каталога `src`. */
+/** Каталог сборки typed1c: `typedBsl.cliRoot`, `node_modules`, рядом с плагином. */
+function cliRoot(fallback) {
+  const { cliRoot: fromSettings } = settings();
+  const candidates = [
+    expandHome(fromSettings),
+    path.join(fallback ?? "", "node_modules", "typed1c"),
+    path.resolve(__dirname, "..", "..", ".."),
+  ];
+  return (
+    candidates.find((p) => fs.existsSync(path.join(p, "dist", "src", "cli", "build.js"))) ?? null
+  );
+}
+
+/** Корень проекта: вверх от файла до `tsl.json` или каталога `src`. */
 function projectRoot(filePath) {
   let dir = path.dirname(filePath);
+  const isDir = (p) => fs.existsSync(p) && fs.statSync(p).isDirectory();
   for (;;) {
     if (fs.existsSync(path.join(dir, "tsl.json"))) return dir;
-    if (fs.existsSync(path.join(dir, "src"))) return dir;
+    // Проект EDT (`src/`) или выгрузка конфигуратора (`Имя.xml` + `Имя/Ext`).
+    if (isDir(path.join(dir, "src"))) return dir;
+    try {
+      if (fs.readdirSync(dir).some((n) => n.endsWith(".xml") && isDir(path.join(dir, n.slice(0, -4), "Ext")))) {
+        return dir;
+      }
+    } catch {
+      /* не читается — идём выше */
+    }
     const parent = path.dirname(dir);
     if (parent === dir) return vscode.workspace.workspaceFolders?.[0]?.uri.fsPath ?? dir;
     dir = parent;
   }
 }
 
-/** CLI из пакета typed1c (node_modules или рядом с расширением). */
-function cliScript(root, name) {
-  const candidates = [
-    path.join(root, "node_modules", "typed1c", "dist", "src", "cli", name),
-    path.resolve(__dirname, "..", "..", "..", "dist", "src", "cli", name),
-  ];
-  return candidates.find((p) => fs.existsSync(p)) ?? null;
+/** CLI-скрипт `dist/src/cli/<name>` из найденного пакета typed1c. */
+function cliScript(fallback, name) {
+  const base = cliRoot(fallback);
+  return base ? path.join(base, "dist", "src", "cli", name) : null;
 }
 
 function declsPath(root) {
