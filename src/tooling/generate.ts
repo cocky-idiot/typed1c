@@ -517,17 +517,22 @@ export function loadObject(configDir: string, kind: string, dirName: string, xml
       : isRegisterKind(kind)
         ? parseDirectFieldBlocks(root)
         : parseAttributes(root);
+  // Пользовательские реквизиты дополняем стандартными (Наименование, Код,
+  // Дата, Номер) — они есть у каждого объекта, но в XML только настраиваются.
+  const withStandard = isRegisterKind(kind) || kind.toLowerCase() === "enums"
+    ? attributes
+    : [...standardAttributesOf(kind, root), ...attributes];
   const obj: ObjectDecl = {
     name,
     kind,
     synonyms: { ru: synonym(root) ?? name, en: name },
-    attributes,
+    attributes: withStandard,
     enumValues: kind.toLowerCase() === "enums" ? parseEnumValues(root) : undefined,
     tabularSections: parseTabularSections(root),
     managerModulePath,
     routines: [],
     parameterStructs: [],
-    register: registerInfoOf(kind, root, attributes),
+    register: registerInfoOf(kind, root, withStandard),
   };
   if (managerModulePath) {
     const scan = scanModule(readFileSync(managerModulePath, "utf8"));
@@ -696,6 +701,31 @@ function managerCollection(kind: string): string | null {
     default:
       return null;
   }
+}
+
+/**
+ * Стандартные реквизиты объекта (есть всегда, настраиваются в XML):
+ * `Наименование` (DescriptionLength > 0), `Код` (CodeLength > 0),
+ * `Дата` (документы) и `Номер` (документы и планы обмена).
+ */
+function standardAttributesOf(kind: string, root: string): AttributeDecl[] {
+  const k = kind.toLowerCase();
+  if (!["catalogs", "documents", "exchangeplans", "chartofcharacteristictypes"].includes(k)) return [];
+  const out: AttributeDecl[] = [];
+  const len = (name: string): number => Number(simpleProperty(root, name) ?? "0") || 0;
+  if (k === "documents") {
+    out.push({ name: "Дата", type: { kind: "primitive", type: "Дата" }, tabularParts: [] });
+  }
+  if (len("CodeLength") > 0 && k !== "documents") {
+    out.push({ name: "Код", type: { kind: "primitive", type: "Строка" }, tabularParts: [] });
+  }
+  if (len("DescriptionLength") > 0) {
+    out.push({ name: "Наименование", type: { kind: "primitive", type: "Строка" }, tabularParts: [] });
+  }
+  if (k === "documents" || k === "exchangeplans") {
+    out.push({ name: "Номер", type: { kind: "primitive", type: "Строка" }, tabularParts: [] });
+  }
+  return out;
 }
 
 /** Суффикс вида метаданных для уникализации одноимённых объектов. */

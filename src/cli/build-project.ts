@@ -42,19 +42,33 @@ export function findProjectRoot(start: string): string {
 }
 
 export function loadProject(start: string): TslProject {
-  // Корень: ближайший `tsl.json`; если его нет — от каталога с `src/`.
-  let root = resolve(start);
-  let file = join(root, "tsl.json");
-  while (!existsSync(file)) {
+  // Корень: ближайший `tsl.json`; если его нет — от каталога, содержащего `src`.
+  let base = resolve(start);
+  if (existsSync(base) && statSync(base).isFile()) base = resolve(base, "..");
+  let root = base;
+  let viaConfig = false;
+  for (;;) {
+    if (existsSync(join(root, "tsl.json"))) {
+      viaConfig = true;
+      break;
+    }
     const parent = resolve(root, "..");
     if (parent === root) break;
     root = parent;
-    file = join(root, "tsl.json");
   }
-  if (!existsSync(file)) {
-    root = resolve(start);
-    file = join(root, "tsl.json");
+  if (!viaConfig) {
+    root = base;
+    for (;;) {
+      if (existsSync(join(root, "src"))) break;
+      const parent = resolve(root, "..");
+      if (parent === root) {
+        root = base;
+        break;
+      }
+      root = parent;
+    }
   }
+  const file = join(root, "tsl.json");
   const project: TslProject = {
     root,
     tslDir: resolve(root, "src", "tsl"),
@@ -93,6 +107,8 @@ export function findTsl(tslDir: string): string[] {
 /** `src/tsl/.../Module.tsl` → `src/.../Module.bsl`. */
 export function targetOf(project: TslProject, tslFile: string): string {
   const rel = relative(project.tslDir, tslFile).split(sep).join("/").replace(/\.tsl$/, ".bsl");
+  // `Forms/<Форма>/Module.tsl` → `Forms/<Форма>/Module.bsl` (файл в каталоге
+  // формы), а не `…/Module.bsl/…` — так лежит в проекте EDT.
   return join(project.root, "src", rel);
 }
 

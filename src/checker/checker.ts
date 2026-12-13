@@ -2548,7 +2548,8 @@ export class Checker {
       const resolved = this.resolveAliasCached(alias.decl.name, alias.decl.type);
       if (resolved.kind !== "Any") return resolved;
     }
-    return this.metaBindingOfParts([name]);
+    const viaMeta = this.metaBindingOfParts([name]);
+    return viaMeta;
   }
 
   /** `Справочники`/`Документы` — имя встроенной коллекции метаданных. */

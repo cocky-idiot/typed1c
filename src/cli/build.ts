@@ -31,6 +31,10 @@ function report(o: BuildOutcome, root: string): void {
   if (o.status === "error") {
     const n = o.diagnostics.filter((d) => d.severity === "error").length;
     process.stderr.write(`✖ ${rel(o.tsl)} — ошибок: ${n}\n`);
+    // Предупреждения по модулю (типы не проверены и т.п.) — тоже видны.
+    for (const w of o.diagnostics.filter((d) => d.severity === "warning")) {
+      process.stderr.write(formatDiagnostic(w) + "\n");
+    }
   } else if (o.status === "blocked") {
     process.stderr.write(`✖ ${rel(o.tsl)} → ${rel(o.bsl)}: ${o.reason} (захват: tsl adopt ${rel(o.bsl)})\n`);
   } else if (o.status === "unchanged") {

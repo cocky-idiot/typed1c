@@ -179,6 +179,8 @@ export function lex(file: string, source: string): LexResult {
     // consume opening quote
     raw += source[offset];
     advance();
+    // Отступ строк-продолжений (`\t|…`) — часть форматирования, а не
+    // содержимое: отрезаем его для `value`, `raw` сохраняет дословно.
     while (!eof()) {
       const c = source[offset]!;
       if (c === '"') {
@@ -201,10 +203,15 @@ export function lex(file: string, source: string): LexResult {
         const nextIsCont = source[j] === "|";
         if (nextIsCont) {
           // Newline stays in the value; the `|` prefix is syntax, not content.
+          // Отступ перед `|` — форматирование кода (EDT выравнивает его до
+          // литерала): в содержимое не входит, но в `raw` сохраняется.
           raw += "\n";
           value += "\n";
           advance();
-          while (!eof() && (source[offset] === " " || source[offset] === "\t")) advance();
+          while (!eof() && (source[offset] === " " || source[offset] === "\t")) {
+            raw += source[offset];
+            advance();
+          }
           // consume the `|` continuation marker
           if (source[offset] === "|") {
             raw += "|";

@@ -46,7 +46,8 @@ test("multi-line string with | continuation is one token", () => {
   const src = 'Стр = "первая\n| вторая";';
   const r = lex("t.tsl", src);
   const str = r.tokens.find((t) => t.type === "string")!;
-  // 1C: the `|` marker is syntax; continuation content is ` вторая`.
+  // 1C: `|` — синтаксис. Отступ перед `|` в строке — форматирование кода
+  // (при `\t|` в реальных модулях), после `|` — содержимое.
   assert.equal(str.value, "первая\n вторая");
 });
 
