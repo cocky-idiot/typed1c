@@ -16,6 +16,7 @@ import type { Span } from "../ast/span.js";
 import { DiagnosticBag } from "../diagnostics.js";
 import { Checker } from "../checker/checker.js";
 import { parse as parseSource } from "../parser/parser.js";
+import { parseDeclsFile } from "./decls-cache.js";
 import { inferTypeAt } from "./infer.js";
 import { queryTypeDeclarations } from "./query-types.js";
 import { collectObservations, typeAtOffset } from "./type-at-offset.js";
@@ -49,6 +50,11 @@ export interface ServerOptions {
    * типы метаданных (`СправочникСсылка.X`) доступны в файле.
    */
   decls?: string[];
+  /**
+   * Пути файлов деклараций (параллельно `decls`): по ним читается/пишется
+   * кеш разбора (`<файл>.astcache`) — старт без разбора на 2 с.
+   */
+  declsPaths?: string[];
   /** Мягкие проверки для обычного 1С-кода (как `tsl check --compat`). */
   compat?: boolean;
 }
@@ -139,8 +145,8 @@ export class TypedBslServer {
   ) {}
 
   listen(): void {
-    // Декларации разбираем на старте, в фоне: первое нажатие уже получит
-    // готовые типы (разбор ~2 с, он не блокирует `initialize`).
+    // Декларации (кеш разбора или разбор) читаем на старте, в фоне — до
+    // первого нажатия, не задерживая `initialize`.
     setTimeout(() => this.typeAliasesWithMeta(), 0);
     this.conn.onMessage((msg) => this.dispatch(msg));
     this.conn.onClose(() => {
@@ -554,8 +560,12 @@ export class TypedBslServer {
   private decls(): A.SourceFile[] {
     if (!this.declsFiles) {
       this.declsFiles = [];
-      for (const text of this.options.decls ?? []) {
-        const file = parseSource("<decls>", text).file;
+      const texts = this.options.decls ?? [];
+      const paths = this.options.declsPaths ?? [];
+      for (let i = 0; i < texts.length; i++) {
+        const path = paths[i];
+        const file =
+          path && path.endsWith(".tsl") ? parseDeclsFile(path, parseSource).file : parseSource("<decls>", texts[i]!).file;
         this.declsFiles.push(file);
         // Исходное написание объектов (`Склады`) для подписей типов.
         for (const item of file.items) {

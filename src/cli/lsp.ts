@@ -25,9 +25,11 @@ Content-Length. Аргументы:
  * Собрать тексты деклараций из аргументов `--decls`. Путь может быть
  * готовым `.tsl`, XML-выгрузкой конфигуратора или проектом EDT.
  */
-export function loadDecls(args: string[]): { texts: string[]; sources: DeclsSource[] } {
+export function loadDecls(args: string[]): { texts: string[]; sources: DeclsSource[]; paths: string[] } {
   const texts: string[] = [];
   const sources: DeclsSource[] = [];
+  // Пути к текстам деклараций — для кеша разбора в LSP.
+  const paths: string[] = [];
   for (const path of args) {
     const source = detectDeclsSource(path);
     if (!source) {
@@ -39,9 +41,10 @@ export function loadDecls(args: string[]): { texts: string[]; sources: DeclsSour
     if (text) {
       texts.push(text);
       sources.push(source);
+      paths.push(source.kind === "tsl" ? source.path : cache ?? "");
     }
   }
-  return { texts, sources };
+  return { texts, sources, paths };
 }
 
 function main(): number {
@@ -63,7 +66,7 @@ function main(): number {
     }
   }
 
-  const { texts } = loadDecls(decls);
+  const { texts, paths } = loadDecls(decls);
   // Модель запросов строится лениво: на старте LSP (и при каждом изменении
   // документа) большой `decls.tsl` — это секунды, а нужна она только для
   // hover/действий по литералам "ВЫБРАТЬ". Проверка типов её не требует.
@@ -77,7 +80,7 @@ function main(): number {
       : undefined;
 
   const conn = new StdioConnection(process.stdin, process.stdout);
-  const server = new TypedBslServer(conn, { strict, compat, decls: texts, queryColumns });
+  const server = new TypedBslServer(conn, { strict, compat, decls: texts, declsPaths: paths, queryColumns });
   server.listen();
   return 0;
 }
