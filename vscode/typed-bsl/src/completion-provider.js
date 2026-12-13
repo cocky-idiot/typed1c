@@ -135,6 +135,13 @@ class CompletionBridge {
     const lineText = document.lineAt(position.line).text;
     let col = position.character;
     while (col > 0 && /[A-Za-zА-Яа-яЁё_0-9]/.test(lineText[col - 1] ?? "")) col--;
+    // Если слова после точки нет (`Числа.|`), а провайдер вызван в начале
+    // строки/на отступе — всё равно просим после точки.
+    if (col === 0 || lineText[col - 1] !== ".") {
+      const dot = lineText.lastIndexOf(".");
+      if (dot >= 0 && position.character > dot) col = dot + 1;
+    }
+    log(`completion позиция → ${position.line}:${col} (было ${position.character}), отступ=${JSON.stringify(lineText.slice(0, col))}`);
     // Точка остаётся: `Числа.` → приёмник `Числа`, префикс `''`.
     const res = await this.request("textDocument/completion", {
       textDocument: { uri },
