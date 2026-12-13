@@ -1992,6 +1992,30 @@ export class Checker {
         } finally {
           this.calleeStack.pop();
         }
+        // `Справочники.X.Метод(...)` — вызов члена менеджера из деклараций.
+        // Как и в `inferExprType`: каждая проверка пути должна видеть состав
+        // менеджера, а не только ленивый вывод.
+        if (e.callee.kind === "PropertyAccessExpression") {
+          const manager = this.managerTypeFromCollection(e.callee.object) ?? this.managerOfCollectionObject(e.callee.object);
+          if (manager && manager.kind === "Struct" && manager.fields.size > 0) {
+            const member = this.structField(manager, e.callee.property);
+            if (!member) {
+              const bound = this.managerMemberBinding(e.callee.object, e.callee.property);
+              if (bound) return bound;
+            }
+            if (member && member.kind === "Function") {
+              if (member.typeParams && member.typeParams.length > 0) {
+                const env = new Map<string, T.Type>();
+                const params = member.params ?? [];
+                for (let i = 0; i < Math.min(params.length, e.args.length); i++) {
+                  this.unifyTypeVars(params[i]!, this.inferExprType(e.args[i]!), env);
+                }
+                return this.substituteTypeVars(member.returnType, env);
+              }
+              return member.returnType;
+            }
+          }
+        }
 
         // Подсказки для лямбда-аргументов вычисляются по приёмнику вызова
         // до проверки аргументов (нужен тип коллекции).
@@ -2601,10 +2625,12 @@ export class Checker {
     // `Справочники` — коллекция: члены — сами менеджеры по именам объектов
     // (`Справочники.Склады` → состав менеджера). Один менеджер сюда не
     // подставляем: иначе `Справочники.X` получил бы реквизиты первого объекта.
+    // Член коллекции — полный состав менеджера (реквизиты + стандартные
+    // методы), а не голый псевдоним `XМенеджер`: иначе `Справочники.X`
+    // через `checkExpr` приходит без методов и вызов падает в `Любой`.
     const members = managerAliases.map((alias) => {
-      const target = this.typeAliases.get(alias.toLowerCase());
-      const type = target ? this.resolveAliasCached(alias, target.decl.type) : T.ANY;
-      return { name: alias, type };
+      const manager = this.managerStructOf(alias);
+      return { name: alias, type: (manager as T.Type | null) ?? T.ANY };
     });
     return {
       kind: "Struct",
@@ -2667,8 +2693,14 @@ export class Checker {
     if (refType && refType.kind === "Struct") {
       for (const [k, f] of refType.fields) fields.set(k, f);
     }
-    // Стандартные методы: возвращают ту же ссылку.
-    const self = fields.size > 0 ? { ...(refType as T.StructType), meta: ref } : T.ANY;
+    // Стандартные методы возвращают ту же ссылку. Ссылку берём и при пустой
+    // заглушке: во время ленивого вывода (`inferReturnType`) `platformTypeMap`
+    // восстанавливается снапшотом, реквизиты ещё не подгружены — но тип
+    // «СправочникСсылка.X» от этого не перестаёт быть известным.
+    const self: T.Type =
+      ref !== undefined
+        ? { ...(refType?.kind === "Struct" ? refType : { kind: "Struct" as const, fields: new Map() }), meta: ref }
+        : T.ANY;
     for (const [method, sig] of STANDARD_MANAGER_METHODS) {
       const fn: T.FunctionType = {
         kind: "Function",
