@@ -96,6 +96,22 @@ export interface QueryWithTypes {
   span: Span;
 }
 
+/**
+ * Стандартные методы менеджера объекта: возврат `"self"` — ссылка на этот
+ * же объект (`НайтиПоНаименованию` → `СправочникСсылка.X`).
+ */
+const STANDARD_MANAGER_METHODS: [string, { params: T.Type[] | null; returnType: T.Type | "self" }][] = [
+  ["найтипокоду", { params: [T.STRING], returnType: "self" }],
+  ["найтипонаименованию", { params: [T.STRING, T.BOOLEAN], returnType: "self" }],
+  ["найтипокодуинаименованию", { params: [T.STRING, T.STRING], returnType: "self" }],
+  ["найтипореквизиту", { params: [T.STRING, T.ANY], returnType: "self" }],
+  ["создатьэлемент", { params: null, returnType: "self" }],
+  ["создатьгруппу", { params: null, returnType: "self" }],
+  ["получитьссылку", { params: null, returnType: "self" }],
+  ["пустаяссылка", { params: null, returnType: "self" }],
+  ["предопределенный", { params: null, returnType: "self" }],
+];
+
 export class Checker {
   private readonly scopes: Map<string, Binding>[] = [];
   /**
@@ -677,9 +693,13 @@ export class Checker {
         const calleeT = this.inferExprType(e.callee);
         // `Справочники.X.Метод(...)` — вызов члена менеджера из деклараций.
         if (e.callee.kind === "PropertyAccessExpression") {
-          const manager = this.managerOfCollectionObject(e.callee.object);
+          const manager = this.managerTypeFromCollection(e.callee.object) ?? this.managerOfCollectionObject(e.callee.object);
           if (manager && manager.kind === "Struct" && manager.fields.size > 0) {
             const member = this.structField(manager, e.callee.property);
+            if (!member) {
+              const bound = this.managerMemberBinding(e.callee.object, e.callee.property);
+              if (bound) return bound;
+            }
             if (member && member.kind === "Function") {
               if (member.typeParams && member.typeParams.length > 0) {
                 const env = new Map<string, T.Type>();
@@ -729,7 +749,9 @@ export class Checker {
       }
       case "PropertyAccessExpression": {
         // Менеджер коллекции (`Справочники.X`) и его члены — из деклараций.
-        const manager = this.managerOfCollectionObject(e.object);
+        // Приоритет — привязка `#1c Справочники.X`: у неё полный состав
+        // (реквизиты + стандартные методы, возвращающие ссылку).
+        const manager = this.managerOfCollectionObject(e.object) ?? this.managerTypeFromCollection(e.object);
         if (manager && manager.kind === "Struct" && e.object.kind === "PropertyAccessExpression") {
           if (manager.fields.size > 0) {
             const field = this.structField(manager, e.property);
@@ -2572,25 +2594,91 @@ export class Checker {
       if (parts.length === 2 && parts[0] === collection) managerAliases.push(alias);
     }
     if (managerAliases.length === 0) return null;
-    // Псевдоним менеджера может ещё не резолвиться (цикл `Менеджер` ↔
-    // `СправочникСсылка`): заглушка в кэше `resolveAliasCached` — это тоже
-    // «структура/неизвестно», а не повод вернуть `Любой`.
-    const types = managerAliases.map((alias) => {
-      const target = this.typeAliases.get(alias.toLowerCase());
-      return target
-        ? this.asMeta(this.resolveAliasCached(alias, target.decl.type), alias)
-        : T.ANY;
-    });
-    if (types.length === 1) return types[0]!;
+    // Псевдоним менеджера (`XМенеджер = X.Менеджер`) резолвить нельзя:
+    // `X` в декларациях не объявлен, и заглушка псевдонима затрёт сам
+    // менеджер. Состав собираем из ссылки (`#1c СправочникСсылка.X`) —
+    // реквизиты, по которым идёт отбор в `НайтиПоНаименованию`/`НайтиПоКоду`.
+    // `Справочники` — коллекция: члены — сами менеджеры по именам объектов
+    // (`Справочники.Склады` → состав менеджера). Один менеджер сюда не
+    // подставляем: иначе `Справочники.X` получил бы реквизиты первого объекта.
     const members = managerAliases.map((alias) => {
       const target = this.typeAliases.get(alias.toLowerCase());
       const type = target ? this.resolveAliasCached(alias, target.decl.type) : T.ANY;
-      return { name: alias.split(".").pop() ?? alias, type };
+      return { name: alias, type };
     });
     return {
       kind: "Struct",
       fields: new Map(members.map((m) => [m.name.toLowerCase(), { name: m.name, key: m.name.toLowerCase(), type: m.type, optional: false }])),
     };
+  }
+
+  /**
+   * Член менеджера по привязкам деклараций: `Справочники.X.<член>` —
+   * реквизит ссылки (`#1c СправочникСсылка.X`) или сам менеджер
+   * (`#1c Справочники.X`, когда `X` однобуквенный псевдоним).
+   */
+  private managerMemberBinding(object: A.Expr, property: string): T.Type | null {
+    if (object.kind !== "PropertyAccessExpression") return null;
+    const root = object.object;
+    if (root.kind !== "NameExpression" || !this.isMetaCollection(root.name)) return null;
+    const key = `${root.name.toLowerCase()}.${object.property.toLowerCase()}.${property.toLowerCase()}`;
+    const direct = this.platformTypeMap.get(key);
+    if (direct) {
+      const t = this.typeAliases.get(direct.toLowerCase());
+      return t ? this.asMeta(this.resolveAliasCached(direct, t.decl.type), key) : T.ANY;
+    }
+    const sameName = this.platformTypeMap.get(`${root.name.toLowerCase()}.${property.toLowerCase()}`);
+    if (sameName) {
+      const t = this.typeAliases.get(sameName.toLowerCase());
+      return t ? this.asMeta(this.resolveAliasCached(sameName, t.decl.type), sameName) : T.ANY;
+    }
+    return null;
+  }
+
+  /**
+   * `Справочники.X` (узлом) — состав менеджера из деклараций:
+   * реквизиты ссылки и стандартные методы (`НайтиПоНаименованию` → ссылка).
+   */
+  private managerTypeFromCollection(object: A.Expr): T.Type | null {
+    if (object.kind !== "PropertyAccessExpression") return null;
+    const root = object.object;
+    if (root.kind !== "NameExpression" || !this.isMetaCollection(root.name)) return null;
+    const alias = this.platformTypeMap.get(`${root.name.toLowerCase()}.${object.property.toLowerCase()}`);
+    return alias ? this.managerStructOf(alias) : null;
+  }
+
+  /**
+   * Состав менеджера `X` по привязкам деклараций: реквизиты ссылки
+   * (`#1c СправочникСсылка.X = XСсылка`) + стандартные методы менеджера.
+   */
+  private managerStructOf(managerAlias: string): T.StructType | null {
+    const base = managerAlias.toLowerCase();
+    if (!base.endsWith("менеджер")) return null;
+    const name = base.slice(0, -"менеджер".length);
+    const ref =
+      this.platformTypeMap.get(`справочникссылка.${name}`) ??
+      this.platformTypeMap.get(`документссылка.${name}`) ??
+      this.platformTypeMap.get(`планобменассылка.${name}`);
+    const refAlias = ref ? this.typeAliases.get(ref.toLowerCase()) : undefined;
+    const refType = refAlias
+      ? this.aliasPlaceholders.get(ref!.toLowerCase()) ?? this.resolveAliasCached(ref!, refAlias.decl.type)
+      : undefined;
+    const fields = new Map<string, T.StructField>();
+    if (refType && refType.kind === "Struct") {
+      for (const [k, f] of refType.fields) fields.set(k, f);
+    }
+    // Стандартные методы: возвращают ту же ссылку.
+    const self = fields.size > 0 ? { ...(refType as T.StructType), meta: ref } : T.ANY;
+    for (const [method, sig] of STANDARD_MANAGER_METHODS) {
+      const fn: T.FunctionType = {
+        kind: "Function",
+        params: sig.params,
+        returnType: sig.returnType === "self" ? self : sig.returnType,
+      };
+      const display = method.charAt(0).toUpperCase() + method.slice(1);
+      fields.set(method, { name: display, key: method, type: fn, optional: false });
+    }
+    return fields.size > 0 ? { kind: "Struct", fields } : null;
   }
 
   /** Имя псевдонима/привязки, использованное как тип (`Новый X`). */
@@ -2674,8 +2762,9 @@ export class Checker {
     const key = `${root.name.toLowerCase()}.${object.property.toLowerCase()}`;
     const alias = this.platformTypeMap.get(key);
     if (!alias) return null;
-    const target = this.typeAliases.get(alias.toLowerCase());
-    return target ? this.asMeta(this.resolveAliasCached(alias, target.decl.type), key) : null;
+    // Состав менеджера (реквизиты + стандартные методы `…→ссылка`), а не
+    // пустой псевдоним `XМенеджер = X.Менеджер`.
+    return this.managerStructOf(alias);
   }
 
   /** Поле структуры по имени (без учёта регистра), опциональные — `| Неопределено`. */

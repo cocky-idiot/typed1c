@@ -106,7 +106,13 @@ export function referenceMembers(platformKey: string, decls: readonly string[]):
   }
   const alias = maps.get(platformKey);
   if (!alias) return null;
-  const fields = structures.get(alias.toLowerCase());
+  // `#1c Справочники.X = XМенеджер` — менеджер: берём реквизиты ссылки
+  // (`#1c СправочникСсылка.X`), они же — поля отбора.
+  const refAlias = alias.toLowerCase().endsWith("менеджер")
+    ? maps.get(`справочникссылка.${platformKey.slice(platformKey.indexOf(".") + 1)}`) ??
+      maps.get(`документссылка.${platformKey.slice(platformKey.indexOf(".") + 1)}`)
+    : undefined;
+  const fields = structures.get((refAlias ?? alias).toLowerCase());
   if (!fields) return null;
   const members = new Map<string, T.Type>();
   for (const f of fields) members.set(f.name, f.type ? simpleType(f.type) : T.ANY);

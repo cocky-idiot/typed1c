@@ -313,7 +313,9 @@ export function typeToString(t: Type): string {
     case "Struct": {
       // Тип из метаданных (`#1c СправочникСсылка.X`): показываем имя 1С,
       // а не перечисление реквизитов; объект — в исходном написании.
-      if (t.meta) return metaDisplayName(t.meta, t.metaObject);
+      if (t.meta) {
+        return metaDisplayName(t.meta, t.metaObject);
+      }
       const fields = [...t.fields.values()]
         .map((f) => `${f.name}${f.optional ? "?" : ""}: ${typeToString(f.type)}`)
         .join(", ");

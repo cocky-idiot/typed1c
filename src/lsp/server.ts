@@ -852,6 +852,14 @@ export class TypedBslServer {
     return { kind: "SourceFile", file: res.file.file, items, span: res.file.span };
   }
 
+  /**
+   * Написание типа метаданных в виде 1С: для привязки `#1c` — имя объекта
+   * из деклараций (`СправочникСсылка.Склады`), иначе — префикс по таблице.
+   */
+  private displayMeta(type: T.Type): T.Type {
+    return type.kind === "Struct" && type.meta ? this.withMetaDisplay(type) : type;
+  }
+
   /** Тип по привязке `#1c <ключ>` из деклараций (`СправочникСсылка.Склады`). */
   private metaTypeByPlatformKey(key: string): T.Type | null {
     const aliases = this.typeAliasesWithMeta();
@@ -860,7 +868,13 @@ export class TypedBslServer {
         if (item.kind !== "PlatformTypeMap") continue;
         if (item.platformName.toLowerCase() !== key.toLowerCase()) continue;
         const body = aliases.get(item.aliasName.toLowerCase());
-        return body ? resolveTypeForLsp(body, aliases) : null;
+        if (!body) return null;
+        const type = resolveTypeForLsp(body, aliases);
+        // Подпись: `СправочникСсылка.X` по привязке (с исходным написанием).
+        if (type.kind === "Struct") {
+          return this.withMetaDisplay({ ...type, meta: item.platformName.toLowerCase() });
+        }
+        return type;
       }
     }
     return null;
@@ -887,7 +901,7 @@ export class TypedBslServer {
     const key = managerRefKeyOf(name, text, offset);
     if (key) {
       const ref = this.metaTypeByPlatformKey(key);
-      if (ref) return ref;
+      if (ref) return ref.kind === "Struct" ? this.withMetaDisplay(ref) : ref;
     }
     return null;
   }
@@ -973,6 +987,8 @@ export class TypedBslServer {
     const dot = meta.indexOf(".");
     if (dot < 0) return type;
     const prefix = META_DISPLAY.get(meta.slice(0, dot).toLowerCase()) ?? meta.slice(0, dot);
+    // Имя объекта: для привязки — исходное написание (`Склады`), но если
+    // привязка составная (реквизит ссылается на менеджер), берём ключ.
     const object = this.platformNames.get(meta.toLowerCase()) ?? type.metaObject ?? meta.slice(dot + 1);
     return { ...type, meta: `${prefix}.${object}`, metaObject: object };
   }
@@ -1161,7 +1177,16 @@ function managerRefKeyOf(name: string, text: string, offset: number): string | n
   const parts = callee.split(".");
   const refPrefix = (collection: string): string =>
     collection === "документы" ? "документссылка" : collection === "планыобмена" ? "планобменассылка" : "справочникссылка";
-  // `Справочники.X.Метод(` — ссылка на X.
+  // `Справочники.X.Метод(` — ссылка на X (`Метод` — имя метода менеджера).
+  if (parts.length >= 3) {
+    const collection = parts[parts.length - 3]!.toLowerCase();
+    const object = parts[parts.length - 2]!;
+    if (["справочники", "документы", "планыобмена"].includes(collection)) {
+      return `${refPrefix(collection)}.${object.toLowerCase()}`;
+    }
+  }
+  // `Х = Справочники.X` — сама ссылка (`НайтиПоНаименованию` и др. тоже
+  // возвращают её). Последнее звено — объект, без метода.
   if (parts.length >= 2) {
     const collection = parts[parts.length - 2]!.toLowerCase();
     if (["справочники", "документы", "планыобмена"].includes(collection)) {

@@ -117,6 +117,25 @@ function capitalize(name: string): string {
 
 const MANAGER_COLLECTIONS = ["справочники", "документы", "планыобмена"];
 
+/**
+ * Значение последнего присваивания `name = <выражение>` до позиции.
+ * Присваивание — только в начале строки (после отступа): `Сообщить(Скл = …)`
+ * в 1С не присваивание.
+ */
+function lastAssignmentValue(before: string, name: string): string | null {
+  let value: string | null = null;
+  for (const line of before.split("\n")) {
+    const text = line.trim();
+    const at = text.toLowerCase().indexOf(`${name.toLowerCase()} =`);
+    if (at < 0) continue;
+    const rest = text.slice(at + name.length + 1).trim();
+    if (!rest.startsWith("=")) continue;
+    const m = /^([A-Za-zА-Яа-яЁё_][A-Za-zА-Яа-яЁё0-9_.]*)/.exec(rest.slice(1).trim());
+    if (m) value = m[1]!;
+  }
+  return value;
+}
+
 /** Позиция (0-based line/character) → смещение в тексте. */
 function offsetOf(text: string, line: number, character: number): number {
   const lines = text.split("\n");
@@ -147,7 +166,7 @@ export function managerPathItems(
   // 1) Прямой путь до курсора: само имя коллекции (`Справочники.`) или
   //    менеджер (`Справочники.Склады.`).
   // Префикс набираемого объекта тоже учитывается: `Справочники.Скл|`.
-  const direct = /([A-Za-zА-Яа-яЁё_][A-Za-zА-Яа-яЁё0-9_]*(?:\.[A-Za-zА-Яа-яЁё_][A-Za-zА-Яа-яЁё0-9_]*)*)\.([A-Za-zА-Яа-яЁё_0-9]*)$/.exec(before);
+  const direct = /(?<![A-Za-zА-Яа-яЁё0-9_.])([A-Za-zА-Яа-яЁё_][A-Za-zА-Яа-яЁё0-9_]*(?:\.[A-Za-zА-Яа-яЁё_][A-Za-zА-Яа-яЁё0-9_]*)*)\.([A-Za-zА-Яа-яЁё_0-9]*)$/.exec(before);
   if (direct) {
     const prefix = direct[2] ?? "";
     const parts = direct[1]!.split(".");
@@ -169,25 +188,29 @@ export function managerPathItems(
 
   // 2) Переменная — приёмник-выражение (`Склад.`), назначенная от менеджера:
   //    `Склад = Справочники.Склады.НайтиПоНаименованию(…)`.
-  const receiver = /([A-Za-zА-Яа-яЁё_][A-Za-zА-Яа-яЁё0-9_]*)\.$/.exec(before);
+  const receiver = /(?<![A-Za-zА-Яа-яЁё0-9_.])([A-Za-zА-Яа-яЁё_][A-Za-zА-Яа-яЁё0-9_]*)\.$/.exec(before);
   if (!receiver) return null;
   const name = receiver[1]!;
-  const esc = name.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-  const assign = new RegExp(`(?:^|[\\n;])\\s*${esc}\\s*=\\s*([A-Za-zА-Яа-яЁё_][A-Za-zА-Яа-яЁё0-9_.]*)`, "giu");
+  const assigned = lastAssignmentValue(before, name);
+  if (!assigned) return null;
+  const parts = assigned.split(".");
 
-  let call: RegExpExecArray | null = null;
-  for (let m = assign.exec(before); m; m = assign.exec(before)) call = m;
-  if (!call) return null;
-  const parts = call[1]!.split(".");
-
-  // 2а) Стандартный метод менеджера: `Справочники.X.НайтиПоНаименованию(` —
-  //     возвращает ссылку `СправочникСсылка.X`; показываем её члены.
-  if (parts.length === 3) {
-    const collection0 = parts[0]!;
-    const object0 = parts[1]!;
+  // 2а) `Справочники.X` (менеджер или его метод, возвращающий ссылку) —
+  //     в декларациях он привязан к `XМенеджер`, но состав берём у ссылки.
+  // Объект — последнее звено, которое есть среди объектов коллекции
+  // (`Справочники.Склады.НайтиПоНаименованию` → `Склады`).
+  const known = collectionObjectNames(decls);
+  const objectIndex = parts.findIndex((p) => known.has(p.toLowerCase()));
+  if (objectIndex > 0) {
+    const collection0 = parts[objectIndex - 1]!;
+    const object0 = parts[objectIndex]!;
     if (MANAGER_COLLECTIONS.includes(collection0.toLowerCase())) {
+      // Члены ссылки + методы менеджера (без дублей).
       const ref = refMembers(collection0, object0, decls);
-      if (ref) return ref;
+      const manager = managerItems(`${collection0}.${object0}`, decls);
+      const merged = [...(ref ?? []), ...(manager ?? [])];
+      const seen = new Set<string>();
+      return merged.filter((i) => (seen.has(i.label.toLowerCase()) ? false : (seen.add(i.label.toLowerCase()), true)));
     }
   }
 
@@ -200,11 +223,19 @@ export function managerPathItems(
     const key = `${ref[1]!.toLowerCase()}.${ref[2]!.trim().toLowerCase()}`;
     return refMembers(ref[1]!, ref[2]!, decls, key);
   }
-  if (parts.length < 3) return null;
-  const object = parts[parts.length - 2]!;
-  const collection = parts[parts.length - 3]!;
-  if (!MANAGER_COLLECTIONS.includes(collection.toLowerCase())) return null;
-  return managerItems(`${collection}.${object}`, decls);
+  return null;
+}
+
+/** Имена объектов коллекций из деклараций (`Справочники.X` → `x`). */
+function collectionObjectNames(decls: readonly string[]): Set<string> {
+  const out = new Set<string>();
+  for (const decl of decls) {
+    for (const line of decl.split("\n")) {
+      const m = /^\s*#1c\s+(?:Справочники|Документы|ПланыОбмена)\.([A-Za-zА-Яа-яЁё_][A-Za-zА-Яа-яЁё0-9_]*)\s*=/iu.exec(line);
+      if (m) out.add(m[1]!.toLowerCase());
+    }
+  }
+  return out;
 }
 
 /** Объекты коллекции менеджеров (`Справочники.` → `Склады`, `Валюты`, …). */
@@ -230,7 +261,16 @@ function collectionObjects(collection: string, decls: readonly string[]): Comple
 
 /** Члены ссылки на объект (`СправочникСсылка.X`): реквизиты и методы. */
 function refMembers(prefix: string, objectName: string, decls: readonly string[], key?: string): CompletionItem[] | null {
-  const members = referenceMembers(key ?? `${prefix.toLowerCase()}.${objectName.trim().toLowerCase()}`.replace(/\s+/g, ""), decls);
+  const refPrefix =
+    prefix.toLowerCase() === "документы"
+      ? "документссылка"
+      : prefix.toLowerCase() === "планыобмена"
+        ? "планобменассылка"
+        : "справочникссылка";
+  const members = referenceMembers(
+    key ?? `${refPrefix}.${objectName.trim().toLowerCase()}`.replace(/\s+/g, ""),
+    decls,
+  );
   if (!members) return null;
   return [...members].map(([name, type]) => ({
     label: name,
