@@ -108,6 +108,27 @@ function activate(context) {
   // Команда «проверить дополнение»: печатает в Output, что отдал LSP
   // для позиции курсора — иначе VS Code молча показывает «нет предложений».
   context.subscriptions.push(
+    // Диагностика подсказок: что VS Code знает про язык и настройки.
+    vscode.commands.registerCommand("typedbsl.suggestSettings", async () => {
+      const cfg = vscode.workspace.getConfiguration();
+      const keys = [
+        "editor.quickSuggestions",
+        "editor.suggestOnTriggerCharacters",
+        "editor.wordBasedSuggestions",
+        "editor.suggest.showMethods",
+        "editor.suggest.showProperties",
+        "editor.suggest.snippetsPreventQuickSuggestions",
+        "editor.quickSuggestionsDelay",
+        "editor.suggest.enabled",
+        "[tsl]",
+      ];
+      const lines = keys.map((k) => {
+        const v = cfg.inspect(k);
+        return `${k}: default=${JSON.stringify(v?.defaultValue)} user=${JSON.stringify(v?.globalValue)} workspace=${JSON.stringify(v?.workspaceValue)}`;
+      });
+      const doc = await vscode.workspace.openTextDocument({ language: "markdown", content: "```\n" + lines.join("\n") + "\n```" });
+      await vscode.window.showTextDocument(doc, { preview: true });
+    }),
     vscode.commands.registerCommand("typedbsl.debugCompletion", async () => {
       const editor = vscode.window.activeTextEditor;
       if (!editor || editor.document.languageId !== "tsl") return;

@@ -93,6 +93,10 @@
       {
         "command": "typedbsl.debugCompletion",
         "title": "Typed BSL: проверить дополнение в позиции курсора"
+      },
+      {
+        "command": "typedbsl.suggestSettings",
+        "title": "Typed BSL: настройки подсказок VS Code"
       }
     ],
     "menus": {
