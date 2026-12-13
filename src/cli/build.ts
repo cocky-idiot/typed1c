@@ -26,20 +26,25 @@ Usage:
 }
 
 function report(o: BuildOutcome, root: string): void {
-  for (const d of o.diagnostics) process.stderr.write(formatDiagnostic(d) + "\n");
+  // Предупреждения выводятся один раз: в ветке на успехе или на ошибке ниже.
+  void 0;
   const rel = (p: string): string => p.startsWith(root) ? p.slice(root.length + 1) : p;
   if (o.status === "error") {
     const n = o.diagnostics.filter((d) => d.severity === "error").length;
     process.stderr.write(`✖ ${rel(o.tsl)} — ошибок: ${n}\n`);
-    // Предупреждения по модулю (типы не проверены и т.п.) — тоже видны.
-    for (const w of o.diagnostics.filter((d) => d.severity === "warning")) {
-      process.stderr.write(formatDiagnostic(w) + "\n");
+    // Ошибки и предупреждения по модулю — видны и при провале.
+    for (const d of o.diagnostics.filter((x) => x.severity === "error" || x.severity === "warning")) {
+      process.stderr.write(formatDiagnostic(d) + "\n");
     }
   } else if (o.status === "blocked") {
     process.stderr.write(`✖ ${rel(o.tsl)} → ${rel(o.bsl)}: ${o.reason} (захват: tsl adopt ${rel(o.bsl)})\n`);
   } else if (o.status === "unchanged") {
     process.stdout.write(`= ${rel(o.tsl)} → ${rel(o.bsl)}\n`);
   } else {
+    // Предупреждения — тоже видны (для успешной сборки).
+    for (const w of o.diagnostics.filter((d) => d.severity === "warning")) {
+      process.stderr.write(formatDiagnostic(w) + "\n");
+    }
     process.stdout.write(`+ ${rel(o.tsl)} → ${rel(o.bsl)} (${o.kind})\n`);
   }
 }
@@ -91,6 +96,7 @@ function main(): number {
     : buildProject(project, { force, lineMap, dry: check });
   for (const o of outcomes) report(o, project.root);
   const failed = outcomes.some((o) => o.status === "error" || o.status === "blocked");
+  if (process.env.BDBG) for (const o of outcomes) console.error("OUT", o.status, o.tsl);
   const written = outcomes.filter((o) => o.status === "written").length;
   process.stdout.write(`\nМодулей: ${outcomes.length}, записано: ${written}${check ? " (проверка)" : ""}\n`);
   return failed ? 1 : 0;

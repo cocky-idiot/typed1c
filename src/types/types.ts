@@ -96,6 +96,8 @@ export interface StructType {
    * привязку `#1c`); такие структуры статичны, опечатка в поле — ошибка.
    */
   meta?: string;
+  /** Псевдоним, чьи поля ещё вычисляются (заглушка для взаимных ссылок). */
+  alias?: string;
 }
 
 export interface UnionType {

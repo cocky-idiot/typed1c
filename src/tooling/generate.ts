@@ -562,6 +562,7 @@ export function renderDeclarations(objects: ObjectDecl[], options: RenderOptions
     const k = o.name.toLowerCase();
     aliasCount.set(k, (aliasCount.get(k) ?? 0) + 1);
   }
+  mapsRefs = [];
   const out: string[] = [
     "// Сгенерировано Typed BSL (tsl decls) из выгрузки метаданных конфигурации.",
     "// Не редактировать вручную — перегенерируется.",
@@ -606,6 +607,8 @@ export function renderDeclarations(objects: ObjectDecl[], options: RenderOptions
     for (const ps of obj.parameterStructs) out.push(renderParameterStruct(obj.name, ps));
     if (managerAliases || obj.routines.length > 0 || obj.parameterStructs.length > 0) out.push("");
   }
+  // Ссылки `XСсылкаДанные` — после всех типов: псевдонимы разрешаются лениво.
+  out.push(...mapsRefs);
   return out.join("\n");
 }
 
@@ -615,6 +618,8 @@ export function renderDeclarations(objects: ObjectDecl[], options: RenderOptions
  */
 /** Имена объектов, для которых генерируются структуры (в нижнем регистре). */
 let knownObjectNames = new Set<string>();
+/** Привязки `#1c XСсылкаДанные = XСсылка` — после всех типов. */
+let mapsRefs: string[] = [];
 
 function renderReferenceStructs(obj: ObjectDecl): { types: string; maps: string } | null {
   const refParts = platformRefParts(obj.kind);
@@ -626,23 +631,32 @@ function renderReferenceStructs(obj: ObjectDecl): { types: string; maps: string 
     if (values.length === 0) return null;
     const valueType = `${obj.name}Значение`;
     const holder = `${obj.name}Значения`;
+    // Значение перечисления — структура, у которой непустое ровно одно поле
+    // (имя значения). Все поля вариантов обязательны, чтобы `.Имя` всегда был.
     const fields = values.map((v) => `\t${safeFieldName(v)}: ${valueType}`);
+    const enumFields = [
+      "\tИмя: Строка",
+      "\tНаименование: Строка",
+      `\tПредставление: Строка`,
+      ...values.map((v) => `\t${safeFieldName(v)}: ${valueType}`),
+    ];
     const types =
-      `Тип ${valueType} = Структура<{\n\tИмя: Строка,\n\tНаименование: Строка\n}>;\n` +
+      `Тип ${valueType} = Структура<{\n${enumFields.join(",\n")}\n}>;\n` +
       `Тип ${holder} = Структура<{\n${fields.join(",\n")}\n}>;`;
-    const maps = `#1c Перечисления.${obj.name} = ${holder};`;
+    // Ссылочные поля структур пишутся как `X.ЗначениеДанные` — даём привязку.
+    const maps = `#1c Перечисления.${obj.name} = ${holder};\n#1c Перечисления.${obj.name}ЗначениеДанные = ${valueType};`;
     return { types, maps };
   }
   // Поля структуры разделяются запятыми (как в синтаксисе структуры).
   const fields = obj.attributes.map((a) => `\t${safeFieldName(a.name)}: ${renderRefType(a.type)}`);
   if (fields.length === 0) return null;
+  // `XСсылка` — структура реквизитов; `XСсылкаДанные` ссылается на неё.
+  // Псевдонимы `Тип A = B` разрешаются лениво: ссылки на объекты, объявленные
+  // позже (внутри тех же реквизитов), не дают «Неизвестный тип».
   const baseName = `${obj.name}${refParts.suffix}`;
   const structName = `${baseName}Данные`;
-  // Алиас `XСсылка` — сама структура реквизитов; `XСсылкаДанные` оставлен для
-  // ссылочных полей внутри структур.
-  const struct =
-    `Тип ${baseName} = Структура<{\n${fields.join(",\n")}\n}>;\n` +
-    `Тип ${structName} = ${baseName};`;
+  const struct = `Тип ${baseName} = Структура<{\n${fields.join(",\n")}\n}>;`;
+  mapsRefs.push(`#1c ${refParts.prefix}.${obj.name}Данные = ${baseName};`);
   // Табличные части: отдельные структуры `X.<ТЧ>`, доступные в запросах как
   // `Справочник.X.<ТЧ>`.
   const tsTypes = obj.tabularSections.map((ts) => {

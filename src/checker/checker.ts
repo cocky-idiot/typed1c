@@ -300,9 +300,11 @@ export class Checker {
     if (cached) return cached;
 
     const placeholder = this.aliasPlaceholders.get(key);
-    if (placeholder) return placeholder;
+    // Только сам псевдоним — заглушка (его поля ещё вычисляются); остальные
+    // ранние ссылки (`XСсылкаДанные` на `XСсылка`) — «неизвестно», не заглушка.
+    if (placeholder && placeholder.alias === key) return placeholder;
 
-    const hole: T.StructType = { kind: "Struct", fields: new Map() };
+    const hole: T.StructType = { kind: "Struct", fields: new Map(), alias: key };
     this.aliasPlaceholders.set(key, hole);
     try {
       const resolved = this.resolveType(body);
@@ -364,6 +366,11 @@ export class Checker {
         }
         const alias = this.resolveAlias(te.parts);
         if (alias) {
+          // Псевдоним, который уже вычисляется (взаимные ссылки, привязка
+          // `XДанные` → `X` изнутри `X`): его полей ещё нет — «неизвестно».
+          if (this.aliasPlaceholders.has(alias.decl.name.toLowerCase()) || this.resolvingTypes.has(alias.decl.name.toLowerCase())) {
+            return this.metaBindingOfParts(te.parts) ?? T.ANY;
+          }
           return this.resolveAliasCached(alias.decl.name, alias.decl.type);
         }
         // Тип конфигурации (`СправочникСсылка.X`, перечисление) по привязке
@@ -371,12 +378,28 @@ export class Checker {
         const bound = this.metaBindingOfParts(te.parts);
         if (bound) return bound;
         // Платформенное имя, для которого есть декларация из конфигурации.
+        // Привязка может ссылаться на псевдоним, который встретится позже
+        // (`XСсылкаДанные` в реквизитах, объявленный ниже) — тогда это тип
+        // самого платформенного имени: его разберёт `metaBindingOfParts`.
         const mapped = this.platformTypeMap.get(te.parts.join(".").toLowerCase());
         if (mapped) {
           const target = this.typeAliases.get(mapped.toLowerCase());
-          if (target) return this.resolveAliasCached(mapped, target.decl.type);
+          if (target) {
+            // Псевдоним ещё вычисляется (встретился раньше) — его полей нет.
+            if (this.aliasPlaceholders.has(mapped.toLowerCase()) || this.resolvingTypes.has(mapped.toLowerCase())) {
+              return this.metaBindingOfParts(te.parts) ?? T.ANY;
+            }
+            return this.resolveAliasCached(mapped, target.decl.type);
+          }
+          return this.metaBindingOfParts(te.parts) ?? T.ANY;
         }
         const resolved = resolveTypeName(te.parts);
+        // Ссылочные «…Данные»-типы (`XСсылкаДанные`, `XЗначениеДанные`) — это
+        // формула деклараций: если псевдоним не разрешился сейчас (цикл/вперёд-
+        // ссылка), тип «неизвестен», а не ошибка.
+        if (resolved.kind === "Unknown" && te.parts.length === 1 && /(Ссылка|Значение)Данные$/u.test(te.parts[0]!)) {
+          return T.ANY;
+        }
         // Квалифицированное платформенное имя — допустимая динамика.
         if (resolved.kind === "Unknown" && te.parts.length === 1) {
           const key = `${te.span.file}:${te.span.start.offset}`;
