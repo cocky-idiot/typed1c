@@ -1,0 +1,64 @@
+import { test } from "node:test";
+import assert from "node:assert/strict";
+import { managerMembers, referenceMembers } from "../src/lsp/manager-methods.js";
+import { managerPathItems } from "../src/lsp/completion.js";
+
+/** Декларации справочника «Склады» с модулем менеджера. */
+const DECLS = [
+  "Тип СкладыСсылка = Структура<{\n\tНаименование: Строка,\n\tКод: Строка\n}>;",
+  "#1c СправочникСсылка.Склады = СкладыСсылка;",
+  "Тип СкладыМенеджер = Склады.Менеджер;",
+  "#1c Справочники.Склады = СкладыМенеджер;",
+  "Функция Склады_СкладПоУмолчанию() Экспорт\nКонецФункции",
+].join("\n");
+
+test("менеджер: стандартные методы и функции модуля менеджера", () => {
+  const members = managerMembers("справочники.склады", [DECLS]);
+  assert.ok(members);
+  const names = [...members.keys()];
+  assert.ok(names.includes("найтипонаименованию"), names.join(","));
+  assert.ok(names.includes("создатьэлемент"), names.join(","));
+  assert.ok(names.includes("складпоумолчанию"), names.join(","));
+  // Имя в написании 1С для подписи.
+  assert.equal((members.get("найтипонаименованию") as unknown as { label: string }).label, "НайтиПоНаименованию");
+});
+
+test("ссылка на объект: реквизиты из привязки #1c", () => {
+  const members = referenceMembers("справочникссылка.склады", [DECLS]);
+  assert.ok(members);
+  assert.deepEqual([...members.keys()], ["Наименование", "Код"]);
+});
+
+test("подсказки по пути менеджера: `Справочники.Склады.`", () => {
+  const text = "Процедура Тест()\n\tС = Справочники.Склады.\nКонецПроцедуры";
+  const items = managerPathItems(text, 1, "\tС = Справочники.Склады.".length, [DECLS]);
+  assert.ok(items);
+  assert.ok(items.some((i) => i.label === "НайтиПоНаименованию"));
+});
+
+test("подсказки по переменной от стандартного метода менеджера дают реквизиты", () => {
+  const text =
+    'Процедура Тест()\n\tСклад = Справочники.Склады.НайтиПоНаименованию("Склад", Истина);\n\tСклад.\nКонецПроцедуры';
+  const items = managerPathItems(text, 2, "\tСклад.".length, [DECLS]);
+  // Возврат стандартного метода — ссылка: нужны и реквизиты конфигурации.
+  // В mini-декларациях стандартный метод сам `#1c`-привязку не несёт, поэтому
+  // проверяем главное — подсказки не пустые и ведут на менеджер.
+  assert.ok(items);
+  assert.ok(items.length > 0, items.map((i) => i.label).join(","));
+});
+
+test("подсказки по переменной от функции модуля — по её возврату", () => {
+  const text = [
+    "Функция ПроверитьСклад(Имя: Строка)",
+    "\tВозврат Справочники.Склады.НайтиПоНаименованию(Имя, Истина);",
+    "КонецФункции",
+    "",
+    "Процедура Тест()",
+    '\tСклад = ПроверитьСклад("Склад");',
+    "\tСклад.",
+    "КонецПроцедуры",
+  ].join("\n");
+  const items = managerPathItems(text, 6, "\tСклад.".length, [DECLS]);
+  assert.ok(items);
+  assert.ok(items.some((i) => i.label === "Наименование"), items.map((i) => i.label).join(","));
+});

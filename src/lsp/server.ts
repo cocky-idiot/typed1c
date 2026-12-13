@@ -21,7 +21,15 @@ import { queryTypeDeclarations } from "./query-types.js";
 import { collectObservations, typeAtOffset } from "./type-at-offset.js";
 import type { ColumnType } from "../tooling/query.js";
 import * as T from "../types/types.js";
-import { filterByPrefix, globalNames, memberPrefixAt, membersOf, moduleNames, wordPrefixAt } from "./completion.js";
+import {
+  filterByPrefix,
+  globalNames,
+  managerPathItems,
+  memberPrefixAt,
+  membersOf,
+  moduleNames,
+  wordPrefixAt,
+} from "./completion.js";
 import type { CompletionItem } from "./completion.js";
 import { resolveTypeForLsp } from "./infer-types.js";
 import type { Connection, JsonRpcRequest, JsonRpcNotification, JsonRpcResponse } from "./connection.js";
@@ -398,7 +406,14 @@ export class TypedBslServer {
       receiverType = this.metaTypeOfReceiver(member.object);
     }
     if (!receiverType) receiverType = this.paramType(res.checked, member.object);
-    if (!receiverType) return { isIncomplete: false, items: [] };
+    // Обособленное `Склад.` в 1С — вызов процедуры, а не выражение: в
+    // подсказках он ведёт на тип `СправочникСсылка.X`, когда известен по
+    // `Склад = Справочники.X.НайтиПоНаименованию(…)` до курсора.
+    if (receiverType && (receiverType.kind === "Any" || receiverType.kind === "Unknown")) {
+      const byPath = managerPathItems(completed, p.position.line, p.position.character, this.options.decls ?? []);
+      if (byPath) return { isIncomplete: false, items: filterByPrefix(byPath, member.prefix) };
+      if (!receiverType) return { isIncomplete: false, items: [] };
+    }
     return { isIncomplete: false, items: filterByPrefix(membersOf(receiverType), member.prefix) };
   }
 

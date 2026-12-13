@@ -5,6 +5,7 @@ import type * as A from "../ast/nodes.js";
 import * as T from "../types/types.js";
 import { GLOBALS, methodsFor } from "../checker/platform.js";
 import { canonicalMethodName, collectionKindOf } from "./method-names.js";
+import { managerMembers, referenceMembers } from "./manager-methods.js";
 
 export interface CompletionItem {
   label: string;
@@ -60,8 +61,6 @@ export function membersOf(type: T.Type): CompletionItem[] {
   const bySlug = new Map<string, CompletionItem>();
   for (const item of out) bySlug.set(item.label.toLowerCase(), item);
   return [...bySlug.values()];
-
-  return out;
 }
 
 /**
@@ -116,6 +115,134 @@ function capitalize(name: string): string {
   return name.charAt(0).toUpperCase() + name.slice(1);
 }
 
+const MANAGER_COLLECTIONS = ["справочники", "документы", "планыобмена"];
+
+/** Позиция (0-based line/character) → смещение в тексте. */
+function offsetOf(text: string, line: number, character: number): number {
+  const lines = text.split("\n");
+  let offset = 0;
+  for (let i = 0; i < line && i < lines.length; i++) offset += (lines[i]?.length ?? 0) + 1;
+  return offset + Math.min(character, lines[line]?.length ?? 0);
+}
+
+/**
+ * Члены по тексту до курсора, когда тип приёмника в лёгком проходе
+ * неизвестен (`Любой`), — путь менеджера конфигурации:
+ *
+ *   `С = Справочники.Склады.`                 → тип `СправочникСсылка.X`;
+ *   `Склад = Справочники.Склады.НайтиПоНаименованию(…)` до курсора,
+ *   затем обособленное `Склад.`               → те же члены.
+ *
+ * `null` — это не путь менеджера метаданных.
+ */
+export function managerPathItems(
+  text: string,
+  line: number,
+  character: number,
+  decls: readonly string[],
+): CompletionItem[] | null {
+  const offset = offsetOf(text, line, character);
+  const before = text.slice(0, offset);
+
+  // 1) Прямой путь до курсора: `Справочники.Склады.`.
+  const direct = /([A-Za-zА-Яа-яЁё_][A-Za-zА-Яа-яЁё0-9_]*(?:\.[A-Za-zА-Яа-яЁё_][A-Za-zА-Яа-яЁё0-9_]*)+)\.$/.exec(before);
+  if (direct) {
+    const parts = direct[1]!.split(".");
+    const object = parts.pop()!;
+    const collection = parts.pop()!;
+    if (MANAGER_COLLECTIONS.includes(collection.toLowerCase())) {
+      return managerItems(`${collection}.${object}`, decls);
+    }
+  }
+
+  // 2) Переменная — приёмник-выражение (`Склад.`), назначенная от менеджера:
+  //    `Склад = Справочники.Склады.НайтиПоНаименованию(…)`.
+  const receiver = /([A-Za-zА-Яа-яЁё_][A-Za-zА-Яа-яЁё0-9_]*)\.$/.exec(before);
+  if (!receiver) return null;
+  const name = receiver[1]!;
+  const esc = name.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  const assign = new RegExp(`(?:^|[\\n;])\\s*${esc}\\s*=\\s*([A-Za-zА-Яа-яЁё_][A-Za-zА-Яа-яЁё0-9_.]*)`, "giu");
+
+  let call: RegExpExecArray | null = null;
+  for (let m = assign.exec(before); m; m = assign.exec(before)) call = m;
+  if (!call) return null;
+  const parts = call[1]!.split(".");
+
+  // 2а) Стандартный метод менеджера: `Справочники.X.НайтиПоНаименованию(` —
+  //     возвращает ссылку `СправочникСсылка.X`; показываем её члены.
+  if (parts.length === 3) {
+    const collection0 = parts[0]!;
+    const object0 = parts[1]!;
+    if (MANAGER_COLLECTIONS.includes(collection0.toLowerCase())) {
+      const ref = refMembers(collection0, object0, decls);
+      if (ref) return ref;
+    }
+  }
+
+  // 2б) Функция модуля (`Склад = ПроверитьСклад(…)`): аннотация возврата
+  //     в заголовке функции этого же файла.
+  if (parts.length === 1) {
+    const body = functionBodyReturns(text, parts[0]!);
+    const ref = body && /^(СправочникСсылка|ДокументСсылка|ПланОбменаСсылка)\.(.+)$/iu.exec(body);
+    if (!ref) return null;
+    const key = `${ref[1]!.toLowerCase()}.${ref[2]!.trim().toLowerCase()}`;
+    return refMembers(ref[1]!, ref[2]!, decls, key);
+  }
+  if (parts.length < 3) return null;
+  const object = parts[parts.length - 2]!;
+  const collection = parts[parts.length - 3]!;
+  if (!MANAGER_COLLECTIONS.includes(collection.toLowerCase())) return null;
+  return managerItems(`${collection}.${object}`, decls);
+}
+
+/** Члены ссылки на объект (`СправочникСсылка.X`): реквизиты и методы. */
+function refMembers(prefix: string, objectName: string, decls: readonly string[], key?: string): CompletionItem[] | null {
+  const members = referenceMembers(key ?? `${prefix.toLowerCase()}.${objectName.trim().toLowerCase()}`.replace(/\s+/g, ""), decls);
+  if (!members) return null;
+  return [...members].map(([name, type]) => ({
+    label: name,
+    kind: type.kind === "Function" ? KIND_METHOD : KIND_FIELD,
+    detail: T.typeToString(type),
+  }));
+}
+
+/**
+ * Тело функции файла: возвращаемое выражение (`Возврат Справочники.X.…` или
+ * `Возврат Х;`). Для `Возврат Справочники.X.Метод(…)` возвращаем
+ * `СправочникСсылка.X` — его члены и нужны подсказкам.
+ */
+function functionBodyReturns(text: string, name: string): string | null {
+  const esc = name.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  const start = new RegExp(`(?:^|[\\n])[ \\t]*(?:&[^\\n]+\\n[ \\t]*)*Функция\\s+${esc}\\s*\\(`, "iu").exec(text);
+  if (!start) return null;
+  const tail = text.slice(start.index);
+  const end = /(?:^|[\\n])[ \\t]*КонецФункции/iu.exec(tail);
+  const body = tail.slice(0, end ? end.index : tail.length);
+  const ret = /Возврат\s+(?:([A-Za-zА-Яа-яЁё_][A-Za-zА-Яа-яЁё0-9_]*(?:\.[A-Za-zА-Яа-яЁё_][A-Za-zА-Яа-яЁё0-9_]*)*))\s*[;(]?/iu.exec(body);
+  if (!ret) return null;
+  const expr = ret[1]!;
+  const manager = /^(Справочники|Документы|ПланыОбмена)\.([A-Za-zА-Яа-яЁё_][A-Za-zА-Яа-яЁё0-9_]*)(?:\.|$)/iu.exec(expr);
+  if (!manager) return null;
+  const prefix = manager[1]!.toLowerCase() === "документы"
+    ? "ДокументСсылка"
+    : manager[1]!.toLowerCase() === "планыобмена"
+      ? "ПланОбменаСсылка"
+      : "СправочникСсылка";
+  return `${prefix}.${manager[2]!}`;
+}
+
+/** Стандартные методы менеджера + модуль менеджера (по `managerMembers`). */
+function managerItems(platformKey: string, decls: readonly string[]): CompletionItem[] | null {
+  const members = managerMembers(platformKey, decls);
+  if (!members) return null;
+  return [...members].map(([key, type]) => {
+    const label = (type as { label?: string }).label ?? key;
+    const params = type.kind === "Function" ? (type.params ?? []).map((p) => T.typeToString(p)).join(", ") : "";
+    const ret = type.kind === "Function" ? T.typeToString(type.returnType) : T.typeToString(type);
+    return { label, kind: KIND_METHOD, detail: `(${params}) → ${ret}` };
+  });
+}
+
 /** Имена, объявленные в модуле: процедуры/функции, параметры и локальные. */
 export function moduleNames(file: A.SourceFile, at: number): CompletionItem[] {
   const out: CompletionItem[] = [];
@@ -151,3 +278,9 @@ export function filterByPrefix(items: CompletionItem[], prefix: string): Complet
   return out;
 }
 
+
+/** Члены типа метаданных по привязке `#1c` (для тестов подсказок). */
+export function referenceItems(platformKey: string, decls: readonly string[]): CompletionItem[] {
+  const members = referenceMembers(platformKey.toLowerCase(), decls);
+  return members ? [...members].map(([name, type]) => ({ label: name, kind: KIND_FIELD, detail: T.typeToString(type) })) : [];
+}
