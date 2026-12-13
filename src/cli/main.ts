@@ -14,17 +14,22 @@ interface Args {
   compat: boolean;
   lineMap: boolean;
   returnCheck: "off" | "warn" | "error" | null;
+  /** Декларации `tsl decls` (типы конфигурации). */
+  decls: string[];
 }
 
 function usage(): string {
   return `typed1c — компилятор Typed BSL (.tsl) в .bsl
 
 Usage:
-  typed1c check <file.tsl> [--strict] [--compat] [--return-check=off|warn|error]
-  typed1c build <file.tsl> [-o <file.bsl>] [--strict] [--compat] [--no-linemap] [--return-check=…]
+  typed1c check <file.tsl> [--strict] [--compat] [--decls <file>…] [--return-check=…]
+  typed1c build <file.tsl> [-o <file.bsl>] [--strict] [--compat] [--decls <file>…]
+                [--no-linemap] [--return-check=…]
 
-  --compat   режим совместимости с обычным 1С (до 8.3.9): мягкие проверки;
-             позволяет проверять обычные .bsl как .tsl
+  --compat        режим совместимости с обычным 1С (до 8.3.9): мягкие проверки;
+                  позволяет проверять обычные .bsl как .tsl
+  --decls <file>  декларации из "tsl decls" (СправочникСсылка.X, перечисления,
+                  реквизиты конфигурации); флаг можно повторять
 
 Commands:
   check   проверить типы (без записи файла)
@@ -41,6 +46,7 @@ function parseArgs(argv: string[]): Args {
     compat: false,
     lineMap: true,
     returnCheck: null,
+    decls: [],
   };
   const rest: string[] = [];
   for (let i = 0; i < argv.length; i++) {
@@ -51,6 +57,10 @@ function parseArgs(argv: string[]): Args {
     else if (a.startsWith("--return-check=")) {
       const v = a.slice("--return-check=".length);
       if (v === "off" || v === "warn" || v === "error") args.returnCheck = v;
+    }
+    else if (a === "--decls" || a.startsWith("--decls=")) {
+      const v = a.startsWith("--decls=") ? a.slice("--decls=".length) : argv[++i];
+      if (v) args.decls.push(v);
     }
     else if (a === "-o" || a === "--out") {
       i++;
@@ -78,11 +88,13 @@ function main(): number {
     return 2;
   }
 
+  const decls = args.decls.map((f) => readFileSync(f, "utf8"));
   const result = compile(source, {
     file: args.file,
     strict: args.strict,
     compat: args.compat,
     returnCheck: args.returnCheck ?? undefined,
+    decls: decls.length > 0 ? decls : undefined,
   });
 
   if (result.diagnostics.length > 0) {

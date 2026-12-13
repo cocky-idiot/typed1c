@@ -9,6 +9,7 @@ import { emit } from "./codegen/emitter.js";
 import { DiagnosticBag } from "./diagnostics.js";
 import type { Diagnostic } from "./diagnostics.js";
 import type { LineMapEntry } from "./codegen/emitter.js";
+import type { SourceFile } from "./ast/nodes.js";
 
 export interface CompileOptions {
   /** File name used in diagnostic spans (default `<playground>`). */
@@ -23,6 +24,11 @@ export interface CompileOptions {
   queryColumns?: CheckOptions["queryColumns"];
   /** Режим совместимости с обычным 1С до 8.3.9 (мягкие проверки). */
   compat?: boolean;
+  /**
+   * Декларации из `tsl decls` (`СправочникСсылка.X`, перечисления, реквизиты
+   * конфигурации). Проверяются вместе с модулем, в вывод не попадают.
+   */
+  decls?: string | string[];
 }
 
 export interface CompileResult {
@@ -46,7 +52,7 @@ export function compile(source: string, options: CompileOptions = {}): CompileRe
   const { file: ast, diagnostics } = parse(file, source);
   if (!diagnostics.hasErrors) {
     check(
-      ast,
+      mergeDecls(ast, options.decls),
       {
         strict: options.strict ?? false,
         returnCheck: options.returnCheck,
@@ -74,3 +80,15 @@ export function compile(source: string, options: CompileOptions = {}): CompileRe
 }
 
 export { DiagnosticBag };
+
+/**
+ * Декларации `tsl decls` впереди модуля: один проход проверки видит и типы
+ * конфигурации, и код. Эмитится только сам модуль (декларации — типы).
+ */
+function mergeDecls(ast: SourceFile, decls: string | string[] | undefined): SourceFile {
+  if (!decls) return ast;
+  const texts = Array.isArray(decls) ? decls : [decls];
+  const items: SourceFile["items"] = [];
+  for (const text of texts) items.push(...parse("<decls>", text).file.items);
+  return { kind: "SourceFile", file: ast.file, items: [...items, ...ast.items], span: ast.span };
+}

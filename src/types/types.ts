@@ -91,6 +91,11 @@ export interface StructField {
 export interface StructType {
   kind: "Struct";
   fields: Map<string, StructField>;
+  /**
+   * Имя типа из метаданных (`СправочникСсылка.Склады` и т.п. — через
+   * привязку `#1c`); такие структуры статичны, опечатка в поле — ошибка.
+   */
+  meta?: string;
 }
 
 export interface UnionType {

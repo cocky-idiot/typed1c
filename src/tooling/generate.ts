@@ -573,7 +573,15 @@ export function renderDeclarations(objects: ObjectDecl[], options: RenderOptions
     const regDecls = renderRegisterTables(obj);
     if (regDecls) out.push(regDecls);
     const aliasBase = (aliasCount.get(obj.name.toLowerCase()) ?? 0) > 1 ? `${obj.name}${kindSuffix(obj.kind)}` : obj.name;
-    if (managerAliases) out.push(`Тип ${aliasBase}Менеджер = ${obj.name}.Менеджер;`);
+    if (managerAliases) {
+      out.push(`Тип ${aliasBase}Менеджер = ${obj.name}.Менеджер;`);
+      // Коллекция менеджеров: `Справочники.Склады` (без `.Менеджер`),
+      // как платформа обращается к менеджеру объекта в коде.
+      const collection = managerCollection(obj.kind);
+      if (collection && (aliasCount.get(obj.name.toLowerCase()) ?? 0) <= 1) {
+        out.push(`#1c ${collection}.${obj.name} = ${aliasBase}Менеджер;`);
+      }
+    }
     if (notes && obj.attributes.length > 0) {
       const sample = obj.attributes
         .slice(0, 6)
@@ -672,6 +680,22 @@ function renderRegisterTables(obj: ObjectDecl): string | null {
     lines.push(`#1c ${t.table} = ${alias};`);
   }
   return lines.length > 0 ? lines.join("\n") : null;
+}
+
+/** Коллекция менеджеров 1С для вида метаданных (`Справочники`, `Документы`, …). */
+function managerCollection(kind: string): string | null {
+  switch (kind.toLowerCase()) {
+    case "catalogs":
+      return "Справочники";
+    case "documents":
+      return "Документы";
+    case "informationregisters":
+      return "РегистрыСведений";
+    case "accumulationregisters":
+      return "РегистрыНакопления";
+    default:
+      return null;
+  }
 }
 
 /** Суффикс вида метаданных для уникализации одноимённых объектов. */

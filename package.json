@@ -5,6 +5,7 @@
   "type": "module",
   "bin": {
     "tsl": "./dist/src/cli/main.js",
+    "tsl-build": "./dist/src/cli/build.js",
     "tsl-decls": "./dist/src/cli/decls.js",
     "tsl-project": "./dist/src/cli/project.js",
     "tsl-lsp": "./dist/src/cli/lsp.js",

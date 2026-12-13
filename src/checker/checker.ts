@@ -366,6 +366,10 @@ export class Checker {
         if (alias) {
           return this.resolveAliasCached(alias.decl.name, alias.decl.type);
         }
+        // Тип конфигурации (`СправочникСсылка.X`, перечисление) по привязке
+        // `#1c` из деклараций — статичный: опечатка в реквизите — ошибка.
+        const bound = this.metaBindingOfParts(te.parts);
+        if (bound) return bound;
         // Платформенное имя, для которого есть декларация из конфигурации.
         const mapped = this.platformTypeMap.get(te.parts.join(".").toLowerCase());
         if (mapped) {
@@ -625,6 +629,16 @@ export class Checker {
       case "NullLiteral":
         return T.NULL;
       case "NameExpression": {
+        // Имя типа (`Новый Менеджер`): псевдоним-структура без параметров и
+        // привязка `#1c` — это тип, а не переменная/глобальная функция.
+        if (this.lookup(e.name) === undefined && !this.routines.has(e.name.toLowerCase())) {
+          const typeRef = this.typeNameFallback(e.name);
+          if (typeRef) return typeRef;
+        }
+        if (this.isTopLevelName(e)) {
+          const manager = this.managerTypeOfCollection(e.name);
+          if (manager) return manager;
+        }
         const b = this.lookup(e.name);
         if (b) return b.type;
         const g = GLOBALS.get(e.name.toLowerCase());
@@ -638,6 +652,25 @@ export class Checker {
       }
       case "CallExpression": {
         const calleeT = this.inferExprType(e.callee);
+        // `Справочники.X.Метод(...)` — вызов члена менеджера из деклараций.
+        if (e.callee.kind === "PropertyAccessExpression") {
+          const manager = this.managerOfCollectionObject(e.callee.object);
+          if (manager && manager.kind === "Struct" && manager.fields.size > 0) {
+            const member = this.structField(manager, e.callee.property);
+            if (member && member.kind === "Function") {
+              if (member.typeParams && member.typeParams.length > 0) {
+                const env = new Map<string, T.Type>();
+                const params = member.params ?? [];
+                for (let i = 0; i < Math.min(params.length, e.args.length); i++) {
+                  this.unifyTypeVars(params[i]!, this.inferExprType(e.args[i]!), env);
+                }
+                return this.substituteTypeVars(member.returnType, env);
+              }
+              return member.returnType;
+            }
+            return T.ANY;
+          }
+        }
         if (calleeT.kind === "Function") {
           // Generic call: unify type variables against the inferred args.
           if (calleeT.typeParams && calleeT.typeParams.length > 0) {
@@ -672,6 +705,16 @@ export class Checker {
         return T.ANY;
       }
       case "PropertyAccessExpression": {
+        // Менеджер коллекции (`Справочники.X`) и его члены — из деклараций.
+        const manager = this.managerOfCollectionObject(e.object);
+        if (manager && manager.kind === "Struct" && e.object.kind === "PropertyAccessExpression") {
+          if (manager.fields.size > 0) {
+            const field = this.structField(manager, e.property);
+            if (field) return field;
+          }
+        }
+        const bound = this.metaBindingType(e);
+        if (bound) return bound;
         const textHint = this.queryTextForMember(e);
         if (textHint) return textHint;
         // Колонки результата по имени переменной (`Выборка.Поле`) — до проверки
@@ -710,15 +753,18 @@ export class Checker {
       }
       case "NewExpression": {
         const typeName = e.typeName.join(".").toLowerCase();
+        // `Новый Структура` без литерала — «открытая» структура (состав
+        // задаётся `.Вставить(...)`), а не безымянная коллекция.
+        if (typeName === "структура") {
+          const fromLiteral = this.structFromArgs(e);
+          return fromLiteral ?? { kind: "Struct", fields: new Map() };
+        }
         if (typeName === "массив") return { kind: "Collection", name: "Массив" };
         if (typeName === "соответствие") return { kind: "Collection", name: "Соответствие" };
         if (typeName === "таблицазначений") return { kind: "Collection", name: "ТаблицаЗначений" };
-        if (typeName === "структура") {
-          const fromLiteral = this.structFromArgs(e);
-          if (fromLiteral) return fromLiteral;
-          return { kind: "Collection", name: "Структура" };
-        }
-        return newObjectType(e.typeName) ?? T.ANY;
+        // `Новый СправочникСсылка.X` / `Новый ДокументОбъект.X` — тип из
+        // деклараций (реквизиты проверяются), иначе платформенный объект.
+        return this.metaBindingOfParts(e.typeName) ?? newObjectType(e.typeName) ?? T.ANY;
       }
       case "UnaryExpression": {
         if (e.operator === "Не") return T.BOOLEAN;
@@ -1975,6 +2021,12 @@ export class Checker {
         return T.ANY;
       }
       case "PropertyAccessExpression": {
+        // `Справочники.X` (менеджер) и `Справочники.X.Метод` — из деклараций.
+        const metaMapped = this.metaBindingType(e);
+        if (metaMapped) {
+          this.options.onType?.(e.span, metaMapped);
+          return metaMapped;
+        }
         // `Перечисления.X` — тип из деклараций конфигурации.
         const enumMapped = this.platformTypeForPath(e);
         if (enumMapped) {
@@ -2044,6 +2096,10 @@ export class Checker {
       case "NewExpression": {
         const typeName = e.typeName.join(".").toLowerCase();
         const argTypes = e.args.map((a) => this.checkExpr(a));
+        // `Новый СправочникСсылка.X` / `Новый X` (псевдоним) — тип из
+        // деклараций; реквизиты такого объекта проверяются статически.
+        const meta = this.metaBindingOfParts(e.typeName) ?? this.typeNameFallback(e.typeName.join("."));
+        if (meta) return meta;
         if (typeName === "массив") {
           if (argTypes.length > 0) this.ensureAssignable(argTypes[0]!, T.NUMBER, e.args[0]!.span, "размер массива");
           return { kind: "Collection", name: "Массив" };
@@ -2364,9 +2420,13 @@ export class Checker {
     }
     if (recv.kind === "Struct") {
       // Структура, в которую делали `.Вставить(...)`, имеет рантайм-состав:
-      // для неё неизвестное поле — предупреждение, а не ошибка. В compat-режиме
-      // так же: 1С-код часто достраивает структуру динамически.
-      if (this.compat || this.structInsertKeys.size > 0) {
+      // для неё неизвестное поле — предупреждение, а не ошибка. Типы
+      // конфигурации (`#1c СправочникСсылка.X`) известны статически — их
+      // опечатки ловим всегда.
+      // Тип из деклараций, которого нет среди резолвящихся псевдонимов
+      // (менеджер объекта ссылается на сам объект) — состав неизвестен.
+      if (recv.meta !== undefined && recv.fields.size === 0) return;
+      if (recv.meta === undefined && (this.compat || this.structInsertKeys.size > 0)) {
         this.diagnostics.warning(span, `Структура: ${what} "${member}" задано в рантайме`, "W3081");
         return;
       }
@@ -2440,6 +2500,147 @@ export class Checker {
   }
 
   private readonly calleeStack: A.Expr[] = [];
+
+  /**
+   * Имя на верхнем уровне модуля (имя коллекции метаданных, а не локальная
+   * переменная): локальная переменная с тем же именем перекрывает
+   * `Справочники` по обычной 1С-семантике.
+   */
+  private isTopLevelName(e: A.NameExpression): boolean {
+    return this.lookup(e.name) === undefined && !this.routines.has(e.name.toLowerCase());
+  }
+
+  /** `Справочники`/`Документы`/… → тип коллекции менеджеров из деклараций. */
+  private managerTypeOfCollection(name: string): T.Type | null {
+    const collection = name.toLowerCase();
+    const managerAliases: string[] = [];
+    for (const [platform, alias] of this.platformTypeMap) {
+      const parts = platform.split(".");
+      // `#1c Справочники.Склады = Склады` — менеджер коллекции.
+      if (parts.length === 2 && parts[0] === collection) managerAliases.push(alias);
+    }
+    if (managerAliases.length === 0) return null;
+    // Псевдоним менеджера может ещё не резолвиться (цикл `Менеджер` ↔
+    // `СправочникСсылка`): заглушка в кэше `resolveAliasCached` — это тоже
+    // «структура/неизвестно», а не повод вернуть `Любой`.
+    const types = managerAliases.map((alias) => {
+      const target = this.typeAliases.get(alias.toLowerCase());
+      return target
+        ? this.asMeta(this.resolveAliasCached(alias, target.decl.type), alias)
+        : T.ANY;
+    });
+    if (types.length === 1) return types[0]!;
+    const members = managerAliases.map((alias) => {
+      const target = this.typeAliases.get(alias.toLowerCase());
+      const type = target ? this.resolveAliasCached(alias, target.decl.type) : T.ANY;
+      return { name: alias.split(".").pop() ?? alias, type };
+    });
+    return {
+      kind: "Struct",
+      fields: new Map(members.map((m) => [m.name.toLowerCase(), { name: m.name, key: m.name.toLowerCase(), type: m.type, optional: false }])),
+    };
+  }
+
+  /** Имя псевдонима/привязки, использованное как тип (`Новый X`). */
+  private typeNameFallback(name: string): T.Type | null {
+    const alias = this.typeAliases.get(name.toLowerCase());
+    if (alias && alias.params.length === 0) {
+      const resolved = this.resolveAliasCached(alias.decl.name, alias.decl.type);
+      if (resolved.kind !== "Any") return resolved;
+    }
+    return this.metaBindingOfParts([name]);
+  }
+
+  /** `Справочники`/`Документы` — имя встроенной коллекции метаданных. */
+  private isMetaCollection(name: string): boolean {
+    return ["справочники", "документы", "перечисления", "регистрынакопления", "регистрысведений"].includes(
+      name.toLowerCase(),
+    );
+  }
+
+  /** Тип `Документы.X` / `Справочники.X` по привязке из деклараций. */
+  private metaBindingType(e: A.PropertyAccessExpression): T.Type | null {
+    // `Справочники.X` (менеджер) — из привязки деклараций.
+    // `Перечисления.X.Значение` — полный путь из деклараций.
+    return this.metaBindingOfPath(e);
+  }
+
+  /**
+   * Тип по привязке `#1c <путь>`: менеджер (`Справочники.X`),
+   * перечисление (`Перечисления.X`), табличная часть (`Справочник.X.ТЧ`).
+   */
+  private metaBindingOfPath(e: A.Expr): T.Type | null {
+    const key = this.metaPathKey(e);
+    if (!key) return null;
+    const alias = this.platformTypeMap.get(key);
+    if (!alias) return null;
+    const target = this.typeAliases.get(alias.toLowerCase());
+    const type = target ? this.resolveAliasCached(alias, target.decl.type) : T.ANY;
+    return this.asMeta(type, key);
+  }
+
+  /** Тип по `#1c <путь>` для многочастного имени типа (`СправочникСсылка.X`). */
+  private metaBindingOfParts(parts: string[]): T.Type | null {
+    const key = parts.join(".").toLowerCase();
+    const alias = this.platformTypeMap.get(key);
+    if (!alias) return null;
+    const target = this.typeAliases.get(alias.toLowerCase());
+    const type = target ? this.resolveAliasCached(alias, target.decl.type) : T.ANY;
+    return this.asMeta(type, key);
+  }
+
+  /** Пометить тип как «из метаданных» (статичный состав реквизитов). */
+  private asMeta(type: T.Type, name: string): T.Type {
+    if (type.kind !== "Struct") return type;
+    return { ...type, meta: name };
+  }
+
+  /** Полный путь выражения (`Перечисления.Х.Значение`) в нижнем регистре. */
+  private metaPathKey(e: A.Expr): string | null {
+    const parts: string[] = [];
+    let cur: A.Expr = e;
+    for (;;) {
+      if (cur.kind === "PropertyAccessExpression") {
+        parts.unshift(cur.property.toLowerCase());
+        cur = cur.object;
+        continue;
+      }
+      if (cur.kind === "NameExpression") {
+        parts.unshift(cur.name.toLowerCase());
+        return parts.join(".");
+      }
+      return null;
+    }
+  }
+
+  /** `Справочники.X` → тип менеджера X (по привязке деклараций). */
+  private managerOfCollectionObject(object: A.Expr): T.Type | null {
+    if (object.kind !== "PropertyAccessExpression") return null;
+    const root = object.object;
+    if (root.kind !== "NameExpression" || !this.isMetaCollection(root.name) || !this.isTopLevelName(root)) return null;
+    const key = `${root.name.toLowerCase()}.${object.property.toLowerCase()}`;
+    const alias = this.platformTypeMap.get(key);
+    if (!alias) return null;
+    const target = this.typeAliases.get(alias.toLowerCase());
+    return target ? this.asMeta(this.resolveAliasCached(alias, target.decl.type), key) : null;
+  }
+
+  /** Поле структуры по имени (без учёта регистра), опциональные — `| Неопределено`. */
+  private structField(type: T.Type, name: string): T.Type | null {
+    if (type.kind !== "Struct") return null;
+    const field = type.fields.get(name.toLowerCase());
+    if (!field) return null;
+    return field.optional ? T.union([field.type, T.UNDEFINED]) : field.type;
+  }
+
+  /** Ключ привязки `#1c Справочники.X` (<коллекция>.<имя>) по полному пути. */
+  private metaBindingKey(e: A.Expr): string | null {
+    if (e.kind !== "PropertyAccessExpression") return null;
+    const root = e.object;
+    if (root.kind !== "NameExpression" || !this.isMetaCollection(root.name)) return null;
+    if (!this.isTopLevelName(root)) return null;
+    return `${root.name.toLowerCase()}.${e.property.toLowerCase()}`;
+  }
 
   private checkMapFunctionArg(argTypes: T.Type[], span: Span): void {
     const fn = argTypes[0];
