@@ -86,12 +86,14 @@ class TslLspClient {
   /** Ручной `textDocument/completion` — для команды «проверить дополнение». */
   async completion(uri, text, line, character) {
     this.change(uri, text);
+    log(`completion: uri=${uri}, длина=${text.length}, поз=${line}:${character}`);
     const res = await this.request("textDocument/completion", {
       textDocument: { uri },
       position: { line, character },
     });
     const items = Array.isArray(res.result) ? res.result : res.result?.items ?? [];
     log(`COMPLETION (${line}:${character}) → ${items.length}: ${items.map((i) => i.label).slice(0, 10).join(", ")}`);
+    log(`COMPLETION raw: ${JSON.stringify(res.result ?? res.error).slice(0, 400)}`);
     return { items };
   }
 
