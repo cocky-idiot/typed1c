@@ -49,6 +49,17 @@ interface Document {
   version: number;
 }
 
+/** Результат проверки документа — кэшируется по (вер. документа + декларации). */
+interface CheckedDoc {
+  version: number;
+  /** `uri`, как его прислал клиент (не путь!). */
+  uri: string;
+  file: A.SourceFile;
+  checked: A.SourceFile;
+  bag: DiagnosticBag;
+  module: string;
+}
+
 interface LspPosition {
   line: number;
   character: number;
@@ -61,8 +72,15 @@ interface LspRange {
 
 const URI_SCHEME = "file:" as const;
 
+
 export class TypedBslServer {
   private readonly docs = new Map<string, Document>();
+  /**
+   * Кэш проверки: `didOpen`/`didChange` перепроверяют документ один раз, а
+   * `completion`/`hover`/`definition` берут готовое. Иначе каждый запрос
+   * заново парсит и проверяет модуль с декларациями (секунды).
+   */
+  private readonly checked = new Map<string, CheckedDoc>();
 
   constructor(
     private readonly conn: Connection,
@@ -117,7 +135,9 @@ export class TypedBslServer {
           this.reply(id, this.hover(msg.params));
           return;
         case "textDocument/completion":
+          if (process.env.LSPDBG2) process.stderr.write(`DBG dispatch completion ${Date.now()}\n`);
           this.reply(id, this.completion(msg.params));
+          if (process.env.LSPDBG2) process.stderr.write(`DBG completion done ${Date.now()}\n`);
           return;
         case "textDocument/definition":
           this.reply(id, this.definition(msg.params));
@@ -142,7 +162,8 @@ export class TypedBslServer {
       text: p.textDocument.text,
       version: p.textDocument.version,
     });
-    this.publishDiagnostics(p.textDocument.uri);
+    this.publishLight(p.textDocument.uri);
+    this.publishFull(p.textDocument.uri);
   }
 
   private didChange(params: unknown): void {
@@ -155,7 +176,8 @@ export class TypedBslServer {
     const last = p.contentChanges[p.contentChanges.length - 1];
     if (last) doc.text = last.text;
     doc.version = p.textDocument.version;
-    this.publishDiagnostics(doc.uri);
+    this.publishLight(doc.uri);
+    this.publishFull(doc.uri);
   }
 
   private didSave(params: unknown): void {
@@ -175,7 +197,35 @@ export class TypedBslServer {
 
   // ===== diagnostics =====
 
-  private checkDocument(uri: string): { file: A.SourceFile; checked: A.SourceFile; bag: DiagnosticBag; module: string } | null {
+  /** Проверить документ (и положить в кэш по версии). */
+  private refresh(uri: string): CheckedDoc | null {
+    const checked = this.checkDocument(uri, true);
+    if (checked) this.checked.set(uri, checked);
+    return checked;
+  }
+
+  /**
+   * Полная проверка с декларациями (секунды на УТ). На изменениях документа
+   * она перезапускается, поэтому предыдущая отменяется — иначе запросы
+   * копятся в очереди (completion ждёт её конца и упирается в таймаут).
+   */
+  /**
+   * Проверка с декларациями. На УТ это секунды: не держим редактор —
+   * лёгкая диагностика уже отправлена, полная — в следующем цикле.
+   */
+  private publishFull(uri: string): void {
+    (async () => {
+      await new Promise<void>((r) => setImmediate(r));
+      const full = this.checkDocument(uri, false);
+      if (!full) return;
+      this.checked.set(uri, full);
+      this.publishDiagnosticsFrom(full);
+    })().catch(() => {
+      /* проверка не удалась — лёгкая диагностика уже отправлена */
+    });
+  }
+
+  private checkDocument(uri: string, _bump: boolean): CheckedDoc | null {
     const doc = this.docs.get(uri);
     if (!doc) return null;
     const path = uriToPath(uri);
@@ -198,7 +248,51 @@ export class TypedBslServer {
         queryColumns: this.options.queryColumns,
       }).checkModule(checked);
     }
-    return { file, checked, bag: diagnostics, module };
+    return { version: doc.version, uri, file, checked, bag: diagnostics, module };
+  }
+
+  /**
+   * Лёгкая проверка для подсказок: модуль без деклараций (5 мс вместо
+   * секунд на УТ). Типы деклараций точечно — у приёмника (`Справочники.X`).
+   */
+  private cachedLight(uri: string): CheckedDoc | null {
+    const doc = this.docs.get(uri);
+    if (!doc) return null;
+    const key = `light:${uri}`;
+    const cached = this.checked.get(key);
+    if (cached && cached.version === doc.version) return cached;
+    const path = uriToPath(uri);
+    const { file, diagnostics } = parse(path, doc.text);
+    if (!diagnostics.hasErrors) {
+      // Лёгкая проверка — только синтаксис и грубые ошибки, без режима
+      // совместимости (иначе 1С-код даёт W3000 пачками): полная — своим ходом.
+      new Checker(diagnostics, {
+        strict: this.options.strict,
+        returnCheck: "off",
+        moduleName: moduleNameOf(path),
+      }).checkModule(file);
+    }
+    const fresh: CheckedDoc = {
+      version: doc.version,
+      uri,
+      file,
+      checked: file,
+      bag: diagnostics,
+      module: moduleNameOf(path),
+    };
+    this.checked.set(key, fresh);
+    return fresh;
+  }
+
+  /** Проверка документа из кэша (или полная, если версия изменилась). */
+  private cachedCheck(uri: string): CheckedDoc | null {
+    const doc = this.docs.get(uri);
+    if (!doc) return null;
+    const cached = this.checked.get(uri);
+    if (cached && cached.version === doc.version) return cached;
+    const fresh = this.checkDocument(uri, false);
+    if (fresh) this.checked.set(uri, fresh);
+    return fresh;
   }
 
   /** Чекер модуля с подключённым разбором запросов (для hover и действий). */
@@ -211,9 +305,20 @@ export class TypedBslServer {
     });
   }
 
+  /** Быстрая диагностика (без деклараций), не блокирует запросы редактора. */
+  private publishLight(uri: string): void {
+    const res = this.cachedLight(uri);
+    if (res) this.publishDiagnosticsFrom(res);
+  }
+
   private publishDiagnostics(uri: string): void {
-    const res = this.checkDocument(uri);
+    const res = this.cachedCheck(uri);
     if (!res) return;
+    this.publishDiagnosticsFrom(res);
+  }
+
+  private publishDiagnosticsFrom(res: CheckedDoc): void {
+    const uri = res.uri;
     const diagnostics = res.bag.items.map((d) => ({
       range: spanToRange(d.span),
       severity: d.severity === "error" ? 1 : d.severity === "warning" ? 2 : 3,
@@ -237,7 +342,10 @@ export class TypedBslServer {
    */
   private completion(params: unknown): { isIncomplete: boolean; items: CompletionItem[] } {
     const p = params as { textDocument: { uri: string }; position: LspPosition };
-    const res = this.checkDocument(p.textDocument.uri);
+    // Подсказки не должны ждать полной проверки с декларациями (секунды):
+    // ниже — лёгкий проход (парсинг + чекер без деклараций), а типы
+    // деклараций достаются точечно (manager/struct).
+    const res = this.cachedLight(p.textDocument.uri);
     const doc = this.docs.get(p.textDocument.uri);
     if (!res || !doc) return { isIncomplete: false, items: [] };
     const offset = positionToOffset(doc.text, p.position);
@@ -322,7 +430,7 @@ export class TypedBslServer {
 
   private hover(params: unknown): unknown {
     const p = params as { textDocument: { uri: string }; position: LspPosition };
-    const res = this.checkDocument(p.textDocument.uri);
+    const res = this.cachedCheck(p.textDocument.uri);
     const doc = this.docs.get(p.textDocument.uri);
     if (!res || !doc) return null;
     const offset = positionToOffset(doc.text, p.position);
@@ -365,7 +473,7 @@ export class TypedBslServer {
   private codeActions(params: unknown): unknown {
     const p = params as { textDocument: { uri: string } };
     if (!this.options.queryColumns) return [];
-    const res = this.checkDocument(p.textDocument.uri);
+    const res = this.cachedCheck(p.textDocument.uri);
     const doc = this.docs.get(p.textDocument.uri);
     if (!res || !doc) return [];
     const checker = this.queryChecker(res.module);
@@ -401,7 +509,7 @@ export class TypedBslServer {
 
   private definition(params: unknown): unknown {
     const p = params as { textDocument: { uri: string }; position: LspPosition };
-    const res = this.checkDocument(p.textDocument.uri);
+    const res = this.cachedCheck(p.textDocument.uri);
     const doc = this.docs.get(p.textDocument.uri);
     if (!res || !doc) return null;
     const offset = positionToOffset(doc.text, p.position);

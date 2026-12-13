@@ -30,7 +30,7 @@ const DECLS = `
 `;
 
 /** Открыть `text` как документ и вернуть диагностики по нему. */
-function check(text: string): { code: string; message: string }[] {
+async function check(text: string): Promise<{ code: string; message: string }[]> {
   const conn = new FakeConnection();
   const server = new TypedBslServer(conn, { strict: false, compat: true, decls: [DECLS] });
   server.listen();
@@ -43,6 +43,8 @@ function check(text: string): { code: string; message: string }[] {
     method: "textDocument/didOpen",
     params: { textDocument: { uri, languageId: "tsl", version: 1, text } },
   });
+  // Полная проверка с декларациями — следующим тиком.
+  await new Promise((r) => setTimeout(r, 200));
   for (let i = conn.sent.length - 1; i >= 0; i--) {
     const m = conn.sent[i] as {
       method?: string;
@@ -53,16 +55,16 @@ function check(text: string): { code: string; message: string }[] {
   return [];
 }
 
-test("LSP: декларации конфигурации дают типы метаданных", () => {
-  const diags = check(`Процедура П(Н: СправочникСсылка.Склады)
+test("LSP: декларации конфигурации дают типы метаданных", async () => {
+  const diags = await check(`Процедура П(Н: СправочникСсылка.Склады)
 	Сообщить(Н.Наименование);
 КонецПроцедуры
 `);
   assert.ok(!diags.some((d) => d.code.startsWith("E")), JSON.stringify(diags));
 });
 
-test("LSP: опечатка в реквизите метаданных — ошибка в диагностике", () => {
-  const diags = check(`Процедура П(Н: СправочникСсылка.Склады)
+test("LSP: опечатка в реквизите метаданных — ошибка в диагностике (отложенно)", async () => {
+  const diags = await check(`Процедура П(Н: СправочникСсылка.Склады)
 	Сообщить(Н.Опечатка);
 КонецПроцедуры
 `);

@@ -67,7 +67,7 @@ class TslLspClient {
   }
 
   /** Запрос к серверу с ожиданием ответа (для отладочной команды). */
-  request(method, params, timeoutMs = 4000) {
+  request(method, params, timeoutMs = 20000) {
     const id = this.nextId++;
     return new Promise((resolve) => {
       const timer = setTimeout(() => {
@@ -85,6 +85,7 @@ class TslLspClient {
 
   /** Ручной `textDocument/completion` — для команды «проверить дополнение». */
   async completion(uri, text, line, character) {
+    if (!this.docs.has(uri)) this.open(uri, text);
     this.change(uri, text);
     log(`completion: uri=${uri}, длина=${text.length}, поз=${line}:${character}`);
     const res = await this.request("textDocument/completion", {
