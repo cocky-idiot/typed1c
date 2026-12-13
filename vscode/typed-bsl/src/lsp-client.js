@@ -27,7 +27,11 @@ class TslLspClient {
   start() {
     log(`LSP: ${process.execPath} ${this.serverPath} ${this.args.join(" ")}`);
     log(`LSP cwd: ${this.cwd}`);
-    this.proc = cp.spawn("node", [this.serverPath, ...this.args], {
+    // Настройка `typedBsl.lspInspect` (порт) запускает LSP с `--inspect`, чтобы
+    // цепляться отладчиком к серверу (см. launch.json «Attach to tsl lsp»).
+    const inspectPort = (vscode.workspace.getConfiguration("typedBsl").get("lspInspect") ?? "").toString();
+    const nodeArgs = inspectPort ? [`--inspect=${inspectPort}`] : [];
+    this.proc = cp.spawn("node", [...nodeArgs, this.serverPath, ...this.args], {
       stdio: ["pipe", "pipe", "pipe"],
       cwd: this.cwd,
     });

@@ -1,0 +1,50 @@
+{
+  "version": "0.2.0",
+  "configurations": [
+    {
+      "type": "node",
+      "request": "launch",
+      "name": "Extension (VS Code)",
+      "runtimeExecutable": "${execPath}",
+      "args": ["--extensionDevelopmentPath=${workspaceFolder}/vscode/typed-bsl"],
+      "outFiles": ["${workspaceFolder}/vscode/typed-bsl/**/*.js"],
+      "sourceMaps": false,
+      "internalConsoleOptions": "openOnSessionStart"
+    },
+    {
+      "type": "node",
+      "request": "attach",
+      "name": "Attach to Extension Host",
+      "port": 9229,
+      "restart": true,
+      "sourceMaps": false
+    },
+    {
+      "type": "node",
+      "request": "attach",
+      "name": "Attach to tsl lsp",
+      "port": 9230,
+      "restart": true
+    },
+    {
+      "type": "node",
+      "request": "launch",
+      "name": "LSP-проба (scripts/lsp-probe.mjs)",
+      "program": "${workspaceFolder}/scripts/lsp-probe.mjs",
+      "args": ["${input:tslFile}", "--decls", "${input:declsFile}", "--compat"],
+      "console": "integratedTerminal"
+    }
+  ],
+  "inputs": [
+    {
+      "id": "tslFile",
+      "type": "promptString",
+      "description": ".tsl файл для LSP-пробы"
+    },
+    {
+      "id": "declsFile",
+      "type": "promptString",
+      "description": "decls.tsl (пусто — без деклараций)"
+    }
+  ]
+}

@@ -65,6 +65,11 @@
           "type": "string",
           "default": "~/projects/typed1c",
           "description": "Каталог пакета typed1c (где лежит dist/src/cli)"
+        },
+        "typedBsl.lspInspect": {
+          "type": "string",
+          "default": "",
+          "description": "Порт --inspect для LSP-сервера (пусто — без отладки, например 9230)"
         }
       }
     },
