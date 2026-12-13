@@ -447,10 +447,13 @@ export class TypedBslServer {
     // (и весь модуль теряет последующие объявления). Дополняем каждую строку,
     // которая не разбирается сама, до парсинга.
     const completed = completeForCompletion(doc.text, p.position.line, p.position.character);
+
     // Подсказки не должны ждать полной проверки с декларациями (секунды):
     // лёгкий проход (парсинг + чекер без деклараций), типы деклараций —
     // точечно у приёмника.
+
     const res = this.cachedLight(p.textDocument.uri, completed);
+
     if (!res) return { isIncomplete: false, items: [] };
     const offset = positionToOffset(completed, p.position);
 
