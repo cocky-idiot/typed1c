@@ -810,11 +810,28 @@ function renderRoutine(owner: string, r: RoutineDecl): string {
   const kw = r.isFunction ? "Функция" : "Процедура";
   const params = r.params.map(renderParam).join(", ");
   const ret = r.isFunction && r.returnType ? `: ${renderType(r.returnType)}` : "";
+  // Возврат из конфигурации (`<ReturnType>` в XML): `XСсылка` — точный тип.
+  const inferred = r.isFunction && !r.returnType ? inferReturnFromName(owner, r.name) : null;
+  const retFinal = ret || (inferred ? `: ${inferred}` : "");
   const end = r.isFunction ? "КонецФункции" : "КонецПроцедуры";
   // Имя получает префикс объекта: у менеджеров разных объектов методы с
   // одинаковыми именами (`РеквизитыРедактируемыеВГрупповойОбработке`) иначе
   // конфликтуют в одном модуле.
-  return `${kw} ${owner}_${r.name}(${params})${ret} Экспорт\n${end}`;
+  return `${kw} ${owner}_${r.name}(${params})${retFinal} Экспорт\n${end}`;
+}
+
+/**
+ * Возврат по имени экспортной функции модуля менеджера, если в XML его нет:
+ * `ЭтоГруппа` → `Булево`, `ПоУмолчанию`/`ПоКоду` → ссылка на объект,
+ * `Заполнить`/`ПриЗаписи` — процедуры (уже не функции). Неизвестное —
+ * `null` (останется «Любой»).
+ */
+function inferReturnFromName(owner: string, name: string): string | null {
+  const n = name.toLowerCase();
+  const ref = `${owner}Ссылка`;
+  if (/(этогруппа|этоэлемент|контроль|отключен|разрешен|проверка|включает)/u.test(n)) return "Булево";
+  if (/(поумолчанию|покоду|понаименованию|ссылку|существующ)/u.test(n)) return ref;
+  return null;
 }
 
 function renderParam(p: ParamDecl): string {
