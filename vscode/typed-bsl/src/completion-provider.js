@@ -110,8 +110,8 @@ class CompletionBridge {
     const resolve = this.pending.get(msg.id);
     if (!resolve) return;
     this.pending.delete(msg.id);
-    const items = Array.isArray(msg.result) ? msg.result : msg.result?.items ?? [];
-    resolve({ items });
+    // Completion — `{ items }`, hover — `{ contents, range }`: отдаём как есть.
+    resolve(msg.result);
   }
 
   async complete(document, position) {
@@ -165,7 +165,35 @@ class CompletionBridge {
       textDocument: { uri },
       position: { line: position.line, character: col },
     });
-    return res.items;
+    return Array.isArray(res) ? res : res?.items ?? [];
+  }
+
+  /** `textDocument/hover`: выведенный тип под курсором. */
+  async hover(document, position) {
+    if (!this.proc) this.start();
+    await this.ready;
+    const uri = document.uri.toString();
+    const text = document.getText();
+    if (!this.docs.has(uri)) {
+      this.docs.set(uri, true);
+      this.send({
+        jsonrpc: "2.0",
+        method: "textDocument/didOpen",
+        params: { textDocument: { uri, languageId: LANGUAGE_ID, version: document.version, text } },
+      });
+    } else {
+      this.send({
+        jsonrpc: "2.0",
+        method: "textDocument/didChange",
+        params: { textDocument: { uri, version: document.version }, contentChanges: [{ text }] },
+      });
+    }
+    const res = await this.request("textDocument/hover", {
+      textDocument: { uri },
+      position: { line: position.line, character: position.character },
+    });
+    this.log(`hover ${position.line}:${position.character} → ${JSON.stringify(res?.contents?.value ?? null)}`);
+    return res;
   }
 
   stop() {
@@ -245,7 +273,29 @@ function activateCompletion(context, log) {
     },
     ".",
   );
-  context.subscriptions.push(provider, { dispose: () => bridge.stop() });
+  // Hover: выведенный тип под курсором (`Склад` → `СправочникСсылка.Склады`).
+  // VS Code не рендерит hover стороннего LSP-клиента, поэтому спускаемся
+  // тем же мостом к `textDocument/hover` сервера.
+  const hoverProvider = vscode.languages.registerHoverProvider(
+    { language: LANGUAGE_ID },
+    {
+      async provideHover(document, position) {
+        try {
+          const hover = await bridge.hover(document, position);
+          const md = typeof hover?.contents === "string" ? hover.contents : hover?.contents?.value ?? "";
+          if (!md) return undefined;
+          const range = hover.range
+            ? new vscode.Range(hover.range.start.line, hover.range.start.character, hover.range.end.line, hover.range.end.character)
+            : undefined;
+          return new vscode.Hover(new vscode.MarkdownString(md), range);
+        } catch (e) {
+          log(`hover: ошибка ${(e && e.stack) || e}`);
+          return undefined;
+        }
+      },
+    },
+  );
+  context.subscriptions.push(provider, hoverProvider, { dispose: () => bridge.stop() });
 }
 
 module.exports = { activateCompletion };
