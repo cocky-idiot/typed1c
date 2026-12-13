@@ -41,37 +41,66 @@ export function findProjectRoot(start: string): string {
   }
 }
 
+/**
+ * Раскладка проекта: `src` — проект EDT (модули в `src/…`), `tsl` — плоская
+ * выгрузка конфигуратора (`…/Ext/ObjectModule.bsl` без `src/`). Во втором
+ * случае корень — каталог с `Имя.xml`/`Имя/Ext`, исходники в `tsl/`.
+ */
+export function detectLayout(root: string): "edt" | "configurator" {
+  if (existsSync(join(root, "src"))) return "edt";
+  for (const name of existsSync(root) ? readdirSync(root) : []) {
+    if (name.endsWith(".xml") && existsSync(join(root, name.slice(0, -4), "Ext"))) return "configurator";
+  }
+  return existsSync(join(root, "src")) ? "edt" : "configurator";
+}
+
+/**
+ * Каталог модулей проекта: `src` (EDT). В плоской выгрузке конфигуратора
+ * модули лежат прямо в корне (`Изделие/Изделие/Ext/…`) — `root`.
+ */
+export function modulesDir(root: string): string {
+  return detectLayout(root) === "edt" ? join(root, "src") : root;
+}
+
 export function loadProject(start: string): TslProject {
-  // Корень: ближайший `tsl.json`; если его нет — от каталога, содержащего `src`.
-  let base = resolve(start);
-  if (existsSync(base) && statSync(base).isFile()) base = resolve(base, "..");
+  // Корень: ближайший `tsl.json`; если его нет — каталог с `src` (EDT) или
+  // `Имя.xml` (выгрузка конфигуратора); иначе сам путь.
+  const isDir = (p: string): boolean => existsSync(p) && statSync(p).isDirectory();
+  // Файл (или ещё не существующий) — берём его каталог; каталог — как есть.
+  let base = isDir(resolve(start)) ? resolve(start) : resolve(start, "..");
+  const hasConfig = (dir: string): boolean => existsSync(join(dir, "tsl.json"));
+  /** Корень проекта: каталог с `src` (EDT) или `Имя.xml` (выгрузка). */
+  const isProjectDir = (dir: string): boolean => {
+    if (!existsSync(dir) || !statSync(dir).isDirectory()) return false;
+    if (existsSync(join(dir, "src"))) return true;
+    const entries = readdirSync(dir);
+    // Выгрузка конфигуратора: `Имя.xml` рядом с `Имя/Ext/`.
+    const viaXml = entries.some((n) => n.endsWith(".xml") && existsSync(join(dir, n.slice(0, -4), "Ext")));
+    // Обработка внутри обработки: `Имя/Имя/Ext/` (имена совпадают).
+    const viaNested = entries.some(
+      (n) => !n.endsWith(".xml") && existsSync(join(dir, n, n, "Ext")),
+    );
+    return viaXml || viaNested;
+  };
+  // Каталог с `tsl.json` тоже `.tsl`-проект; без файла и без признака — не корень.
   let root = base;
-  let viaConfig = false;
+  let foundConfig = false;
   for (;;) {
-    if (existsSync(join(root, "tsl.json"))) {
-      viaConfig = true;
+    if (hasConfig(root) || isProjectDir(root)) {
+      foundConfig = true;
       break;
     }
     const parent = resolve(root, "..");
     if (parent === root) break;
     root = parent;
   }
-  if (!viaConfig) {
-    root = base;
-    for (;;) {
-      if (existsSync(join(root, "src"))) break;
-      const parent = resolve(root, "..");
-      if (parent === root) {
-        root = base;
-        break;
-      }
-      root = parent;
-    }
-  }
+  if (!foundConfig) root = base;
   const file = join(root, "tsl.json");
   const project: TslProject = {
     root,
-    tslDir: resolve(root, "src", "tsl"),
+    // Исходники: `src/tsl` (EDT) или `tsl` (плоская выгрузка конфигуратора);
+    // в плоской раскладке `tsl/<Изделие>/…` зеркалит `<Изделие>/…`.
+    tslDir: resolve(root, detectLayout(root) === "edt" ? join("src", "tsl") : "tsl"),
     decls: [],
     compat: true,
     strict: false,
@@ -109,12 +138,12 @@ export function targetOf(project: TslProject, tslFile: string): string {
   const rel = relative(project.tslDir, tslFile).split(sep).join("/").replace(/\.tsl$/, ".bsl");
   // `Forms/<Форма>/Module.tsl` → `Forms/<Форма>/Module.bsl` (файл в каталоге
   // формы), а не `…/Module.bsl/…` — так лежит в проекте EDT.
-  return join(project.root, "src", rel);
+  return join(modulesDir(project.root), rel);
 }
 
 /** `src/.../Module.bsl` → `src/tsl/.../Module.tsl` (зеркально). */
 export function mirrorOf(project: TslProject, bslFile: string): string {
-  const rel = relative(join(project.root, "src"), bslFile).split(sep).join("/").replace(/\.bsl$/, ".tsl");
+  const rel = relative(modulesDir(project.root), bslFile).split(sep).join("/").replace(/\.bsl$/, ".tsl");
   return join(project.tslDir, rel);
 }
 
