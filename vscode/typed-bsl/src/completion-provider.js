@@ -129,9 +129,16 @@ class CompletionBridge {
         },
       });
     }
+    // VS Code при `Ctrl+Space` посреди слова (`От|образить`) шлёт позицию,
+    // после которой идёт остаток слова. Сервер берёт префикс до курсора —
+    // просим позицию в начале слова, чтобы префикс был пустым.
+    const lineText = document.lineAt(position.line).text;
+    let col = position.character;
+    while (col > 0 && /[A-Za-zА-Яа-яЁё_0-9]/.test(lineText[col - 1] ?? "")) col--;
+    // Точка остаётся: `Числа.` → приёмник `Числа`, префикс `''`.
     const res = await this.request("textDocument/completion", {
       textDocument: { uri },
-      position: { line: position.line, character: position.character },
+      position: { line: position.line, character: col },
     });
     return res.items;
   }

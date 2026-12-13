@@ -391,6 +391,7 @@ export class TypedBslServer {
     object: string,
   ): T.Type | undefined {
     void source;
+    void offset;
     const aliases = new Map<string, A.TypeExpr>();
     for (const item of file.items) {
       if (item.kind === "TypeAliasDecl") aliases.set(item.name.toLowerCase(), item.type);
@@ -399,7 +400,7 @@ export class TypedBslServer {
     for (const item of file.items) {
       if (item.kind === "FunctionDecl" || item.kind === "ProcedureDecl") {
         for (const p of item.params) {
-          if (p.name.toLowerCase() === object.toLowerCase() && p.type && p.nameSpan && p.nameSpan.start.offset <= offset) {
+          if (p.name.toLowerCase() === object.toLowerCase() && p.type) {
             found = p.type;
           }
         }
