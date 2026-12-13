@@ -2127,7 +2127,9 @@ export class Checker {
         const effective: T.Type = narrowedPath ? narrowedPath.type : fieldType;
         // Record the property's own range so hover shows `Поле: Тип`, not the
         // whole `Объект.Поле` expression with the object's type.
-        if (this.suppressTop !== e) this.options.onType?.(propertySpan(e.span, e.property), effective);
+        // Наблюдение — всегда, даже если верхнее выражение не пишется: иначе
+        // `Сообщить(Склад.Наименование)` оставляет только тип `Сообщить`.
+        this.options.onType?.(propertySpan(e.span, e.property), effective);
         return effective;
       }
       case "IndexAccessExpression": {

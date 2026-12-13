@@ -37,7 +37,7 @@ class CompletionBridge {
     this.log(`lsp: ${args.join(" ")}`);
     this.proc = cp.spawn(process.execPath, args, {
       stdio: ["pipe", "pipe", "pipe"],
-      env: { ...process.env, ELECTRON_RUN_AS_NODE: "1" },
+      env: { ...process.env, ELECTRON_RUN_AS_NODE: "1", LSPDBG2: "1" },
     });
     this.proc.stdout.on("data", (d) => this.onData(d));
     // stderr сервера — в журнал (ошибки/стек не теряем).
@@ -223,10 +223,10 @@ function activateCompletion(context, log) {
   const provider = vscode.languages.registerCompletionItemProvider(
     { language: LANGUAGE_ID },
     {
-      async provideCompletionItems(document, position) {
+      async provideCompletionItems(document, position, ctx) {
         const t0 = Date.now();
         try {
-          log(`completion вызов: ${document.fileName.split("/").pop()} ${position.line}:${position.character} «${document.lineAt(position.line).text.slice(Math.max(0, position.character - 12), position.character)}»`);
+          log(`completion вызов (${ctx?.triggerKind ?? "?"}): ${document.fileName.split("/").pop()} ${position.line}:${position.character} «${document.lineAt(position.line).text.slice(Math.max(0, position.character - 12), position.character)}»`);
           const items = await bridge.complete(document, position);
           log(`completion: ${items.length} за ${Date.now() - t0} мс: ${items.map((i) => i.label).slice(0, 6).join(", ")}`);
           return items.map((i) => {

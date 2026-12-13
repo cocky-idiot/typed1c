@@ -28,6 +28,8 @@ export interface Observation {
 export interface QueryTypeAtOffsetOptions {
   strict: boolean;
   moduleName: string;
+  /** Мягкие проверки обычного 1С-кода (как `tsl check --compat`). */
+  compat?: boolean;
   /** Разбор текста запроса; без него колонки литералов не типизируются. */
   queryColumns?: (text: string) => { columns: { name: string; type: ColumnType }[] };
 }
@@ -41,6 +43,8 @@ export function collectObservations(file: A.SourceFile, options: QueryTypeAtOffs
   const bag = new DiagnosticBag();
   new Checker(bag, {
     strict: options.strict,
+    compat: options.compat,
+    returnCheck: "off",
     moduleName: options.moduleName,
     queryColumns: options.queryColumns,
     onType: (span, type) => observations.push({ span, type }),

@@ -51,6 +51,12 @@ export interface StructType {
   kind: "StructType";
   fields: StructFieldType[];
   span: Span;
+  /**
+   * Имя типа как в конфигурации (`СправочникСсылка.Склады`): для
+   * синтетических привязок `#1c`, которым в редакторе показывают имя 1С,
+   * а не перечисление реквизитов.
+   */
+  label?: string;
 }
 
 export interface StructFieldType {

@@ -98,6 +98,8 @@ export interface StructType {
   meta?: string;
   /** Псевдоним, чьи поля ещё вычисляются (заглушка для взаимных ссылок). */
   alias?: string;
+  /** Исходное написание объекта (`Склады`) для подписи типа метаданных. */
+  metaObject?: string;
 }
 
 export interface UnionType {
@@ -262,6 +264,26 @@ export function isAssignable(source: Type, target: Type): boolean {
   return false;
 }
 
+const META_PREFIX_DISPLAY: Record<string, string> = {
+  справочникссылка: "СправочникСсылка",
+  документссылка: "ДокументСсылка",
+  планобменассылка: "ПланОбменаСсылка",
+  планвидовхарактеристикссылка: "ПланВидовХарактеристикСсылка",
+  бизнеспроцессссылка: "БизнесПроцессСсылка",
+  задачассылка: "ЗадачаСсылка",
+  справочники: "Справочники",
+  документы: "Документы",
+  планыобмена: "ПланыОбмена",
+};
+
+/** `справочникссылка.склады` → `СправочникСсылка.Склады`: префикс по таблице. */
+function metaDisplayName(meta: string, objectName?: string): string {
+  const dot = meta.indexOf(".");
+  if (dot < 0) return meta;
+  const prefix = META_PREFIX_DISPLAY[meta.slice(0, dot).toLowerCase()];
+  return prefix ? `${prefix}.${objectName ?? meta.slice(dot + 1)}` : meta;
+}
+
 export function typeToString(t: Type): string {
   switch (t.kind) {
     case "Primitive":
@@ -289,6 +311,9 @@ export function typeToString(t: Type): string {
       return `${t.name}<{ ${fields} }>`;
     }
     case "Struct": {
+      // Тип из метаданных (`#1c СправочникСсылка.X`): показываем имя 1С,
+      // а не перечисление реквизитов; объект — в исходном написании.
+      if (t.meta) return metaDisplayName(t.meta, t.metaObject);
       const fields = [...t.fields.values()]
         .map((f) => `${f.name}${f.optional ? "?" : ""}: ${typeToString(f.type)}`)
         .join(", ");

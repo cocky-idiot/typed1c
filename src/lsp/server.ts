@@ -31,7 +31,9 @@ import {
   wordPrefixAt,
 } from "./completion.js";
 import type { CompletionItem } from "./completion.js";
-import { resolveTypeForLsp } from "./infer-types.js";
+import { metadataAliases, resolveTypeForLsp } from "./infer-types.js";
+import { isObjectRefKey } from "./metadata-keys.js";
+import { referenceMembers } from "./manager-methods.js";
 import type { Connection, JsonRpcRequest, JsonRpcNotification, JsonRpcResponse } from "./connection.js";
 
 export interface ServerOptions {
@@ -80,6 +82,23 @@ interface LspRange {
 
 const URI_SCHEME = "file:" as const;
 
+/** Пустой диапазон для синтетических выражений типов. */
+/** Префиксы имён типов метаданных в написании 1С. */
+const META_DISPLAY = new Map<string, string>([
+  ["справочникссылка", "СправочникСсылка"],
+  ["документссылка", "ДокументСсылка"],
+  ["планобменассылка", "ПланОбменаСсылка"],
+  ["планвидовхарактеристикссылка", "ПланВидовХарактеристикСсылка"],
+  ["бизнеспроцессссылка", "БизнесПроцессСсылка"],
+  ["задачассылка", "ЗадачаСсылка"],
+]);
+
+const EMPTY_SPAN: Span = {
+  file: "",
+  start: { line: 1, column: 1, offset: 0 },
+  end: { line: 1, column: 1, offset: 0 },
+};
+
 
 export class TypedBslServer {
   private readonly docs = new Map<string, Document>();
@@ -91,6 +110,12 @@ export class TypedBslServer {
    * заново парсит и проверяет модуль с декларациями (секунды).
    */
   private readonly checked = new Map<string, CheckedDoc>();
+  /** Псевдонимы деклараций (дорогие: 4 тыс. привязок) — строятся один раз. */
+  private aliasesCache: Map<string, A.TypeExpr> | null = null;
+  /** Ключ кеша псевдонимов (тексты деклараций; не зависят от файла). */
+  private aliasesCacheKey = "";
+  /** Исходное написание имён объектов из `#1c`-привязок (для подписей). */
+  private readonly platformNames = new Map<string, string>();
 
   constructor(
     private readonly conn: Connection,
@@ -149,6 +174,7 @@ export class TypedBslServer {
           return;
         case "textDocument/completion":
           if (process.env.LSPDBG2) process.stderr.write(`DBG dispatch completion ${Date.now()}\n`);
+          if (process.env.LSPDBG2) process.stderr.write(`SCOMP ${JSON.stringify(msg.params).slice(-120)}\n`);
           this.reply(id, this.completion(msg.params));
           if (process.env.LSPDBG2) process.stderr.write(`DBG completion done ${Date.now()}\n`);
           return;
@@ -406,15 +432,29 @@ export class TypedBslServer {
       receiverType = this.metaTypeOfReceiver(member.object);
     }
     if (!receiverType) receiverType = this.paramType(res.checked, member.object);
+    // Ссылка на объект (`СправочникСсылка.X`): дисплейное имя уже есть, но
+    // состав реквизитов — в декларациях; для подсказок пустой не годится.
+    if (receiverType && receiverType.kind === "Struct" && receiverType.meta && receiverType.fields.size === 0) {
+      const ref = referenceMembers(receiverType.meta.toLowerCase(), this.options.decls ?? []);
+      if (ref) {
+        const fields = new Map<string, T.StructField>();
+        for (const [name, type] of ref) fields.set(name.toLowerCase(), { name, key: name.toLowerCase(), type, optional: false });
+        receiverType = { kind: "Struct", fields, meta: receiverType.meta, alias: receiverType.alias };
+      }
+    }
     // Обособленное `Склад.` в 1С — вызов процедуры, а не выражение: в
     // подсказках он ведёт на тип `СправочникСсылка.X`, когда известен по
     // `Склад = Справочники.X.НайтиПоНаименованию(…)` до курсора.
     if (receiverType && (receiverType.kind === "Any" || receiverType.kind === "Unknown")) {
       const byPath = managerPathItems(completed, p.position.line, p.position.character, this.options.decls ?? []);
       if (byPath) return { isIncomplete: false, items: filterByPrefix(byPath, member.prefix) };
+      const key = managerRefKeyOf(member.object, completed, offset);
+      const ref = key ? this.metaTypeByPlatformKey(key) : null;
+      if (ref) return { isIncomplete: false, items: filterByPrefix(membersOf(ref), member.prefix) };
       if (!receiverType) return { isIncomplete: false, items: [] };
     }
-    return { isIncomplete: false, items: filterByPrefix(membersOf(receiverType), member.prefix) };
+    if (!receiverType) return { isIncomplete: false, items: [] };
+    return { isIncomplete: false, items: filterByPrefix(membersOf(receiverType ?? T.ANY), member.prefix) };
   }
 
   /**
@@ -459,20 +499,19 @@ export class TypedBslServer {
    * видеть типы метаданных без полной проверки.
    */
   private typeAliasesWithMeta(): Map<string, A.TypeExpr> {
-    const aliases = new Map<string, A.TypeExpr>();
-    const platforms = new Map<string, string>();
-    for (const text of this.options.decls ?? []) {
-      const decls = parseSource("<decls>", text).file;
-      for (const item of decls.items) {
-        if (item.kind === "TypeAliasDecl") aliases.set(item.name.toLowerCase(), item.type);
-        if (item.kind === "PlatformTypeMap") platforms.set(item.platformName.toLowerCase(), item.aliasName);
+    const key = (this.options.decls ?? []).join("\u0000");
+    if (this.aliasesCache && this.aliasesCacheKey === key) return this.aliasesCache;
+    this.aliasesCacheKey = key;
+    const aliases = metadataAliases(this.options.decls ?? []);
+    // Исходное написание объектов — для подписей hover.
+    for (const decls of this.options.decls ?? []) {
+      for (const item of parseSource("<decls>", decls).file.items) {
+        if (item.kind !== "PlatformTypeMap") continue;
+        const dot = item.platformName.indexOf(".");
+        if (dot > 0) this.platformNames.set(item.platformName.toLowerCase(), item.platformName.slice(dot + 1));
       }
     }
-    for (const [platform, alias] of platforms) {
-      const type = aliases.get(alias.toLowerCase());
-      if (!type) continue;
-      aliases.set(platform, type);
-    }
+    this.aliasesCache = aliases;
     return aliases;
   }
 
@@ -540,26 +579,152 @@ export class TypedBslServer {
 
   private hover(params: unknown): unknown {
     const p = params as { textDocument: { uri: string }; position: LspPosition };
-    const res = this.cachedCheck(p.textDocument.uri);
     const doc = this.docs.get(p.textDocument.uri);
-    if (!res || !doc) return null;
-    const offset = positionToOffset(doc.text, p.position);
-    // Сначала типы, выведенные чекером (выборка/результат запроса, поля
-    // колонок) — они точнее, чем статический разбор имён.
-    const hint = this.queryTypeHint(res, doc.text, offset);
-    if (hint) {
-      const name = identifierAt(doc.text, offset);
+    if (!doc) return null;
+    // Как и подсказки: не ждём полной проверки; недописанные строки
+    // дополняем, чтобы разбор не терял объявления.
+    const completed = completeForCompletion(doc.text, p.position.line, p.position.character);
+    const res = this.cachedLight(p.textDocument.uri, completed);
+    if (!res) return null;
+    const offset = positionToOffset(completed, p.position);
+
+    // 1) Тип, который вывел чекер (с декларациями — в фоне): для
+    // `Склад = ПроверитьСклад(…)` это `СправочникСсылка.Склады`.
+    const info = this.typeAt(completed, offset, res);
+    if (info) {
       return {
-        contents: { kind: "markdown", value: `**${name ?? hint.text}**: \`${hint.type}\`` },
-        range: spanToRange(hint.span),
+        contents: { kind: "markdown", value: `**${info.text}**: \`${info.type}\`` },
+        range: spanToRange(info.span),
       };
     }
-    const info = inferTypeAt(res.file, offset);
-    if (!info) return null;
+
+    // 2) По имени: аннотация параметра/переменной, функция модуля.
+    const legacy = inferTypeAt(res.file, offset);
+    if (legacy) {
+      return {
+        contents: { kind: "markdown", value: `**${legacy.name}**: \`${legacy.type}\`` },
+        range: spanToRange(legacy.span),
+      };
+    }
+
+    // 3) По подсказкам: переменная, принимающая возврат менеджера или
+    // функции, — тип ссылки (см. `managerPathItems`).
+    const name = identifierAt(completed, offset);
+    if (name) {
+      const type = this.receiverTypeForHover(name, completed, offset, res);
+      if (type) {
+        return { contents: { kind: "markdown", value: `**${name}**: \`${T.typeToString(type)}\`` } };
+      }
+    }
+    return null;
+  }
+
+  /**
+   * Тип выражения под курсором по наблюдениям чекера: подтверждённый
+   * (не `Любой`) тип самого узкого выражения, содержащего позицию.
+   */
+  private typeAt(
+    text: string,
+    offset: number,
+    res: CheckedDoc,
+  ): { text: string; type: string; span: Span } | null {
+    const observations = collectObservations(res.checked, {
+      strict: this.options.strict,
+      compat: this.options.compat,
+      moduleName: res.module,
+      queryColumns: this.options.queryColumns,
+    });
+    // Наблюдения объединённого модуля (декларации впереди, как при проверке):
+    // так `Склад` и его поле получают тип конфигурации.
+    const merged = this.mergedFileWithDecls(text, res);
+    if (merged) {
+      for (const o of collectObservations(merged, {
+        strict: this.options.strict,
+        compat: this.options.compat,
+        moduleName: res.module,
+        queryColumns: this.options.queryColumns,
+      })) {
+        if (o.span.start.offset < text.length) observations.push(o);
+      }
+    }
+    let best: { span: Span; type: T.Type } | null = null;
+    for (const o of observations) {
+      if (offset < o.span.start.offset || offset > o.span.end.offset) continue;
+      if (o.type.kind === "Any" || o.type.kind === "Unknown") continue;
+      const size = o.span.end.offset - o.span.start.offset;
+      if (!best || size < best.span.end.offset - best.span.start.offset) best = o;
+    }
+    if (!best) return null;
+    const identifier = identifierAt(text, offset);
+    const word = identifier ? identifierOffsetRange(text, offset) : null;
+    // Подпись типа метаданных: объект — в исходном написании из привязки,
+    // префикс — в написании 1С.
+    const type = best.type.kind === "Struct" && best.type.meta ? this.withMetaDisplay(best.type) : best.type;
     return {
-      contents: { kind: "markdown", value: `**${info.name}**: \`${info.type}\`` },
-      range: spanToRange(info.span),
+      text: identifier ?? text.slice(best.span.start.offset, best.span.end.offset),
+      type: T.typeToString(type),
+      span: word ?? best.span,
     };
+  }
+
+  /** Текущий модуль с декларациями (типы модуля — первыми). */
+  private mergedFileWithDecls(text: string, res: CheckedDoc): A.SourceFile | null {
+    if (!this.options.decls || this.options.decls.length === 0) return null;
+    const items: A.SourceFile["items"] = [];
+    items.push(...res.file.items.filter((i) => i.kind === "TypeAliasDecl" || i.kind === "PlatformTypeMap"));
+    for (const declText of this.options.decls) {
+      const declFile = parseSource("<decls>", declText).file;
+      // Исходное написание объектов (`Склады`) для подписей типов.
+      for (const item of declFile.items) {
+        if (item.kind !== "PlatformTypeMap") continue;
+        const dot = item.platformName.indexOf(".");
+        if (dot > 0) this.platformNames.set(item.platformName.toLowerCase(), item.platformName.slice(dot + 1));
+      }
+      items.push(...declFile.items);
+    }
+    items.push(...res.file.items.filter((i) => i.kind !== "TypeAliasDecl" && i.kind !== "PlatformTypeMap"));
+    return { kind: "SourceFile", file: res.file.file, items, span: res.file.span };
+  }
+
+  /** Тип по привязке `#1c <ключ>` из деклараций (`СправочникСсылка.Склады`). */
+  private metaTypeByPlatformKey(key: string): T.Type | null {
+    const aliases = this.typeAliasesWithMeta();
+    for (const decls of this.options.decls ?? []) {
+      for (const item of parseSource("<decls>", decls).file.items) {
+        if (item.kind !== "PlatformTypeMap") continue;
+        if (item.platformName.toLowerCase() !== key.toLowerCase()) continue;
+        const body = aliases.get(item.aliasName.toLowerCase());
+        return body ? resolveTypeForLsp(body, aliases) : null;
+      }
+    }
+    return null;
+  }
+
+  /**
+   * Тип приёмника `name` для hover, когда чекер вернул `Любой`: ссылка из
+   * менеджера (`Склад = Справочники.X.Метод(…)`) или из тела функции, чей
+   * возврат — менеджер. `null` — не нашли.
+   */
+  private receiverTypeForHover(name: string, text: string, offset: number, res: CheckedDoc): T.Type | null {
+    // Ветка «возврат менеджера/функции» — когда `name` присваивается
+    // (`Склад = …`). Параметр `Н: СправочникСсылка.Склады` сюда не попадает.
+    void res;
+    const key = managerRefKeyOf(name, text, offset);
+    if (key) {
+      const type = this.metaTypeByPlatformKey(key);
+      if (type) return type;
+    }
+    return null;
+  }
+
+  /** Структура метаданных с подписью в написании 1С (`СправочникСсылка.Склады`). */
+  private withMetaDisplay(type: T.StructType): T.StructType {
+    const meta = type.meta ?? "";
+    const dot = meta.indexOf(".");
+    if (dot < 0) return type;
+    const prefix = META_DISPLAY.get(meta.slice(0, dot).toLowerCase()) ?? meta.slice(0, dot);
+    const object = this.platformNames.get(meta.toLowerCase()) ?? type.metaObject ?? meta.slice(dot + 1);
+    return { ...type, meta: `${prefix}.${object}`, metaObject: object };
   }
 
   /** Тип под курсором с учётом выведенных колонок запросов. */
@@ -695,6 +860,70 @@ function completeForCompletion(text: string, line: number, char: number): string
     if (broken.test(trimmed)) lines[i] = l + " Неопределено;";
   }
   return lines.join("\n");
+}
+
+/** Диапазон идентификатора под позицией (для подчёркивания в hover). */
+function identifierOffsetRange(text: string, offset: number): Span | null {
+  const isIdent = (c: string | undefined): boolean => c !== undefined && /[\p{L}\p{N}_]/u.test(c);
+  let start = offset;
+  while (start > 0 && isIdent(text[start - 1])) start--;
+  let end = offset;
+  while (end < text.length && isIdent(text[end])) end++;
+  if (start === end) return null;
+  const line = text.slice(0, start).split("\n").length;
+  const lineStart = text.lastIndexOf("\n", start - 1) + 1;
+  return {
+    file: "",
+    start: { line, column: start - lineStart + 1, offset: start },
+    end: { line, column: end - lineStart + 1, offset: end },
+  };
+}
+
+/**
+ * Ключ привязки `#1c` для типа приёмника по тексту: `Склад = Справочники.X.Метод(…)`
+ * → `справочникссылка.x`; `Склад = Функция(…)`, где тело `Функция` возвращает
+ * `Справочники.X` → тот же ключ. `null` — не нашли.
+ */
+function managerRefKeyOf(name: string, text: string, offset: number): string | null {
+  const assignments = assignmentsOf(name, text.slice(0, offset));
+  if (assignments.length === 0) return null;
+  const callee = assignments[assignments.length - 1]!;
+  const parts = callee.split(".");
+  const refPrefix = (collection: string): string =>
+    collection === "документы" ? "документссылка" : collection === "планыобмена" ? "планобменассылка" : "справочникссылка";
+  // `Справочники.X.Метод(` — ссылка на X.
+  if (parts.length >= 2) {
+    const collection = parts[parts.length - 2]!.toLowerCase();
+    if (["справочники", "документы", "планыобмена"].includes(collection)) {
+      return `${refPrefix(collection)}.${parts[parts.length - 1]!.toLowerCase()}`;
+    }
+  }
+  if (parts.length !== 1) return null;
+  // Функция модуля: тип возврата — из тела (`Возврат Справочники.X…`).
+  const body = functionBodyOf(text, parts[0]!);
+  const ret = body && /Возврат\s+(Справочники|Документы|ПланыОбмена)\.([A-Za-zА-Яа-яЁё_][A-Za-zА-Яа-яЁё0-9_]*)/iu.exec(body);
+  if (!ret) return null;
+  const collection = ret[1]!.toLowerCase();
+  return `${refPrefix(collection)}.${ret[2]!.toLowerCase()}`;
+}
+
+/** Вызовы в присваиваниях `name = Цепочка(` до позиции (последний — актуальный). */
+function assignmentsOf(name: string, before: string): string[] {
+  const esc = name.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  const re = new RegExp(`(?:^|[\\n;:])\\s*${esc}\\s*=\\s*([A-Za-zА-Яа-яЁё_][A-Za-zА-Яа-яЁё0-9_.]*)`, "giu");
+  const out: string[] = [];
+  for (let m = re.exec(before); m; m = re.exec(before)) out.push(m[1]!);
+  return out;
+}
+
+/** Тело функции `name` из текста модуля (до `КонецФункции`). */
+function functionBodyOf(text: string, name: string): string | null {
+  const esc = name.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  const start = new RegExp(`(?:^|[\\n])[ \\t]*(?:&[^\\n]+\\n[ \\t]*)*Функция\\s+${esc}\\s*\\(`, "iu").exec(text);
+  if (!start) return null;
+  const tail = text.slice(start.index);
+  const end = /(?:^|[\\n])[ \\t]*КонецФункции/iu.exec(tail);
+  return tail.slice(0, end ? end.index : tail.length);
 }
 
 function spanToRange(span: Span): LspRange {
