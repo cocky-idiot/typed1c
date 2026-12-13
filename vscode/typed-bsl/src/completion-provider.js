@@ -29,13 +29,19 @@ class CompletionBridge {
 
   start() {
     const script = path.join(this.cliRoot, "dist", "src", "cli", "lsp.js");
+    // Декларации конфигурации: настройка `typedBsl.decls` или `decls.tsl`
+    // корня рабочей области (целевая папка EDT или выгрузки конфигуратора).
     const args = [script, ...(this.compat ? ["--compat"] : [])];
+    const decls = findDecls();
+    if (decls) args.push("--decls", decls);
+    this.log(`lsp: ${args.join(" ")}`);
     this.proc = cp.spawn(process.execPath, args, {
       stdio: ["pipe", "pipe", "pipe"],
       env: { ...process.env, ELECTRON_RUN_AS_NODE: "1" },
     });
     this.proc.stdout.on("data", (d) => this.onData(d));
-    this.proc.stderr.on("data", () => {});
+    // stderr сервера — в журнал (ошибки/стек не теряем).
+    this.proc.stderr.on("data", (d) => this.log(`lsp stderr: ${String(d).trim().slice(0, 500)}`));
     this.proc.on("exit", () => {
       this.proc = null;
       this.docs.clear();
@@ -176,6 +182,32 @@ function findCliRoot(workspaceRoot) {
   const candidates = [fromSettings, path.join(workspaceRoot ?? "", "node_modules", "typed1c"),
     path.resolve(__dirname, "..", "..", "..")];
   return candidates.find((p) => p && require("node:fs").existsSync(path.join(p, "dist", "src", "cli", "lsp.js"))) ?? null;
+}
+
+/**
+ * Декларации (`decls.tsl`) для сервера: настройка `typedBsl.decls` или
+ * файл в корне рабочей области. Без них подсказки по `Склад.` (возврат
+ * методов менеджера) не работают.
+ */
+function findDecls() {
+  const fs = require("node:fs");
+  const cfg = vscode.workspace.getConfiguration("typedBsl");
+  const raw = cfg.get("decls", "decls.tsl");
+  const folders = (vscode.workspace.workspaceFolders ?? []).map((f) => f.uri.fsPath);
+  const candidates = [];
+  const expand = (p) => (p.startsWith("~") ? path.join(os.homedir(), p.slice(1)) : p);
+  if (raw && path.isAbsolute(expand(raw))) candidates.push(expand(raw));
+  for (const folder of folders) {
+    // Корень рабочей области и его подпапки до `src` (папка EDT/выгрузки).
+    candidates.push(path.join(folder, raw));
+    let cur = folder;
+    for (let i = 0; i < 6; i++) {
+      candidates.push(path.join(cur, raw));
+      cur = path.dirname(cur);
+      if (cur === path.dirname(cur)) break;
+    }
+  }
+  return candidates.find((p) => fs.existsSync(p)) ?? null;
 }
 
 function activateCompletion(context, log) {
