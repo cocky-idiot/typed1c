@@ -2040,6 +2040,28 @@ export class Checker {
             }
             return T.UNDEFINED;
           }
+          // Вызов неизвестного имени (`ПроверитьСклад(…)`, которого нет в модуле):
+          // не переменная, не глобальная платформа, не процедура/функция модуля.
+          // В `compat` — предупреждение (это может быть глобальная функция
+          // платформы, которой нет в модели, или вызов из другого модуля),
+          // в `strict` — ошибка (ловим опечатку в имени).
+          if (this.unknownRoutineCall(e.callee)) {
+            const name = e.callee.name;
+            if (this.options.strict) {
+              this.diagnostics.error(
+                e.callee.span,
+                `Неизвестная процедура/функция "${name}" — не объявлена в модуле`,
+                "E3012",
+              );
+            } else {
+              this.diagnostics.warning(
+                e.callee.span,
+                `Неизвестная процедура/функция "${name}" — возможно, опечатка или не объявлена в модуле`,
+                "W3100",
+              );
+            }
+            return T.ANY;
+          }
         }
 
         if (calleeT.kind === "Function") {
@@ -2606,6 +2628,23 @@ export class Checker {
    */
   private isTopLevelName(e: A.NameExpression): boolean {
     return this.lookup(e.name) === undefined && !this.routines.has(e.name.toLowerCase());
+  }
+
+  /**
+   * Вызов `Имя(...)` имени, которого нет ни среди переменных, ни среди
+   * глобальных функций платформы (`GLOBALS`), ни среди процедур/функций
+   * модуля, ни среди типов/менеджеров/коллекций метаданных.
+   */
+  private unknownRoutineCall(callee: A.NameExpression): boolean {
+    const key = callee.name.toLowerCase();
+    if (this.lookup(callee.name) !== undefined) return false;
+    if (GLOBALS.has(key)) return false;
+    if (this.routines.has(key)) return false;
+    // Имя типа или менеджер: `Новый Структура`, `Справочники` — не вызов.
+    if (this.typeNameFallback(callee.name) !== null) return false;
+    if (this.managerTypeOfCollection(callee.name) !== null) return false;
+    if (this.isMetaCollection(callee.name)) return false;
+    return true;
   }
 
   /** `Справочники`/`Документы`/… → тип коллекции менеджеров из деклараций. */
