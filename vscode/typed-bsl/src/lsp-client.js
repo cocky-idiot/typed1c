@@ -21,6 +21,8 @@ function log(line) {
 }
 
 let client = null;
+/** Фабрика server-опций (перечитывает настройки при каждом вызове). */
+let serverFactory = null;
 
 /** Каталог с `dist/src/cli/lsp.js`: настройка, `node_modules`, рядом с плагином. */
 function findCliRoot() {
@@ -82,6 +84,14 @@ function serverOptions(TransportKind) {
   return { run: server, debug: server };
 }
 
+/** Общие опции LanguageClient. */
+function languageClientOptions() {
+  return {
+    documentSelector: [{ scheme: "file", language: "tsl" }],
+    outputChannel: channel ?? vscode.window.createOutputChannel("Typed BSL"),
+  };
+}
+
 /** Подключить сервер. Возвращает клиент или null (LSP не запущен). */
 async function activateLsp(context) {
   let LanguageClient;
@@ -96,7 +106,10 @@ async function activateLsp(context) {
     return null;
   }
 
-  const server = serverOptions(TransportKind);
+  // `serverOptions` читает настройки при каждом обращении — поэтому изменения
+  // `typedBsl.strict`/`compat`/`decls` применяются перезапуском LSP без Reload.
+  serverFactory = () => serverOptions(TransportKind);
+  let server = serverFactory();
   if (!server) {
     log("LSP-скрипт не найден ни в cliRoot, ни в node_modules, ни рядом с плагином");
     vscode.window.showWarningMessage(
@@ -109,12 +122,7 @@ async function activateLsp(context) {
     "typed-bsl",
     "Typed BSL",
     server,
-    {
-      documentSelector: [{ scheme: "file", language: "tsl" }],
-      outputChannel: channel ?? vscode.window.createOutputChannel("Typed BSL"),
-      // Сервер перезапускается командой; при закрытии процесса клиент
-      // переподнимет его сам — лишних параллельных процессов не плодим.
-    },
+    languageClientOptions(),
   );
   context.subscriptions.push(client);
   client.onDidChangeState((e) => log(`LSP состояние: ${JSON.stringify(e)}`));
@@ -133,4 +141,35 @@ function currentClient() {
   return client;
 }
 
-module.exports = { activateLsp, deactivateLsp, log, currentClient };
+/**
+ * Перезапустить LSP с ПЕРЕЧИТЫВАНИЕМ настроек (`typedBsl.strict`/`compat`/`decls`):
+ * старый клиент останавливается, создаётся новый с свежими `args` и сервером.
+ * Вызывается командой «перезапустить LSP» и при изменении настроек.
+ */
+async function restartLsp(context) {
+  if (!serverFactory) return null;
+  const server = serverFactory();
+  if (!server) return null;
+  if (client) {
+    try {
+      await client.stop();
+    } catch {
+      /* старый клиент мог не успеть стартовать */
+    }
+  }
+  let LanguageClient;
+  try {
+    ({ LanguageClient } = require("vscode-languageclient/node"));
+  } catch {
+    log("vscode-languageclient не найден");
+    return null;
+  }
+  client = new LanguageClient("typed-bsl", "Typed BSL", server, languageClientOptions());
+  context?.subscriptions?.push(client);
+  client.onDidChangeState((e) => log(`LSP состояние: ${JSON.stringify(e)}`));
+  await client.start();
+  log("LSP перезапущен с новыми настройками");
+  return client;
+}
+
+module.exports = { activateLsp, deactivateLsp, log, currentClient, restartLsp };

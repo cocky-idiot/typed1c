@@ -9,7 +9,7 @@ const vscode = require("vscode");
 const cp = require("node:child_process");
 const fs = require("node:fs");
 const path = require("node:path");
-const { activateLsp, currentClient, log } = require("./lsp-client.js");
+const { activateLsp, currentClient, log, restartLsp } = require("./lsp-client.js");
 const { activateCompletion } = require("./completion-provider.js");
 
 function expandHome(p) {
@@ -159,11 +159,18 @@ async function activate(context) {
       const target = editor && editor.document.fileName.endsWith(".tsl") ? editor.document.fileName : projectRoot(editor?.document.fileName ?? "");
       runBuild(target, true);
     }),
+    // Перезапуск с перечитыванием настроек (`typedBsl.strict`/`compat`/`decls`).
     vscode.commands.registerCommand("typedbsl.restartServer", async () => {
-      if (!lsp) return;
-      await lsp.stop();
-      await lsp.start();
+      await restartLsp(context);
       vscode.window.setStatusBarMessage("Typed BSL: LSP перезапущен", 4000);
+    }),
+    // Изменили настройку `typedBsl.*` — перезапускаем LSP, чтобы применилось
+    // без Reload Window (strict/compat/decls читаются при старте сервера).
+    vscode.workspace.onDidChangeConfiguration(async (e) => {
+      if (e.affectsConfiguration("typedBsl")) {
+        await restartLsp(context);
+        vscode.window.setStatusBarMessage("Typed BSL: настройки применены (LSP перезапущен)", 4000);
+      }
     }),
     vscode.commands.registerCommand("typedbsl.adopt", () => {
       const editor = vscode.window.activeTextEditor;
