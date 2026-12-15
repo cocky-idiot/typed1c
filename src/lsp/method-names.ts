@@ -91,6 +91,10 @@ export function canonicalMethodName(kind: string | null, key: string): string | 
 
 /** Вид коллекции по имени (нижний регистр): `массив`, `соответствие`, … */
 export function collectionKindOf(type: { kind: string; name?: string; args?: unknown[] }): string | null {
+  // Структуры — отдельный вид (`Struct`), а не `Collection`/`Generic`:
+  // без этой ветки методы структуры в подсказках шли ключами в нижнем
+  // регистре (`вставить`, `свойство`) вместо 1С-написания (`Вставить`).
+  if (type.kind === "Struct") return "структура";
   if (type.kind === "Generic" || type.kind === "Collection") {
     const name = ((type as { name?: string }).name ?? "").toLowerCase();
     if (["массив", "соответствие", "структура", "таблицазначений"].includes(name)) return name;
