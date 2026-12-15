@@ -17,6 +17,8 @@ export interface EmitOptions {
   indent?: string;
   /** Emit a trailing newline (default true). */
   finalNewline?: boolean;
+  /** Перевод строки: `\n` (по умолчанию) или `\r\n` (Windows-проекты). */
+  eol?: "\n" | "\r\n";
 }
 
 class Emitter {
@@ -34,8 +36,11 @@ class Emitter {
   /** Вложенные функции: исходное имя → вынесенное (`Внешняя_Вложенная`). */
   private readonly hoistedNames = new Map<string, string>();
 
+  private readonly eol: "\n" | "\r\n";
+
   constructor(options: EmitOptions = {}) {
     this.indentUnit = options.indent ?? "\t";
+    this.eol = options.eol ?? "\n";
   }
 
   emit(file: A.SourceFile): EmitResult {
@@ -55,7 +60,7 @@ class Emitter {
       if (entry.fn.kind === "FunctionDecl") this.emitFunctionNamed(entry.fn, entry.name, 0);
       else this.emitProcedureNamed(entry.fn, entry.name, 0);
     }
-    const bsl = this.lines.join("\n") + "\n";
+    const bsl = this.lines.join(this.eol) + this.eol;
     return { bsl, lineMap: this.lineMap };
   }
 

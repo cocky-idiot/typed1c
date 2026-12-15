@@ -29,6 +29,8 @@ export interface CompileOptions {
    * конфигурации). Проверяются вместе с модулем, в вывод не попадают.
    */
   decls?: string | string[];
+  /** Перевод строки в `.bsl`: `\n` (по умолчанию) или `\r\n` (как в исходнике на Windows). */
+  eol?: "\n" | "\r\n";
 }
 
 export interface CompileResult {
@@ -72,7 +74,7 @@ export function compile(source: string, options: CompileOptions = {}): CompileRe
   };
 
   if (!hasErrors) {
-    const emitted = emit(ast);
+    const emitted = emit(ast, { eol: options.eol ?? (source.includes("\r\n") ? "\r\n" : "\n") });
     result.bsl = emitted.bsl;
     result.lineMap = emitted.lineMap;
   }

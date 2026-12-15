@@ -9,11 +9,58 @@
 //
 // Сгенерированный файл коммитится; обновление платформы = перегенерация.
 
-import { readFileSync, writeFileSync } from "node:fs";
+import { existsSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
 import { inflateRawSync } from "node:zlib";
+import { fileURLToPath } from "node:url";
+import { dirname, join, resolve } from "node:path";
+import { homedir } from "node:os";
 
-const hbk = process.argv[2] ?? "/opt/1cv8/x86_64/8.3.27.1936/shcntx_ru.hbk";
-const data = readFileSync(hbk);
+/** Платформенный каталог 1С с `shcntx_ru.hbk` (Linux `/opt/1cv8/…`, Windows `Program Files\1cv8\…`). */
+function findHbk() {
+  const roots = [
+    "/opt/1cv8/x86_64", // Linux
+    "/opt/1cv8", // Linux (другая раскладка)
+    process.env["ProgramFiles"] ? join(process.env["ProgramFiles"], "1cv8") : "",
+    process.env["ProgramFiles(x86)"] ? join(process.env["ProgramFiles(x86)"], "1cv8") : "",
+    "C:\\Program Files\\1cv8",
+    "C:\\Program Files (x86)\\1cv8",
+    join(homedir(), "1cv8"),
+  ].filter(Boolean);
+  for (const root of roots) {
+    if (!existsSync(root)) continue;
+    // В Linux: `/opt/1cv8/x86_64/<ver>/shcntx_ru.hbk`,
+    // в Windows: `Program Files\1cv8\<ver>\bin\shcntx_ru.hbk` или `…\<ver>\shcntx_ru.hbk`.
+    const stack = [root];
+    const seen = new Set();
+    while (stack.length > 0) {
+      const dir = stack.pop();
+      if (seen.has(dir)) continue;
+      seen.add(dir);
+      const direct = join(dir, "shcntx_ru.hbk");
+      if (existsSync(direct)) return direct;
+      let entries = [];
+      try {
+        entries = readdirSync(dir, { withFileTypes: true });
+      } catch {
+        continue;
+      }
+      for (const e of entries) {
+        if (!e.isDirectory()) continue;
+        if (/^\d+\.\d+/.test(e.name) || e.name === "bin" || e.name === "x86_64") stack.push(join(dir, e.name));
+      }
+    }
+  }
+  return null;
+}
+
+const here = dirname(fileURLToPath(import.meta.url));
+const defaultHbk = process.argv[2] ?? findHbk();
+if (!defaultHbk) {
+  console.error("не найден shcntx_ru.hbk: передайте путь аргументом (node gen-platform-methods.mjs <путь>)");
+  process.exit(2);
+}
+const defaultOut = resolve(here, "..", "src", "checker", "platform-methods-data.ts");
+const data = readFileSync(defaultHbk);
 
 /** Разбор локальных заголовков ZIP (PK\x03\x04): имя → { data }. */
 function readZip(buf) {
@@ -214,5 +261,5 @@ for (const ru of Object.keys(out).sort((a, b) => a.localeCompare(b, "ru"))) {
 }
 lines.push("};");
 lines.push("");
-writeFileSync(process.argv[3] ?? "/home/user/projects/typed1c/src/checker/platform-methods-data.ts", lines.join("\n"), "utf8");
+writeFileSync(process.argv[3] ?? defaultOut, lines.join("\n"), "utf8");
 console.error(`объектов: ${Object.keys(out).length}`);

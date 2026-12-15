@@ -5,18 +5,12 @@
       "name": "Расширение (Extension Development Host)",
       "type": "extensionHost",
       "request": "launch",
-      "args": ["--extensionDevelopmentPath=${workspaceFolder}"],
-      "outFiles": ["${workspaceFolder}/**/*.js"]
-    },
-    {
-      "name": "Расширение + открыть файл обработки",
-      "type": "extensionHost",
-      "request": "launch",
       "args": [
-        "--extensionDevelopmentPath=${workspaceFolder}",
-        "/home/user/projects/1c/обработки/ut/МояОбработка"
+        "--extensionDevelopmentPath=${workspaceFolder}"
       ],
-      "outFiles": ["${workspaceFolder}/**/*.js"]
+      "outFiles": [
+        "${workspaceFolder}/**/*.js"
+      ]
     }
   ]
 }
