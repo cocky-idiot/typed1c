@@ -220,13 +220,25 @@ node dist/src/cli/project.js ./src --strict [--allow-all-modules]
 ```bash
 git clone <репозиторий> && cd typed1c
 npm ci            # по package-lock.json
-npm run build     # генерирует dist/
-npm test          # проверка, что всё собралось (298 тестов)
+npm run build     # генерирует данные платформы из установленной 1С + dist/
+npm test          # проверка, что всё собралось (360 тестов)
 ```
 
-Требуется Node.js ≥ 20. После сборки доступны как npm-бины (`tsl`, `tsl-build`,
-`tsl-decls`, `tsl-lsp`), так и прямой запуск `node dist/src/cli/…` (дальше —
-второй вариант, чтобы не зависеть от `npm link`).
+Требуется Node.js ≥ 20 и **установленная платформа 1С:Предприятие** — из неё
+(`shcntx_ru.hbk`, синтакс-помощник) перед `tsc` генерируется
+`src/checker/platform-methods-data.ts` (в git не хранится). Платформа ищется
+автоматически (Linux `/opt/1cv8/…`, Windows `Program Files\1cv8\…`);
+нестандартный путь задаётся `TYPED1C_HBK=/путь/к/shcntx_ru.hbk`:
+
+```bash
+TYPED1C_HBK=/path/to/shcntx_ru.hbk npm run build
+npm run platform:methods      # перегенерировать явно (например, после обновления 1С)
+```
+
+Без платформы (и без сгенерированного файла) `npm run build` и тесты падают с
+подсказкой, что нужно сделать. После сборки доступны как npm-бины (`tsl`,
+`tsl-build`, `tsl-decls`, `tsl-lsp`), так и прямой запуск `node dist/src/cli/…`
+(дальше — второй вариант, чтобы не зависеть от `npm link`).
 
 ### 2. Дымовой тест (без конфигурации)
 

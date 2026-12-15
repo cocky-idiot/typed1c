@@ -6,3 +6,6 @@ drafts/
 
 # расширение: зависимости тянутся npm install в каталоге плагина
 vscode/typed-bsl/node_modules/
+
+# генерируется из установленной платформы 1С (npm run build / platform:methods)
+src/checker/platform-methods-data.ts

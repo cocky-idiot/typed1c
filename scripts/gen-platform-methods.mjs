@@ -7,16 +7,31 @@
 //
 //   node scripts/gen-platform-methods.mjs [путь-к-shcntx_ru.hbk] > src/checker/platform-methods-data.ts
 //
-// Сгенерированный файл коммитится; обновление платформы = перегенерация.
+// Сгенерированный файл НЕ коммитится (в .gitignore): `npm run build` (prebuild)
+// перегенерирует его из установленной платформы; `npm run platform:methods` — явно.
 
-import { existsSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, readdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
 import { inflateRawSync } from "node:zlib";
 import { fileURLToPath } from "node:url";
 import { dirname, join, resolve } from "node:path";
 import { homedir } from "node:os";
 
-/** Платформенный каталог 1С с `shcntx_ru.hbk` (Linux `/opt/1cv8/…`, Windows `Program Files\1cv8\…`). */
-function findHbk() {
+/** Версия из пути: `8.3.27.1936` → [8, 3, 27, 1936] (для выбора самой новой платформы). */
+function versionOf(p) {
+  const m = /(\d+)\.(\d+)\.(\d+)\.(\d+)/.exec(p) ?? /(\d+)\.(\d+)\.(\d+)/.exec(p);
+  return m ? m.slice(1).map(Number) : [];
+}
+function cmpVersion(a, b) {
+  const n = Math.max(a.length, b.length);
+  for (let i = 0; i < n; i++) {
+    const d = (a[i] ?? 0) - (b[i] ?? 0);
+    if (d !== 0) return d;
+  }
+  return 0;
+}
+
+/** Все найденные `shcntx_ru.hbk` (Linux `/opt/1cv8/…`, Windows `Program Files\1cv8\…`). */
+function findAllHbk() {
   const roots = [
     "/opt/1cv8/x86_64", // Linux
     "/opt/1cv8", // Linux (другая раскладка)
@@ -26,6 +41,7 @@ function findHbk() {
     "C:\\Program Files (x86)\\1cv8",
     join(homedir(), "1cv8"),
   ].filter(Boolean);
+  const found = [];
   for (const root of roots) {
     if (!existsSync(root)) continue;
     // В Linux: `/opt/1cv8/x86_64/<ver>/shcntx_ru.hbk`,
@@ -37,7 +53,10 @@ function findHbk() {
       if (seen.has(dir)) continue;
       seen.add(dir);
       const direct = join(dir, "shcntx_ru.hbk");
-      if (existsSync(direct)) return direct;
+      if (existsSync(direct)) {
+        found.push(direct);
+        continue;
+      }
       let entries = [];
       try {
         entries = readdirSync(dir, { withFileTypes: true });
@@ -50,17 +69,58 @@ function findHbk() {
       }
     }
   }
-  return null;
+  return found;
+}
+
+/** Самая новая установленная платформа (по номеру версии в пути). */
+function findHbk() {
+  const all = findAllHbk();
+  if (all.length === 0) return null;
+  all.sort((a, b) => cmpVersion(versionOf(b), versionOf(a)) || b.localeCompare(a));
+  return all[0];
 }
 
 const here = dirname(fileURLToPath(import.meta.url));
-const defaultHbk = process.argv[2] ?? findHbk();
-if (!defaultHbk) {
-  console.error("не найден shcntx_ru.hbk: передайте путь аргументом (node gen-platform-methods.mjs <путь>)");
-  process.exit(2);
-}
 const defaultOut = resolve(here, "..", "src", "checker", "platform-methods-data.ts");
-const data = readFileSync(defaultHbk);
+
+const args = process.argv.slice(2);
+const auto = args.includes("--auto");
+const positional = args.filter((a) => !a.startsWith("--"));
+const outPath = resolve(positional[1] ?? defaultOut);
+const explicit = (positional[0] ?? "").trim() || (process.env.TYPED1C_HBK || "").trim();
+
+const autoMsg =
+  "Тип данных платформы не сгенерирован (нет shcntx_ru.hbk — синтакс-помощника 1С).\n" +
+  "  Установите платформу 1С:Предприятие или укажите путь: TYPED1C_HBK=/путь/к/shcntx_ru.hbk\n" +
+  "  затем выполните: npm run platform:methods (или npm run build).";
+
+// Путь к `shcntx_ru.hbk`: явно (аргумент / `TYPED1C_HBK`) или автопоиск.
+// Если явный путь не существует — считаем, что платформы нет (то же сообщение).
+let hbk = explicit || findHbk();
+if (hbk && !existsSync(hbk)) hbk = null;
+
+/** `--auto`: не перегенерировать, если файл актуальнее исходника. */
+if (auto) {
+  if (!hbk) {
+    if (existsSync(outPath)) {
+      // Файл уже есть (сгенерирован ранее) — переиспользуем.
+      process.exit(0);
+    }
+    console.error(autoMsg);
+    process.exit(1);
+  }
+  if (existsSync(outPath)) {
+    const outTime = statSync(outPath).mtimeMs;
+    const srcTime = statSync(hbk).mtimeMs;
+    if (outTime >= srcTime) process.exit(0);
+  }
+}
+
+if (!hbk) {
+  console.error(autoMsg);
+  process.exit(1);
+}
+const data = readFileSync(hbk);
 
 /** Разбор локальных заголовков ZIP (PK\x03\x04): имя → { data }. */
 function readZip(buf) {
@@ -261,5 +321,5 @@ for (const ru of Object.keys(out).sort((a, b) => a.localeCompare(b, "ru"))) {
 }
 lines.push("};");
 lines.push("");
-writeFileSync(process.argv[3] ?? defaultOut, lines.join("\n"), "utf8");
+writeFileSync(outPath, lines.join("\n"), "utf8");
 console.error(`объектов: ${Object.keys(out).length}`);
