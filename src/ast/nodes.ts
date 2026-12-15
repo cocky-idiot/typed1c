@@ -461,6 +461,8 @@ export interface NewExpression {
   kind: "NewExpression";
   /** Qualified type name, e.g. "Массив", "Структура", "СправочникМенеджер.X" */
   typeName: string[];
+  /** Generic-аргументы типа: `Новый Массив<Число>()` → `[NamedType(Число)]` (стираются в `.bsl`). */
+  typeArgs?: TypeExpr[];
   args: Expr[];
   /** Исходник содержал `()` — сохраняем (платформа принимает и без них). */
   parens?: boolean;

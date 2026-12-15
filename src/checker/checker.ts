@@ -845,6 +845,16 @@ export class Checker {
       }
       case "NewExpression": {
         const typeName = e.typeName.join(".").toLowerCase();
+        // Generic-аргументы: `Новый Массив<Число>()` → `Массив<Число>`.
+        if (e.typeArgs && e.typeArgs.length > 0) {
+          if (typeName === "массив") {
+            return { kind: "Generic", name: "Массив", args: [this.resolveType(e.typeArgs[0]!)] };
+          }
+          if (typeName === "соответствие") {
+            const args = e.typeArgs.map((a) => this.resolveType(a));
+            return { kind: "Generic", name: "Соответствие", args };
+          }
+        }
         // `Новый Структура` без литерала — «открытая» структура (состав
         // задаётся `.Вставить(...)`), а не безымянная коллекция.
         if (typeName === "структура") {
@@ -2355,6 +2365,16 @@ export class Checker {
         // деклараций; реквизиты такого объекта проверяются статически.
         const meta = this.metaBindingOfParts(e.typeName) ?? this.typeNameFallback(e.typeName.join("."));
         if (meta) return meta;
+        // Generic-аргументы: `Новый Массив<Число>()` → `Массив<Число>`.
+        if (e.typeArgs && e.typeArgs.length > 0) {
+          if (typeName === "массив") {
+            if (argTypes.length > 0) this.ensureAssignable(argTypes[0]!, T.NUMBER, e.args[0]!.span, "размер массива");
+            return { kind: "Generic", name: "Массив", args: [this.resolveType(e.typeArgs[0]!)] };
+          }
+          if (typeName === "соответствие") {
+            return { kind: "Generic", name: "Соответствие", args: e.typeArgs.map((a) => this.resolveType(a)) };
+          }
+        }
         if (typeName === "массив") {
           if (argTypes.length > 0) this.ensureAssignable(argTypes[0]!, T.NUMBER, e.args[0]!.span, "размер массива");
           return { kind: "Collection", name: "Массив" };

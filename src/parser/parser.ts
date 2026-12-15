@@ -1975,6 +1975,16 @@ class Parser {
       this.pos++;
       typeName.push(this.expectIdent().lexeme);
     }
+    // Generic-аргументы типа: `Новый Массив<Число>()` (в `.bsl` стираются).
+    let typeArgs: A.TypeExpr[] | undefined;
+    if (this.isOperator("<")) {
+      this.pos++;
+      typeArgs = [this.parseTypeExpr()];
+      while (this.eatPunct(",")) {
+        typeArgs.push(this.parseTypeExpr());
+      }
+      this.expectOperator(">");
+    }
     let args: A.Expr[] = [];
     let parens = false;
     if (this.isPunct("(")) {
@@ -1984,6 +1994,7 @@ class Parser {
     return {
       kind: "NewExpression",
       typeName,
+      typeArgs,
       args,
       parens,
       spaceAfterComma: this.spaceAfterComma,
