@@ -1334,7 +1334,7 @@ export class Checker {
         // `Для Каждого … Из <не коллекция>` (например, `Из 1`): обход невозможен.
         if (collT.kind !== "Any" && collT.kind !== "Unknown" && !isIterableType(collT)) {
           const msg = `Для Каждого: значение типа ${T.typeToString(collT)} не является коллекцией`;
-          if (this.compat) this.diagnostics.warning(stmt.collection.span, msg, "W3102");
+          if (this.compat && !this.options.strict) this.diagnostics.warning(stmt.collection.span, msg, "W3102");
           else this.diagnostics.error(stmt.collection.span, msg, "E3014");
         }
         this.pushScope();
@@ -2221,7 +2221,7 @@ export class Checker {
             const field = this.propertyTypeFor(recvT, e.callee.property);
             if (field !== null && field.kind !== "Any" && field.kind !== "Unknown" && field.kind !== "Function") {
               const msg = `Свойство "${e.callee.property}" типа ${T.typeToString(field)} нельзя вызвать как метод`;
-              if (this.compat) this.diagnostics.warning(e.span, msg, "W3106");
+              if (this.compat && !this.options.strict) this.diagnostics.warning(e.span, msg, "W3106");
               else this.diagnostics.error(e.span, msg, "E3018");
               return T.ANY;
             }
@@ -2270,7 +2270,7 @@ export class Checker {
         // не-функции; `Любой`/`Неизвестный` — динамика, `Неопределено` — защитно.)
         if (e.callee.kind === "NameExpression" && calleeT.kind !== "Any" && calleeT.kind !== "Unknown") {
           const msg = `Значение "${e.callee.name}" типа ${T.typeToString(calleeT)} нельзя вызвать как функцию`;
-          if (this.compat) this.diagnostics.warning(e.span, msg, "W3104");
+          if (this.compat && !this.options.strict) this.diagnostics.warning(e.span, msg, "W3104");
           else this.diagnostics.error(e.span, msg, "E3016");
         }
         return T.ANY;
@@ -2353,7 +2353,7 @@ export class Checker {
         // В 1С строку/число индексировать нельзя — ошибка времени исполнения.
         if (objT.kind !== "Any" && objT.kind !== "Unknown" && objT.kind !== "Undefined") {
           const msg = `Значение типа ${T.typeToString(objT)} не поддерживает индексацию "[…]"`;
-          if (this.compat) this.diagnostics.warning(e.span, msg, "W3103");
+          if (this.compat && !this.options.strict) this.diagnostics.warning(e.span, msg, "W3103");
           else this.diagnostics.error(e.span, msg, "E3015");
         }
         return T.ANY;
@@ -2399,7 +2399,7 @@ export class Checker {
         // или тип платформы вне модели). В `compat` — предупреждение, т.к.
         // модель типов неполна; в `strict` — ошибка.
         const msg = `Неизвестный тип "${e.typeName.join(".")}" в конструкции "Новый"`;
-        if (this.compat) this.diagnostics.warning(e.span, msg, "W3105");
+        if (this.compat && !this.options.strict) this.diagnostics.warning(e.span, msg, "W3105");
         else this.diagnostics.error(e.span, msg, "E3017");
         return T.ANY;
       }
@@ -2407,7 +2407,7 @@ export class Checker {
         const t = this.checkExpr(e.operand);
         if (e.operator === "Не") {
           // В режиме совместимости 1С `Не X` для не-булева — легально.
-          if (!this.compat) this.ensureAssignable(t, T.BOOLEAN, e.operand.span, "операнд 'Не'");
+          if (!this.compat || this.options.strict) this.ensureAssignable(t, T.BOOLEAN, e.operand.span, "операнд 'Не'");
           return T.BOOLEAN;
         }
         this.ensureNumeric(t, e.operand.span, "унарный оператор");
@@ -2766,7 +2766,7 @@ export class Checker {
       );
       return;
     }
-    if (this.compat) {
+    if (this.compat && !this.options.strict) {
       // Валидный 1С-код не должен давать ошибок: неизвестный член у известного
       // типа — предупреждение (модель платформы неполна, структура динамична).
       this.diagnostics.warning(span, `Тип ${T.typeToString(recv)}: ${what} "${member}" не проверен`, "W3033");
@@ -3265,10 +3265,14 @@ export class Checker {
     return T.ANY;
   }
 
+  /**
+   * Строгий режим сильнее `compat`: плагин запускает сервер с обоими флагами
+   * (`--compat --strict`), и `compat` не должен глушить ошибки `strict`.
+   */
   private ensureAssignable(source: T.Type, target: T.Type, span: Span, what: string): void {
-    // В режиме совместимости 1С динамика не ловится строго: несовпадение
-    // типов при присваивании — предупреждение, а не ошибка.
-    if (this.compat) {
+    // В режиме совместимости (без strict) 1С динамика не ловится строго:
+    // несовпадение типов при присваивании — предупреждение, а не ошибка.
+    if (this.compat && !this.options.strict) {
       if (isKnownConflict(source, target)) {
         this.diagnostics.warning(
           span,
