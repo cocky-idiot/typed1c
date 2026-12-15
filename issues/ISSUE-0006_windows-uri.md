@@ -1,6 +1,6 @@
 ---
 type: bug
-status: open
+status: closed
 ---
 
 # ISSUE-0006 — Windows: uriToPath ломается на file:///C:/…
@@ -27,3 +27,23 @@ Code OSS/Linux.
 
 - На Windows: открытие `.tsl`, диагностика, hover, completion и сборка `.bsl` работают.
 - Есть тест на разбор `file:///C:/…` и `file:///c:/…` (регистр диска).
+
+
+## Закрыто
+
+2026-12-16, ветка `bugfix/ISSUE-0006_windows-uri`.
+
+- `uriToPath` (`src/lsp/server.ts`): `file:///C:/…` → `C:/…` (и `c%3A` → `c:`),
+  UNC `file://server/share` → `\\server\share\…`, Unix-пути как раньше;
+  экспортирована, тесты в `test/windows-compat.test.ts`.
+- CRLF: `.tsl` с `\r\n` теперь даёт `.bsl` с `\r\n` (опция `eol` в
+  `EmitOptions`/`CompileOptions`, авто по исходнику) — Windows/EDT без шума.
+- Плагин: `typedBsl.cliRoot` по умолчанию `""` (автопоиск): настройка →
+  рядом с расширением → `node_modules/typed1c` рабочей области →
+  `~/projects/typed1c` → cwd. Работает без Linux-путей.
+- `scripts/gen-platform-methods.mjs`: авто-поиск `shcntx_ru.hbk` (Linux
+  `/opt/1cv8/…`, Windows `Program Files\1cv8\…`), выход по умолчанию —
+  относительный путь от скрипта.
+- `launch.json`: убран захардкоженный Linux-путь.
+
+Тесты: `test/windows-compat.test.ts` (4), всего 360/360.

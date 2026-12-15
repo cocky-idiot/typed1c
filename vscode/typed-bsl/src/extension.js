@@ -21,7 +21,7 @@ function settings() {
     decls: cfg.get("decls", "decls.tsl"),
     compat: cfg.get("compat", true),
     strict: cfg.get("strict", false),
-    cliRoot: cfg.get("cliRoot", "~/projects/typed1c"),
+    cliRoot: cfg.get("cliRoot", ""),
   };
 }
 
@@ -29,10 +29,13 @@ function settings() {
 function cliRoot(fallback) {
   const { cliRoot: fromSettings } = settings();
   const candidates = [
-    expandHome(fromSettings),
-    path.join(fallback ?? "", "node_modules", "typed1c"),
+    fromSettings ? expandHome(fromSettings) : "",
     path.resolve(__dirname, "..", "..", ".."),
-  ];
+    path.join(path.resolve(__dirname, ".."), "node_modules", "typed1c"),
+    path.join(fallback ?? "", "node_modules", "typed1c"),
+    expandHome("~/projects/typed1c"),
+    process.cwd(),
+  ].filter(Boolean);
   return (
     candidates.find((p) => fs.existsSync(path.join(p, "dist", "src", "cli", "build.js"))) ?? null
   );

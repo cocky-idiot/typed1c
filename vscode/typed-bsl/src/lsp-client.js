@@ -29,10 +29,20 @@ function findCliRoot() {
   const cfg = vscode.workspace.getConfiguration("typedBsl");
   const roots = (vscode.workspace.workspaceFolders ?? []).map((f) => f.uri.fsPath);
   const expand = (p) => (p && p.startsWith("~") ? path.join(os.homedir(), p.slice(1)) : p);
+  const configured = (cfg.get("cliRoot", "") ?? "").toString().trim();
   const candidates = [
-    expand(cfg.get("cliRoot", "~/projects/typed1c")),
-    ...roots.map((r) => path.join(r, "node_modules", "typed1c")),
+    // Явная настройка — первым (абсолютный путь, в т.ч. `C:\…`), «~» раскрывается.
+    configured ? expand(configured) : "",
+    // Рядом с расширением (монорепа: vscode/typed-bsl → ../../.. — корень typed1c;
+    // внутри .vsix рядом лежит node_modules/typed1c).
     path.resolve(__dirname, "..", "..", ".."),
+    path.join(path.resolve(__dirname, ".."), "node_modules", "typed1c"),
+    // В зависимости рабочей области: <папка>/node_modules/typed1c.
+    ...roots.map((r) => path.join(r, "node_modules", "typed1c")),
+    // Дефолтная раскладка разработки (кросс-платформенно: ~/projects/typed1c).
+    expand("~/projects/typed1c"),
+    // Текущий каталог процесса (когда VS Code запущен из корня typed1c).
+    process.cwd(),
   ].filter(Boolean);
   return candidates.find((r) => fs.existsSync(path.join(r, "dist", "src", "cli", "lsp.js"))) ?? null;
 }

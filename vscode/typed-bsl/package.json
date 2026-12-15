@@ -63,8 +63,8 @@
         },
         "typedBsl.cliRoot": {
           "type": "string",
-          "default": "~/projects/typed1c",
-          "description": "Каталог пакета typed1c (где лежит dist/src/cli)"
+          "default": "",
+          "description": "Каталог пакета typed1c (где лежит dist/src/cli). Пусто — автопоиск: рядом с расширением, в node_modules рабочей области, ~/projects/typed1c"
         },
         "typedBsl.lspInspect": {
           "type": "string",

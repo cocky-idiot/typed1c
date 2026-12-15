@@ -1216,14 +1216,30 @@ function moduleNameOf(path: string): string {
   return base.replace(/\.[^.]+$/, "");
 }
 
-function uriToPath(uri: string): string {
+export function uriToPath(uri: string): string {
   if (!uri.startsWith(URI_SCHEME)) return uri;
-  let p = uri.slice("file://".length);
+  // `file:///C:/path` → `/C:/path`: на Windows убираем ведущий слэш перед
+  // диском (VS Code шлёт `file:///c%3A/…` — диск может быть в нижнем регистре
+  // и URL-закодирован). UNC: `file://server/share/…` → `\\server\share\…`.
+  let p = uri.slice(URI_SCHEME.length); // после `file:`
+  // `//` (authority) — отрезаем, если пустой (`file:///…` → `/…`), иначе UNC.
+  let authority = "";
+  if (p.startsWith("//")) {
+    const rest = p.slice(2);
+    const slash = rest.indexOf("/");
+    authority = slash >= 0 ? rest.slice(0, slash) : rest;
+    p = slash >= 0 ? rest.slice(slash) : "";
+  }
   try {
     p = decodeURIComponent(p);
+    authority = decodeURIComponent(authority);
   } catch {
     /* keep raw */
   }
+  if (authority) return `\\\\${authority}${p.replace(/\//g, "\\")}`;
+  // Windows-диск: `/C:/...` или `C:/...` → `C:/...` (регистр диска сохраняем).
+  const drive = /^\/([A-Za-z]):(\/.*)?$/.exec(p);
+  if (drive) p = `${drive[1]}:${drive[2] ?? ""}`;
   return p;
 }
 
