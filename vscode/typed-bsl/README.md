@@ -6,7 +6,7 @@
 ## Установка (из исходников)
 
 ```bash
-cd /home/user/projects/typed1c
+cd /path/to/typed1c
 npm run build                     # dist/src/cli/{lsp,build}.js
 cd vscode/typed-bsl
 npx @vscode/vsce package          # → typed-bsl-0.1.0.vsix
