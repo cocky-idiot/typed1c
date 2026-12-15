@@ -34,7 +34,7 @@ import {
 import type { CompletionItem } from "./completion.js";
 import { metadataAliases, resolveTypeForLsp } from "./infer-types.js";
 import { isObjectRefKey } from "./metadata-keys.js";
-import { referenceMembers } from "./manager-methods.js";
+import { managerMembers, referenceMembers } from "./manager-methods.js";
 import type { Connection, JsonRpcRequest, JsonRpcNotification, JsonRpcResponse } from "./connection.js";
 
 export interface ServerOptions {
@@ -118,6 +118,10 @@ export class TypedBslServer {
   private readonly checked = new Map<string, CheckedDoc>();
   /** Псевдонимы деклараций (дорогие: 4 тыс. привязок) — строятся один раз. */
   private aliasesCache: Map<string, A.TypeExpr> | null = null;
+  /** Кэш «последнего шанса» подсказок по имени члена. */
+  private anyMembersCache = new Map<string, CompletionItem[]>();
+  /** Платформенные ключи деклараций (`#1c …`) — один раз. */
+  private platformKeysCache: string[] | null = null;
   /** Текст, для которого посчитан `light:`-кэш (текст запроса может меняться). */
   private lightText = "";
   /** Очередь фоновых проверок (по одному документу, без накопления). */
@@ -319,14 +323,21 @@ export class TypedBslServer {
     const path = uriToPath(uri);
     const { file, diagnostics } = parse(path, doc.text);
     const module = moduleNameOf(path);
+    // Отладка: что реально пришло серверу и какие декларации у него есть.
     // Декларации конфигурации (в т.ч. собранные генератором из XML) —
     // фон: типы метаданных доступны, их диагностика не показывается.
     let checked: A.SourceFile = file;
     if (!diagnostics.hasErrors) {
       if (this.options.decls && this.options.decls.length > 0 && !isDeclsPath(path)) {
-        const items: A.SourceFile["items"] = [];
-        for (const text of this.options.decls) items.push(...parseSource("<decls>", text).file.items);
-        checked = { kind: "SourceFile", file: path, items: [...items, ...file.items], span: file.span };
+        // Как и при автодополнении: типы модуля — первыми (они должны быть
+        // видны впереди деклараций), тела — после. Иначе объявления модуля
+        // идут после `decls` и проверка их не находит.
+        const types = file.items.filter((i) => i.kind === "TypeAliasDecl" || i.kind === "PlatformTypeMap");
+        const rest = file.items.filter((i) => i.kind !== "TypeAliasDecl" && i.kind !== "PlatformTypeMap");
+        const items: A.SourceFile["items"] = [...types];
+        for (const declFile of this.decls()) items.push(...declFile.items);
+        items.push(...rest);
+        checked = { kind: "SourceFile", file: path, items, span: file.span };
       }
       new Checker(diagnostics, {
         strict: this.options.strict,
@@ -399,8 +410,13 @@ export class TypedBslServer {
     });
   }
 
-  /** Быстрая диагностика (без деклараций), не блокирует запросы редактора. */
+  /**
+   * Быстрая диагностика — только при отсутствии деклараций. С декларациями
+   * лёгкий проход не видит типов конфигурации и даёт ложные W3080/W3090
+   * (публиковать их нельзя: полный проход следом даст верные).
+   */
   private publishLight(uri: string): void {
+    if (this.options.decls && this.options.decls.length > 0) return;
     const res = this.cachedLight(uri);
     if (res) this.publishDiagnosticsFrom(res);
   }
@@ -446,27 +462,35 @@ export class TypedBslServer {
     // Незаконченная строка (`Числа.` — неполное выражение) ломает разбор
     // (и весь модуль теряет последующие объявления). Дополняем каждую строку,
     // которая не разбирается сама, до парсинга.
-    const completed = completeForCompletion(doc.text, p.position.line, p.position.character);
+    const typed = completeForCompletion(doc.text, p.position.line, p.position.character);
 
     // Подсказки не должны ждать полной проверки с декларациями (секунды):
     // лёгкий проход (парсинг + чекер без деклараций), типы деклараций —
     // точечно у приёмника.
 
-    const res = this.cachedLight(p.textDocument.uri, completed);
+    const res = this.cachedLight(p.textDocument.uri, typed);
 
     if (!res) return { isIncomplete: false, items: [] };
-    const offset = positionToOffset(completed, p.position);
+    // Позиции строк совпадают с исходным текстом (completeForCompletion только
+    // дописывает конец строк), поэтому искать приёмник и префикс надёжнее по
+    // исходнику: дописанные ` Неопределено;` не должны попадать в лексему
+    // (`Неопредел|ено` вместо пустого префикса — молчаливые нули подсказок).
+    const offset = positionToOffset(doc.text, p.position);
 
-    const member = memberPrefixAt(completed, offset);
+    const member = memberPrefixAt(doc.text, offset);
     if (!member) {
       // `Чис|` — набирается имя переменной/функции: подсказываем локальные
       // переменные и функции модуля, а также типы (если набирается имя типа).
-      const word = wordPrefixAt(completed, offset);
+      const word = wordPrefixAt(doc.text, offset);
       const names = moduleNames(res.file, offset);
-      // Без точки — функции платформы, коллекции метаданных, типы и имена модуля.
+      // Без точки — функции платформы, коллекции метаданных, типы, имена модуля.
+      // При пустом префиксе имя модуля дополняем только к «своей» точке
+      // (без неё список имён может быть длинным).
+      // При пустом префиксе — только процедуры/функции модуля (kind 2/3).
+      const local = word.length > 0 ? filterByPrefix(names, word) : names.filter((n) => n.kind === 2 || n.kind === 3);
       return {
         isIncomplete: false,
-        items: [...filterByPrefix(globalNames(word), word), ...filterByPrefix(names, word)],
+        items: [...filterByPrefix(globalNames(word), word), ...local],
       };
     }
     // Тип приёмника — из текста (дёшево, без проверки всего модуля):
@@ -475,35 +499,61 @@ export class TypedBslServer {
     // 3) путь менеджера прямо у курсора (`Справочники.Склады.`);
     // 4) наблюдения чекера, если уже готовы (кэш версии); иначе — в фоне.
     let receiverType: T.Type | undefined;
+    // Набираемый член уже не найден в объявлении — подсказки дадим по целому
+    // типу, даже если имя не пустое (`Склад.ЭтоТочн…` — опечатка).
+    let completeKnown = false;
     receiverType = this.memberTypeFromText(res.file, doc.text, offset, member.object);
     if (!receiverType) {
-      const refKey = managerRefKeyOf(member.object, completed, offset);
+      const refKey = managerRefKeyOf(member.object, typed, offset);
       if (refKey) receiverType = this.metaTypeByPlatformKey(refKey) ?? undefined;
     }
     if (!receiverType || receiverType.kind === "Any" || receiverType.kind === "Unknown") {
-      const byPath = managerPathItems(completed, p.position.line, p.position.character, this.options.decls ?? []);
+      const byPath = managerPathItems(typed, p.position.line, p.position.character, this.options.decls ?? []);
       if (byPath) return { isIncomplete: false, items: filterByPrefix(byPath, member.prefix) };
     }
     if (!receiverType || receiverType.kind === "Any" || receiverType.kind === "Unknown") {
-      const observed = this.cachedObservation(doc.uri, completed, offset, member.object);
-      if (observed && observed.kind !== "Any" && observed.kind !== "Unknown") receiverType = observed;
+      const observed = this.cachedObservation(doc.uri, typed, offset, member.object);
+      if (observed && observed.kind !== "Any" && observed.kind !== "Unknown") {
+        completeKnown = true;
+        receiverType = observed;
+      }
     }
     if (!receiverType || receiverType.kind === "Any" || receiverType.kind === "Unknown") {
       // Лёгкий проход по самому тексту: `Строка` в `Для Каждого … Из` и
       // прочие локальные переменные, которые дёшево выводит чекер.
       const lightObs = this.lightObservations(res);
       for (const o of lightObs) {
-        if (identifierAt(completed, o.span.start.offset) !== member.object) continue;
+        if (identifierAt(typed, o.span.start.offset) !== member.object) continue;
         if (o.type.kind === "Any" || o.type.kind === "Unknown") continue;
-        if (!receiverType || receiverType.kind === "Any" || receiverType.kind === "Unknown") receiverType = o.type;
+        completeKnown = true;
+        receiverType = o.type;
       }
     }
     if (!receiverType || receiverType.kind === "Any") {
       // Готовых наблюдений нет — считаем в фоне: следующее нажатие ответит
       // мгновенно, а это не ждёт.
-      this.warmObservations(doc.uri, doc.version, completed);
+      this.warmObservations(doc.uri, doc.version, typed);
     }
-    if (!receiverType) return { isIncomplete: false, items: [] };
+    // Имя приёмника не найдено в снапшоте деклараций (например, `ЭтоТочноОпчатка`
+    // в `Склад.`: его нет) — не молчим: если тип приёмника известен хоть как
+    // объёкт 1С (`СправочникСсылка.X` и т.п.), отдаём полный состав члена —
+    // подчёркивание опечатки делает диагностика, подсказки должны работать.
+    if (!receiverType && this.options.decls && this.options.decls.length > 0) {
+      for (const o of this.cachedObservationAll(doc.uri, typed)) {
+        if (identifierAt(typed, o.span.start.offset) !== member.object) continue;
+        if (o.type.kind === "Any" || o.type.kind === "Unknown") continue;
+        completeKnown = true;
+        receiverType = o.type;
+        break;
+      }
+    }
+    if (!receiverType) {
+      // Тип не выявлен: показываем, что известно о приёмнике в декларациях,
+      // чтобы список не был пустым (`НайтиПоНаименованию`, реквизиты и т.п.).
+      const byName = this.anyMetaMembers(member.object, member.prefix);
+      if (byName.length > 0) return { isIncomplete: false, items: byName };
+      return { isIncomplete: false, items: [] };
+    }
     // Ссылка на объект (`СправочникСсылка.X`): дисплейное имя уже есть, но
     // состав реквизитов — в декларациях; для подсказок пустой не годится.
     if (receiverType.kind === "Struct" && receiverType.meta && receiverType.fields.size === 0) {
@@ -515,7 +565,15 @@ export class TypedBslServer {
       }
     }
     if (!receiverType) return { isIncomplete: false, items: [] };
-    return { isIncomplete: false, items: filterByPrefix(membersOf(receiverType ?? T.ANY), member.prefix) };
+    const members = membersOf(receiverType);
+    const matched = filterByPrefix(members, member.prefix);
+    // Набот члена не совпал с объявлением (опечатка): полный список лучше
+    // пустого — VS Code больше не скрывает подсказки, а ошику подчёркивает
+    // диагностика.
+    if (matched.length > 0 || completeKnown || member.prefix === "") {
+      return { isIncomplete: false, items: matched };
+    }
+    return { isIncomplete: false, items: members };
   }
 
   /**
@@ -836,6 +894,80 @@ export class TypedBslServer {
   }
 
   /** Все наблюдения из кеша (плюс — ничего: без перепроверки модуля). */
+  /**
+   * Члены всех типов метаданных из деклараций, где есть имя `prefix`
+   * (без учёта регистра). Нужен как последний шанс подсказок, когда тип
+   * приёмника не выявлен: лучше платформенный состав объекта, чем пусто.
+   */
+  /**
+   * Члены типов 1С, где есть имя `prefix` (без учёта регистра). Последний
+   * шанс подсказок, когда тип приёмника не выявлен: лучше платформенный
+   * состав объекта, чем пустой список.
+   */
+  private anyMetaMembers(receiver: string, prefix: string): CompletionItem[] {
+    if (prefix.length < 2) return [];
+    const want = prefix.toLowerCase();
+    const key = `${receiver.toLowerCase()}|${want}`;
+    const cached = this.anyMembersCache.get(key);
+    if (cached) return cached;
+    const texts = this.options.decls ?? [];
+    const out: CompletionItem[] = [];
+    const seen = new Set<string>();
+    const add = (members: Map<string, T.Type>): void => {
+      for (const [name, type] of members) {
+        if (!name.toLowerCase().startsWith(want) || seen.has(name.toLowerCase())) continue;
+        seen.add(name.toLowerCase());
+        out.push({ label: name, kind: type.kind === "Function" ? 2 : 5, detail: T.typeToString(type) });
+      }
+    };
+    // Сначала — только приёмники, чей тип подходит по написанию, затем все.
+    const typed = this.typingCandidates(receiver);
+    for (const k of typed) {
+      const ref = referenceMembers(k, texts);
+      if (ref) add(ref);
+    }
+    if (out.length === 0) {
+      for (const k of this.declaredPlatformKeys()) {
+        const ref = referenceMembers(k, texts) ?? managerMembers(k, texts);
+        if (ref) add(ref);
+      }
+    }
+    this.anyMembersCache.set(key, out);
+    return out;
+  }
+
+  /** Платформенные ключи из `#1c <путь> = <псевдоним>` (в нижнем регистре). */
+  private declaredPlatformKeys(): string[] {
+    const cached = this.platformKeysCache;
+    if (cached) return cached;
+    const keys: string[] = [];
+    const seen = new Set<string>();
+    for (const text of this.options.decls ?? []) {
+      for (const m of text.matchAll(/^#1c\s+(\S+)/gmu)) {
+        const k = m[1]!.toLowerCase();
+        if (seen.has(k)) continue;
+        seen.add(k);
+        keys.push(k);
+      }
+    }
+    this.platformKeysCache = keys;
+    return keys;
+  }
+
+  /** Ключи типов, вероятных для приёмника по написанию (`Скл` → `склады`). */
+  private typingCandidates(receiver: string): string[] {
+    const r = receiver.toLowerCase();
+    const out: string[] = [];
+    for (const k of this.declaredPlatformKeys()) {
+      const obj = k.split(".").pop() ?? "";
+      if (obj.length === 0) continue;
+      // `Склад` и `Склады` — общий корень; `Скл` — только начало.
+      if (obj.startsWith(r) || r.startsWith(obj) || k.endsWith("." + r)) out.push(k);
+      else if (obj.length > 4 && (obj.startsWith(r.slice(0, 3)) || r.startsWith(obj.slice(0, 4)))) out.push(k);
+    }
+    return out;
+  }
+
   private cachedObservationAll(uri: string, text: string): { span: Span; type: T.Type }[] {
     const entry = this.observationsCache.get(uri);
     if (!entry) return [];

@@ -9,7 +9,8 @@ const vscode = require("vscode");
 const cp = require("node:child_process");
 const fs = require("node:fs");
 const path = require("node:path");
-const { activateLsp } = require("./lsp-client.js");
+const { activateLsp, currentClient, log } = require("./lsp-client.js");
+const { activateCompletion } = require("./completion-provider.js");
 
 function expandHome(p) {
   return p && p.startsWith("~") ? path.join(require("node:os").homedir(), p.slice(1)) : p;
@@ -100,6 +101,8 @@ function runBuild(target, check) {
 async function activate(context) {
   // Один LSP-клиент на всё: диагностика, completion, hover, определение.
   const lsp = await activateLsp(context);
+  // Автодополнение — через тот же клиент (см. completion-provider.js).
+  activateCompletion(context, currentClient, log);
   // Команда «проверить дополнение»: печатает в Output, что отдал LSP
   // для позиции курсора — иначе VS Code молча показывает «нет предложений».
   context.subscriptions.push(

@@ -109,7 +109,8 @@
     }
   },
   "scripts": {
-    "package": "vsce package"
+    "package": "vsce package",
+    "dev": "../scripts/dev-sync.sh"
   },
   "configurationDefaults": {
     "files.associations": {

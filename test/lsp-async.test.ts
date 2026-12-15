@@ -30,9 +30,17 @@ const DECLS = `
 `;
 
 /** Открыть документ; `wait` — дождаться отложенной полной проверки. */
-async function open(text: string, wait = false): Promise<{ code: string; message: string }[]> {
+async function open(
+  text: string,
+  wait = false,
+  options: { decls?: string[] } = {},
+): Promise<{ code: string; message: string }[]> {
   const conn = new FakeConnection();
-  const server = new TypedBslServer(conn, { strict: false, compat: true, decls: [DECLS] });
+  const server = new TypedBslServer(conn, {
+    strict: false,
+    compat: true,
+    decls: options.decls ?? [DECLS],
+  });
   server.listen();
   const dir = mkdtempSync(join(tmpdir(), "tsl-diag-"));
   const file = join(dir, "ObjectModule.tsl");
@@ -55,10 +63,16 @@ async function open(text: string, wait = false): Promise<{ code: string; message
 }
 
 test("лёгкая диагностика не заглушает отсутствие деклараций мусором", async () => {
-  const diags = await open(`Процедура П()
+  // С декларациями лёгкий проход не публикуется (он не видит типов
+  // конфигурации и давал бы ложные W3080/W3090): проверяем без деклараций.
+  const diags = await open(
+    `Процедура П()
 	Х: Число = "строка" + 1;
 КонецПроцедуры
-`);
+`,
+    false,
+    { decls: [] },
+  );
   assert.ok(diags.length > 0, JSON.stringify(diags));
   assert.ok(diags.every((d) => d.code.startsWith("E3") || d.code === "E2001"), JSON.stringify(diags));
 });

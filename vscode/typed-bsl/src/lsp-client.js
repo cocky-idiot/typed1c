@@ -68,6 +68,11 @@ function serverOptions(TransportKind) {
   // `ELECTRON_RUN_AS_NODE=1` запускает эталонный Node внутри Code OSS.
   const server = {
     module: serverModule,
+    // `--decls`/`--compat` передаются ОДИН раз — через `args`. Без этой строки
+    // LanguageClient запускал сервер без деклараций, и при каждом перезапуске
+    // (после правки/сигнала) клиент отдавал только `--stdio`, а декларации
+    // терялись: сервер видел обычный 1С-код и сыпал W3080/W3090.
+    args,
     transport: TransportKind.stdio,
     options: {
       execArgv: inspectPort ? [`--inspect=${inspectPort}`] : [],
@@ -107,9 +112,12 @@ async function activateLsp(context) {
     {
       documentSelector: [{ scheme: "file", language: "tsl" }],
       outputChannel: channel ?? vscode.window.createOutputChannel("Typed BSL"),
+      // Сервер перезапускается командой; при закрытии процесса клиент
+      // переподнимет его сам — лишних параллельных процессов не плодим.
     },
   );
   context.subscriptions.push(client);
+  client.onDidChangeState((e) => log(`LSP состояние: ${JSON.stringify(e)}`));
   await client.start();
   log("LSP запущен");
   return client;
@@ -120,4 +128,9 @@ function deactivateLsp() {
   client = null;
 }
 
-module.exports = { activateLsp, deactivateLsp, log };
+/** Текущий клиент (для провайдера подсказок). */
+function currentClient() {
+  return client;
+}
+
+module.exports = { activateLsp, deactivateLsp, log, currentClient };

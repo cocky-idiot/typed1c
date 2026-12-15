@@ -18,7 +18,8 @@
     "test": "npm run build && node --test dist/test/",
     "dev": "tsc -p tsconfig.json --watch",
     "playground": "npm run build && node scripts/build-playground.mjs && node scripts/serve-playground.mjs",
-    "playground:build": "npm run build && node scripts/build-playground.mjs"
+    "playground:build": "npm run build && node scripts/build-playground.mjs",
+    "dev:sync": "bash scripts/dev-sync.sh"
   },
   "engines": {
     "node": ">=20"
