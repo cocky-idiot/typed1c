@@ -2,3 +2,7 @@ node_modules/
 dist/
 *.bsl.map.json
 examples/*.bsl
+drafts/
+
+# расширение: зависимости тянутся npm install в каталоге плагина
+vscode/typed-bsl/node_modules/

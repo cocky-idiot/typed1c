@@ -10,7 +10,6 @@ const cp = require("node:child_process");
 const fs = require("node:fs");
 const path = require("node:path");
 const { activateLsp } = require("./lsp-client.js");
-const { activateCompletion } = require("./completion-provider.js");
 
 function expandHome(p) {
   return p && p.startsWith("~") ? path.join(require("node:os").homedir(), p.slice(1)) : p;
@@ -98,13 +97,9 @@ function runBuild(target, check) {
   }
 }
 
-function activate(context) {
-  const lsp = activateLsp(context);
-  // Точка входа для отладки: подтверждение активации в канал «Typed BSL».
-  lsp.log(`activate: ${new Date().toISOString()}`);
-  // Автодополнение — штатным API VS Code (LSP-клиент собственный, VS Code
-  // не показывает его предложения; провайдер он вызывает сам).
-  activateCompletion(context, lsp.log);
+async function activate(context) {
+  // Один LSP-клиент на всё: диагностика, completion, hover, определение.
+  const lsp = await activateLsp(context);
   // Команда «проверить дополнение»: печатает в Output, что отдал LSP
   // для позиции курсора — иначе VS Code молча показывает «нет предложений».
   context.subscriptions.push(
@@ -130,12 +125,21 @@ function activate(context) {
       await vscode.window.showTextDocument(doc, { preview: true });
     }),
     vscode.commands.registerCommand("typedbsl.debugCompletion", async () => {
+      if (!lsp) {
+        vscode.window.showWarningMessage("Typed BSL: LSP не запущен");
+        return;
+      }
       const editor = vscode.window.activeTextEditor;
       if (!editor || editor.document.languageId !== "tsl") return;
       const doc = editor.document;
       const pos = editor.selection.active;
-      const res = await lsp.completion(doc.uri.toString(), doc.getText(), pos.line, pos.character);
-      const items = (res?.items ?? []).map((i) => `${i.label} ${i.detail ?? ""}`);
+      // Через тот же LanguageClient: клиент сам синхронизирует документ.
+      const res = await lsp.sendRequest("textDocument/completion", {
+        textDocument: { uri: doc.uri.toString() },
+        position: { line: pos.line, character: pos.character },
+      });
+      const list = Array.isArray(res) ? res : res?.items ?? [];
+      const items = list.map((i) => `${i.label} ${i.detail ?? ""}`);
       vscode.window.showInformationMessage(
         `Typed BSL completion: ${items.length} — ${items.slice(0, 8).join("; ") || "(пусто)"}`,
       );
@@ -152,6 +156,12 @@ function activate(context) {
       const target = editor && editor.document.fileName.endsWith(".tsl") ? editor.document.fileName : projectRoot(editor?.document.fileName ?? "");
       runBuild(target, true);
     }),
+    vscode.commands.registerCommand("typedbsl.restartServer", async () => {
+      if (!lsp) return;
+      await lsp.stop();
+      await lsp.start();
+      vscode.window.setStatusBarMessage("Typed BSL: LSP перезапущен", 4000);
+    }),
     vscode.commands.registerCommand("typedbsl.adopt", () => {
       const editor = vscode.window.activeTextEditor;
       if (!editor || !editor.document.fileName.endsWith(".bsl")) {
@@ -164,12 +174,6 @@ function activate(context) {
       const res = cp.spawnSync(process.execPath, [cli, "adopt", editor.document.fileName], { encoding: "utf8", cwd: root });
       if (res.status !== 0) vscode.window.showWarningMessage(`Typed BSL: ${(res.stderr || "").trim()}`);
       else vscode.window.showInformationMessage("Typed BSL: модуль захвачен в .tsl");
-    }),
-    // Изменения документа — лог: видно, доходит ли клиент до VS Code.
-    vscode.workspace.onDidChangeTextDocument((e) => {
-      if (e.document.languageId === "tsl") {
-        lsp.log(`VS Code → изменение «${e.document.fileName.split("/").pop()}»`);
-      }
     }),
     // При сохранении `.tsl` — «.bsl — тень» в проекте EDT.
     vscode.workspace.onDidSaveTextDocument((doc) => {
