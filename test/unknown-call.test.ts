@@ -64,3 +64,41 @@ test("конструктор типа, коллекция метаданных �
 КонецПроцедуры`);
   assert.ok(!diags.some((d) => d.code === "W3100"), JSON.stringify(diags.map((d) => d.code + " " + d.message)));
 });
+
+test("неизвестное имя переменной в лямбде — W3101 на acc и cur (compat)", () => {
+  const diags = run(`Процедура П(Числа: Массив<Число>)
+	СуммаКвадратовЛямбдой = (Числа: Массив<Число>) => Числа.Свернуть((Аккумулятор, ТекущийЭлемент) => acc + cur, 0);
+КонецПроцедуры`);
+  const unknown = diags.filter((d) => d.code === "W3101").map((d) => /"([^"]+)"/.exec(d.message)?.[1]);
+  assert.deepEqual(unknown.sort(), ["acc", "cur"]);
+});
+
+test("неизвестное имя переменной — ошибка E3013 (strict)", () => {
+  const diags = run(
+    `Процедура П()
+	Х = ОпятьОпечатка;
+КонецПроцедуры`,
+    true,
+  );
+  assert.ok(
+    diags.some((d) => d.code === "E3013" && d.severity === "error" && /ОпятьОпечатка/.test(d.message)),
+    JSON.stringify(diags.map((d) => d.code)),
+  );
+});
+
+test("известные имена без W3101: глобальные, параметры, локальные", () => {
+  const diags = run(`Процедура П(Числа: Массив<Число>)
+	Х = Числа.Размер();
+	У = СтрДлина("x") + Х;
+	Сообщить(У);
+КонецПроцедуры`);
+  assert.ok(!diags.some((d) => d.code === "W3101"), JSON.stringify(diags.map((d) => d.code + " " + d.message)));
+});
+
+test("вызов неизвестной функции не дублируется W3101 — только W3100", () => {
+  const diags = run(`Процедура П()
+	Х = ПроверитьСклад("x");
+КонецПроцедуры`);
+  assert.ok(diags.some((d) => d.code === "W3100"), JSON.stringify(diags.map((d) => d.code)));
+  assert.ok(!diags.some((d) => d.code === "W3101"), JSON.stringify(diags.map((d) => d.code)));
+});
