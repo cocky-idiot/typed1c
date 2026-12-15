@@ -844,7 +844,9 @@ class Parser {
   }
 
   private parsePrimaryType(): A.TypeExpr {
-    if (this.isStructKeyword()) {
+    // `Структура<{…}>` и сокращённая форма `{…}` в позиции типа (после `:`,
+    // `=>`, `=`, в `<…>`). В позиции значения `{…}` — это литерал структуры.
+    if (this.isStructKeyword() || this.isPunct("{")) {
       return this.parseStructType();
     }
     // Функциональный тип: `(А: Тип, Б: Тип) => Тип`.
@@ -960,8 +962,12 @@ class Parser {
 
   private parseStructType(): A.StructType {
     const start = this.startOf(this.cur());
-    this.pos++; // `Структура`
-    this.expectOperator("<");
+    let wrapped = false;
+    if (this.isStructKeyword()) {
+      this.pos++; // `Структура`
+      this.expectOperator("<");
+      wrapped = true;
+    }
     this.expectPunct("{");
     const fields: A.StructFieldType[] = [];
     // EOF (недописанный файл, обрезка при проверке) — не поле структуры.
@@ -973,7 +979,7 @@ class Parser {
       }
     }
     this.expectPunct("}");
-    this.expectOperator(">");
+    if (wrapped) this.expectOperator(">");
     return {
       kind: "StructType",
       fields,
@@ -1919,6 +1925,15 @@ class Parser {
       return this.parseTernary();
     }
 
+    // Литерал структуры: `{ Ключ: значение, … }`.
+    if (this.isPunct("{")) {
+      return this.parseStructLiteral();
+    }
+    // Литерал массива: `[ v1, v2, … ]`.
+    if (this.isPunct("[")) {
+      return this.parseArrayLiteral();
+    }
+
     if (this.isPunct("(")) {
       this.pos++;
       const inner = this.parseExpr();
@@ -1947,6 +1962,67 @@ class Parser {
     }
 
     this.fail(t, "Ожидалось выражение");
+  }
+
+  /**
+   * Литерал структуры: `{ Ключ: значение, Ключ2: значение }`.
+   * Ключ — идентификатор (по правилам 1С для ключей структуры) или строка
+   * (`"Ключ": …`); значения — любые выражения, в т.ч. вложенные `{…}`/`[…]`.
+   * Семантику (типы, проверка ключей) делает чекер; эмиттер разворачивает в
+   * `Новый Структура` + `.Вставить`.
+   */
+  private parseStructLiteral(): A.StructLiteralExpr {
+    const open = this.expectPunct("{");
+    const fields: A.StructLiteralField[] = [];
+    if (!this.isPunct("}") && !this.atEof()) {
+      fields.push(this.parseStructEntry());
+      while (this.eatPunct(",")) {
+        if (this.isPunct("}")) break; // trailing comma
+        fields.push(this.parseStructEntry());
+      }
+    }
+    const close = this.expectPunct("}");
+    return { kind: "StructLiteralExpr", fields, span: join(open.span, close.span) };
+  }
+
+  private parseStructEntry(): A.StructLiteralField {
+    this.skipComments();
+    const keyTok = this.cur();
+    let name: string;
+    let quoted = false;
+    if (keyTok.type === "string") {
+      name = keyTok.value as string;
+      quoted = true;
+      this.pos++;
+    } else if (keyTok.type === "ident" || keyTok.type === "keyword") {
+      name = keyTok.lexeme;
+      this.pos++;
+    } else {
+      this.fail(keyTok, "Ожидался ключ структуры");
+    }
+    this.expectPunct(":");
+    const value = this.parseExpr();
+    return {
+      name,
+      quoted,
+      value,
+      span: join(keyTok.span, value.span),
+    };
+  }
+
+  /** Литерал массива: `[ 1, 2, 3 ]` (пустой `[]` допустим). */
+  private parseArrayLiteral(): A.ArrayLiteralExpr {
+    const open = this.expectPunct("[");
+    const elements: A.Expr[] = [];
+    if (!this.isPunct("]") && !this.atEof()) {
+      elements.push(this.parseExpr());
+      while (this.eatPunct(",")) {
+        if (this.isPunct("]")) break; // trailing comma
+        elements.push(this.parseExpr());
+      }
+    }
+    const close = this.expectPunct("]");
+    return { kind: "ArrayLiteralExpr", elements, span: join(open.span, close.span) };
   }
 
   private parseTernary(): A.TernaryExpression {

@@ -373,7 +373,9 @@ export type Expr =
   | BinaryExpression
   | TernaryExpression
   | NullishExpression
-  | ArrowFunctionExpression;
+  | ArrowFunctionExpression
+  | StructLiteralExpr
+  | ArrayLiteralExpr;
 
 export interface NumberLiteral {
   kind: "NumberLiteral";
@@ -410,6 +412,29 @@ export interface UndefinedLiteral {
 
 export interface NullLiteral {
   kind: "NullLiteral";
+  span: Span;
+}
+
+/** Литерал структуры: `{ Ключ: значение, … }` (сахар → `Новый Структура` + `.Вставить`). */
+export interface StructLiteralExpr {
+  kind: "StructLiteralExpr";
+  fields: StructLiteralField[];
+  span: Span;
+}
+
+export interface StructLiteralField {
+  /** Ключ как написан: идентификатор или строка (без кавычек). */
+  name: string;
+  /** Ключ в исходнике был строковым литералом (`"Ключ": …`). */
+  quoted: boolean;
+  value: Expr;
+  span: Span;
+}
+
+/** Литерал массива: `[ v1, v2, … ]` (сахар → `Новый Массив` + `.Добавить`). */
+export interface ArrayLiteralExpr {
+  kind: "ArrayLiteralExpr";
+  elements: Expr[];
   span: Span;
 }
 

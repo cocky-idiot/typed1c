@@ -4,6 +4,7 @@ import type * as A from "../ast/nodes.js";
 import type { Span } from "../ast/span.js";
 import type { ColumnType, ResultColumn } from "../tooling/query.js";
 import { DiagnosticBag } from "../diagnostics.js";
+import { KEYWORDS } from "../lexer/token.js";
 import * as T from "../types/types.js";
 import { GLOBALS, methodsFor, resolveTypeName, collectionName, isPropertySig, type MethodSig } from "./platform.js";
 import { newObjectType, isOpenObject } from "./platform-objects.js";
@@ -905,6 +906,17 @@ export class Checker {
           params: e.params.map((p) => (p.type ? this.resolveType(p.type) : T.ANY)),
           returnType: e.returnType ? this.resolveType(e.returnType) : this.inferExprType(e.body),
         };
+      }
+      case "StructLiteralExpr": {
+        const fields = new Map<string, T.StructField>();
+        for (const f of e.fields) {
+          const key = f.name.toLowerCase();
+          fields.set(key, { name: f.name, key, type: this.inferExprType(f.value), optional: false });
+        }
+        return { kind: "Struct", fields };
+      }
+      case "ArrayLiteralExpr": {
+        return arrayLiteralType(e.elements.map((el) => this.inferExprType(el)));
       }
     }
   }
@@ -2234,8 +2246,11 @@ export class Checker {
             }
             // `Структура.Вставить("Поле", Значение)` — поля известны в рантайме,
             // состав меняется: не проверяем арность/типы по минимальной модели.
-            if (recvT.kind === "Struct" && (prop === "вставить" || prop === "удалить")) {
+            // (Проверяем только ключ — он по правилам 1С должен быть
+            // допустимым идентификатором.)
+            if (this.isStructReceiver(recvT) && (prop === "вставить" || prop === "удалить")) {
               this.noteStructInsert(e.callee.object, e.args);
+              this.checkCallArgsSig(meth, argTypes, e.span);
               return recvT;
             }
             // У `Структуры` вообще есть `Вставить`/`Удалить` (методы платформы,
@@ -2486,6 +2501,25 @@ export class Checker {
           this.popScope();
         }
       }
+      case "StructLiteralExpr": {
+        const fields = new Map<string, T.StructField>();
+        const seen = new Set<string>();
+        for (const f of e.fields) {
+          const key = f.name.toLowerCase();
+          this.checkStructKey(f.name, f.quoted, f.span);
+          if (seen.has(key)) {
+            this.diagnostics.warning(f.span, `Повторный ключ структуры "${f.name}"`, "W3043");
+          }
+          seen.add(key);
+          const vt = this.checkExpr(f.value);
+          fields.set(key, { name: f.name, key, type: vt, optional: false });
+        }
+        return { kind: "Struct", fields };
+      }
+      case "ArrayLiteralExpr": {
+        const elemTypes = e.elements.map((el) => this.checkExpr(el));
+        return arrayLiteralType(elemTypes);
+      }
       case "NullishExpression": {
         // `A ?? B` ≡ `?(A = Неопределено, B, A)`: в «ветке B» A сужено до
         // non-undefined, в «ветке A» — как есть.
@@ -2572,12 +2606,17 @@ export class Checker {
       .filter((n) => n.length > 0);
     if (list.length === 0) return null;
     const fields = new Map<string, T.StructField>();
+    const seen = new Set<string>();
     for (const n of list) {
+      this.checkStructKey(n, true, e.span);
+      const k = n.toLowerCase();
+      if (seen.has(k)) this.diagnostics.warning(e.span, `Повторный ключ структуры "${n}"`, "W3043");
+      seen.add(k);
       // Тип значения: по позиции (если переданы) — иначе `Любой`.
       const idx = list.indexOf(n) + 1;
       const value = e.args[idx];
       const type = value ? this.inferExprType(value) : T.ANY;
-      fields.set(n.toLowerCase(), { name: n, key: n.toLowerCase(), type, optional: false });
+      fields.set(k, { name: n, key: k, type, optional: false });
     }
     return { kind: "Struct", fields };
   }
@@ -2589,13 +2628,44 @@ export class Checker {
    * `ВернутьТипизированнуюСтруктуру()` (и присвоение результата) знает состав.
    * Плюс помечаем имя как «открытое» (для динамических ключей и `Удалить`).
    */
+  /**
+   * Ключ структуры должен быть допустимым идентификатором встроенного языка
+   * (синтакс-помощник: «ключ… должен удовлетворять требованиям, предъявляемым
+   * к именованию переменных встроенного языка»): буква/подчёркивание, затем
+   * буквы/цифры/подчёркивания, и не ключевое слово языка.
+   */
+  /** Приёмник — структура: `Struct`-литерал/тип или `Collection «Структура»`. */
+  private isStructReceiver(t: T.Type): boolean {
+    if (t.kind === "Struct") return true;
+    if ((t.kind === "Collection" || t.kind === "Generic") && (t.name ?? "").toLowerCase() === "структура") return true;
+    return false;
+  }
+
+  private checkStructKey(name: string, _quoted: boolean, span: Span): void {
+    if (name.length === 0 || !/^[A-Za-zА-Яа-яЁё_][A-Za-zА-Яа-яЁё0-9_]*$/.test(name)) {
+      this.diagnostics.error(
+        span,
+        `Ключ структуры "${name}" не является допустимым идентификатором 1С (буква/«_», затем буквы/цифры/«_»)`,
+        "E3041",
+      );
+      return;
+    }
+    if (KEYWORDS.has(name.toLowerCase())) {
+      this.diagnostics.error(span, `Ключ структуры "${name}" совпадает с ключевым словом языка`, "E3042");
+    }
+  }
+
   private noteStructInsert(target: A.Expr, args: A.Expr[]): void {
     if (target.kind !== "NameExpression") return;
     const name = args[0];
     if (!name || name.kind !== "StringLiteral") return;
     const key = target.name;
     if (!this.structInsertKeys.has(key)) this.structInsertKeys.set(key, new Set());
-    for (const n of name.value.split(",")) this.structInsertKeys.get(key)!.add(n.trim().toLowerCase());
+    for (const n of name.value.split(",")) {
+      const k = n.trim();
+      if (k.length > 0) this.checkStructKey(k, true, name.span);
+      this.structInsertKeys.get(key)!.add(k.toLowerCase());
+    }
     // Тип значения: второй аргумент (для `Вставить("А, Б", 1, 2)` — по позиции).
     const names = name.value
       .split(",")
@@ -3593,6 +3663,13 @@ const QUERY_PRIMITIVES: Record<string, T.Type> = {
 export function check(file: A.SourceFile, options: CheckOptions, diagnostics = new DiagnosticBag()): DiagnosticBag {
   new Checker(diagnostics, options).checkModule(file);
   return diagnostics;
+}
+
+/** Тип литерала массива `[ … ]`: `Массив<объединение типов элементов>`. */
+function arrayLiteralType(elemTypes: T.Type[]): T.Type {
+  if (elemTypes.length === 0) return { kind: "Collection", name: "Массив" };
+  const union = elemTypes.length === 1 ? elemTypes[0]! : T.union(elemTypes);
+  return { kind: "Generic", name: "Массив", args: [union] };
 }
 
 /** Число/Дата (и «Любой», который может оказаться числом). */

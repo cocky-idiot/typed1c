@@ -96,7 +96,9 @@ GenericType     = Ident , "<" , TypeArgList , ">" ;
 FuncType        = "(" , [ TypeExpr , { "," , TypeExpr } ] , ")" , "=>" , TypeExpr ;
 TypeArgList     = TypeExpr , { "," , TypeExpr } ;
 
-StructType      = "Структура" , "<" , "{" , [ StructFieldList ] , "}" , ">" ;
+(* Структурный тип: `Структура<{ … }>` либо сокращённо `{ … }` в позиции типа. *)
+StructType      = [ "Структура" , "<" ] , StructBody , [ ">" ] ;
+StructBody      = "{" , [ StructFieldList ] , "}" ;
 StructFieldList = StructField , { "," , StructField } , [ "," ] ;
 StructField     = Ident , [ "?" ] , ":" , TypeExpr ;
 
@@ -112,7 +114,11 @@ Statement       = VarDeclOrAssignStmt
                 | ForEachStmt
                 | ReturnStmt
                 | TryStmt
-                | CallStmt ;
+                | CallStmt
+                | LocalTypeAlias
+                | NestedRoutine ;
+LocalTypeAlias  = TypeAliasDecl ;   (* `Тип X = …;` внутри тела — стирается *)
+NestedRoutine   = FunctionDecl | ProcedureDecl ;  (* вложенные функции — выносятся на уровень модуля *)
 
 (* Legacy-объявление без типа (как в родном 1С) *)
 VarDeclStmt     = "Перем" , Ident , { "," , Ident } , ";" ;
@@ -169,16 +175,30 @@ UnaryExpr       = [ "+" | "-" ] , PostfixExpr ;
 PostfixExpr     = PrimaryExpr , { "." , Ident , [ "(" , [ ArgList ] , ")" ]
                                 | "[" , Expr , "]"
                                 | "(" , [ ArgList ] , ")" } ;
+(* Лямбда-выражение `(p: T) => Expr` (только аргумент Отобразить/Отфильтровать/Свернуть). *)
+LambdaExpr      = "(" , [ Param , { "," , Param } ] , ")" , [ ":" , TypeExpr ] , "=>" , Expr ;
 
 PrimaryExpr     = Literal
+                | StructLiteral
+                | ArrayLiteral
                 | NewExpr
                 | TernaryExpr
                 | "(" , Expr , ")"
                 | Ident ;
 
 TernaryExpr     = "?" , "(" , Expr , "," , Expr , "," , Expr , ")" ;
-NewExpr         = "Новый" , QualifiedIdent , [ "(" , [ ArgList ] , ")" ] ;
+NewExpr         = "Новый" , QualifiedIdent , [ TypeArgList ] , [ "(" , [ ArgList ] , ")" ] ;
 ArgList         = Expr , { "," , Expr } ;
+
+(* Литерал структуры: ключи — идентификаторы 1С (или строки), значения — любые выражения.
+   В .bsl разворачивается в `Новый Структура` + `.Вставить(...)`. *)
+StructLiteral   = "{" , [ StructEntryList ] , "}" ;
+StructEntryList = StructEntry , { "," , StructEntry } , [ "," ] ;
+StructEntry     = ( Ident | StringLit ) , ":" , Expr ;
+
+(* Литерал массива: `[1, 2, 3]` → `Новый Массив` + `.Добавить(...)`. *)
+ArrayLiteral    = "[" , [ ArrayElemList ] , "]" ;
+ArrayElemList   = Expr , { "," , Expr } , [ "," ] ;
 
 Literal         = NumberLit | StringLit | DateLit | BoolLit | "Неопределено" | "Null" ;
 Ident           = LetterOrUnderscore , { LetterOrUnderscore | Digit } ;
@@ -200,6 +220,9 @@ QualifiedIdent  = Ident , { "." , Ident } ;
 5. **`Перем`:** инструкция `Перем` всегда парсится отдельной формой `VarDeclStmt` и не конфликтует с `CallStmt` (первый токен однозначен).
 6. **`Прервать` / `Продолжить`:** парсятся отдельными инструкциями; в чекере требуется нахождение внутри `Пока` / `Для` / `Для Каждого` (иначе — ошибка компиляции).
 7. **Переменная цикла `Для … По …`:** в MVP допускается **только простой `Ident`**. Сложные lvalue (например, `Объект.Поле`) дают синтаксическую ошибку.
+8. **`{…}` в типе vs в выражении:** в грамматике типа (`TypeExpr`: после `:`, `=>`, `=`, внутри `<…>`) `{…}` — это `StructType` (`Х: {А: Число}` = `Х: Структура<{А: Число}>`); в грамматике выражения — `StructLiteral` (`Х = {А: 1}`). Парсер различает по контексту, как `(` (функциональный тип vs группировка).
+9. **`[` в выражении:** в начале `PrimaryExpr` — `ArrayLiteral` (`[1, 2]`), после выражения (`PostfixExpr`) — индексация `A[0]`.
+10. **Ключи структуры:** должны быть допустимыми идентификаторами 1С (буква/`_`, затем буквы/цифры/`_`) и не совпадать с ключевым словом языка (проверяется во всех формах: `{…}`, `Новый Структура("…")`, `.Вставить("…")`, поле `StructType`).
 
 ---
 

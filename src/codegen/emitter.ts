@@ -186,6 +186,120 @@ class Emitter {
     for (const [k, v] of savedNames) this.hoistedNames.set(k, v);
   }
 
+
+  /**
+   * Содержит ли выражение литералы структуры/массива (`{…}`/`[…]`) — для них
+   * нельзя просто `emitExpr`: в 1С нет таких литералов, их надо развернуть в
+   * операторы.
+   */
+  private containsLiteral(e: A.Expr): boolean {
+    switch (e.kind) {
+      case "StructLiteralExpr":
+      case "ArrayLiteralExpr":
+        return true;
+      case "CallExpression":
+        return this.containsLiteral(e.callee) || e.args.some((a) => this.containsLiteral(a));
+      case "PropertyAccessExpression":
+        return this.containsLiteral(e.object);
+      case "IndexAccessExpression":
+        return this.containsLiteral(e.object) || this.containsLiteral(e.index);
+      case "NewExpression":
+        return e.args.some((a) => this.containsLiteral(a));
+      case "UnaryExpression":
+        return this.containsLiteral(e.operand);
+      case "BinaryExpression":
+        return this.containsLiteral(e.left) || this.containsLiteral(e.right);
+      case "TernaryExpression":
+        return this.containsLiteral(e.condition) || this.containsLiteral(e.thenExpr) || this.containsLiteral(e.elseExpr);
+      case "NullishExpression":
+        return this.containsLiteral(e.left) || this.containsLiteral(e.right);
+      case "ArrowFunctionExpression":
+        return this.containsLiteral(e.body);
+      default:
+        return false;
+    }
+  }
+
+  /**
+   * Значение литерала в виде выражения BSL для уже созданной переменной
+   * `target`: разворачивает `{…}` → `target = Новый Структура; target.Вставить(...)`,
+   * `[…]` → `target = Новый Массив; target.Добавить(...)`. Вложенные литералы
+   * получают собственные временные переменные. Возвращает `target`.
+   */
+  private emitLiteralToVar(lit: A.StructLiteralExpr | A.ArrayLiteralExpr, target: string, depth: number, sourceLine: number | null): void {
+    if (lit.kind === "StructLiteralExpr") {
+      this.emitLine(`${target} = Новый Структура;`, sourceLine, depth);
+      for (const f of lit.fields) {
+        const v = this.emitValueExpr(f.value, depth, null);
+        this.emitLine(`${target}.Вставить(${JSON.stringify(f.name)}, ${v});`, null, depth);
+      }
+      return;
+    }
+    this.emitLine(`${target} = Новый Массив;`, sourceLine, depth);
+    for (const el of lit.elements) {
+      const v = this.emitValueExpr(el, depth, null);
+      this.emitLine(`${target}.Добавить(${v});`, null, depth);
+    }
+  }
+
+  /**
+   * Выражение как текст BSL; если в нём есть литералы структуры/массива
+   * (в т.ч. вложенные), они разворачиваются в операторы с временными
+   * переменными ДО текущей строки. `depth`/`sourceLine` — куда вставить
+   * разворот. Возвращает текст выражения.
+   */
+  private emitValueExpr(e: A.Expr, depth: number, sourceLine: number | null): string {
+    // Сам литерал → временная переменная (для `Возврат {…}` / `Ф({…})`).
+    if (e.kind === "StructLiteralExpr" || e.kind === "ArrayLiteralExpr") {
+      const tmp = this.nextTempName();
+      this.emitLiteralToVar(e, tmp, depth, sourceLine);
+      return tmp;
+    }
+    if (!this.containsLiteral(e)) return this.emitExpr(e);
+    switch (e.kind) {
+      case "CallExpression": {
+        const callee = this.emitValueExpr(e.callee, depth, null);
+        const args = e.args.map((a) => this.emitValueExpr(a, depth, null));
+        return `${callee}(${args.join(", ")})`;
+      }
+      case "PropertyAccessExpression":
+        return `${this.emitValueExpr(e.object, depth, null)}.${e.property}`;
+      case "IndexAccessExpression":
+        return `${this.emitValueExpr(e.object, depth, null)}[${this.emitValueExpr(e.index, depth, null)}]`;
+      case "NewExpression": {
+        const name = e.typeName.join(".");
+        if (e.args.length === 0) return e.parens ? `Новый ${name}()` : `Новый ${name}`;
+        const args = e.args.map((a) => this.emitValueExpr(a, depth, null));
+        return `Новый ${name}(${args.join(", ")})`;
+      }
+      case "UnaryExpression": {
+        const op = this.emitValueExpr(e.operand, depth, null);
+        return e.operator === "Не" ? `Не ${op}` : `${e.operator}${op}`;
+      }
+      case "BinaryExpression":
+        return `${this.emitValueExpr(e.left, depth, null)} ${e.operator} ${this.emitValueExpr(e.right, depth, null)}`;
+      case "TernaryExpression":
+        return `?(${this.emitValueExpr(e.condition, depth, null)}, ${this.emitValueExpr(e.thenExpr, depth, null)}, ${this.emitValueExpr(e.elseExpr, depth, null)})`;
+      case "NullishExpression": {
+        const l = this.emitValueExpr(e.left, depth, null);
+        const r = this.emitValueExpr(e.right, depth, null);
+        return `?(${l} = Неопределено, ${r}, ${l})`;
+      }
+      case "ArrowFunctionExpression":
+        return `/* лямбда не поддерживается как значение */`;
+      default:
+        return this.emitExpr(e);
+    }
+  }
+
+  /**
+   * Присваивание/объявление, значение которого — литерал структуры/массива
+   * (`Жопы = {…};`, `Х: Тип = […]`): разворот прямо в цель, без временной.
+   */
+  private emitLiteralAssignment(target: string, lit: A.StructLiteralExpr | A.ArrayLiteralExpr, sourceLine: number, depth: number): void {
+    this.emitLiteralToVar(lit, target, depth, sourceLine);
+  }
+
   private emitStatement(stmt: A.Statement, depth: number): void {
     switch (stmt.kind) {
       case "NestedRoutine":
@@ -206,6 +320,15 @@ class Emitter {
         // Decision A: declaration without initializer is not emitted at all.
         if (stmt.init === null) return;
         if (this.emitFunctionalAssignment(stmt.name, stmt.init, stmt.span.start.line, depth)) return;
+        if (stmt.init.kind === "StructLiteralExpr" || stmt.init.kind === "ArrayLiteralExpr") {
+          this.emitLiteralAssignment(stmt.name, stmt.init, stmt.span.start.line, depth);
+          return;
+        }
+        if (this.containsLiteral(stmt.init)) {
+          const v = this.emitValueExpr(stmt.init, depth, null);
+          this.emitLine(`${stmt.name} = ${v};`, stmt.span.start.line, depth, stmt.trailingComments);
+          return;
+        }
         this.emitLine(`${stmt.name} = ${this.emitExpr(stmt.init)};`, stmt.span.start.line, depth, stmt.trailingComments);
         return;
       }
@@ -214,6 +337,23 @@ class Emitter {
           stmt.target.kind === "NameExpression" &&
           this.emitFunctionalAssignment(stmt.target.name, stmt.value, stmt.span.start.line, depth)
         ) {
+          return;
+        }
+        if (
+          stmt.target.kind === "NameExpression" &&
+          (stmt.value.kind === "StructLiteralExpr" || stmt.value.kind === "ArrayLiteralExpr")
+        ) {
+          this.emitLiteralAssignment(stmt.target.name, stmt.value, stmt.span.start.line, depth);
+          return;
+        }
+        if (this.containsLiteral(stmt.value)) {
+          const v = this.emitValueExpr(stmt.value, depth, stmt.span.start.line);
+          this.emitLine(
+            `${this.emitLValue(stmt.target)} = ${v};`,
+            stmt.span.start.line,
+            depth,
+            stmt.trailingComments,
+          );
           return;
         }
         this.emitLine(
@@ -266,6 +406,11 @@ class Emitter {
           this.emitLine(`Возврат ${tmp};`, null, depth);
           return;
         }
+        if (stmt.value && this.containsLiteral(stmt.value)) {
+          const v = this.emitValueExpr(stmt.value, depth, stmt.span.start.line);
+          this.emitLine(`Возврат ${v};`, stmt.span.start.line, depth);
+          return;
+        }
         this.emitLine(
           stmt.value ? `Возврат ${this.emitExpr(stmt.value)};` : "Возврат;",
           stmt.span.start.line,
@@ -281,6 +426,11 @@ class Emitter {
         this.emitLine("КонецПопытки;", null, depth);
         return;
       case "CallStatement":
+        if (this.containsLiteral(stmt.call)) {
+          const v = this.emitValueExpr(stmt.call, depth, stmt.span.start.line);
+          this.emitLine(`${v};`, stmt.span.start.line, depth);
+          return;
+        }
         this.emitLine(`${this.emitExpr(stmt.call)};`, stmt.span.start.line, depth);
         return;
     }
@@ -522,6 +672,11 @@ class Emitter {
         // безопасно: в BSL `A` вычисляется повторно, как и в тернарнике.
         return `?(${this.emitExpr(e.left)} = Неопределено, ${this.emitExpr(e.right)}, ${this.emitExpr(e.left)})`;
       }
+      case "StructLiteralExpr":
+      case "ArrayLiteralExpr":
+        // Сюда попадать не должно: литералы разворачиваются в операторы в
+        // emitValueExpr/emitLiteralAssignment (в 1С такого литерала нет).
+        return "/* литерал структуры/массива */";
     }
   }
 }
