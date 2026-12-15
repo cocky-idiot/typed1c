@@ -615,6 +615,47 @@ export class Checker {
       }
     };
     visit(body);
+    // `Результат = Новый Структура(); Результат.Вставить("Поле", Значение)…`
+    // — в пробном прогоне (контекстный вывод возврата) `Вставить` не
+    // выполняется, поэтому поле в тип структуры не попадает. Применяем все
+    // `Имя.Вставить("Строка", значение)` в теле к объявленному типу `Имя`.
+    const applyInserts = (stmts: A.Statement[]): void => {
+      for (const s of stmts) {
+        if (
+          s.kind === "CallStatement" &&
+          s.call.kind === "CallExpression" &&
+          s.call.callee.kind === "PropertyAccessExpression" &&
+          s.call.callee.object.kind === "NameExpression" &&
+          s.call.callee.property.toLowerCase() === "вставить"
+        ) {
+          const b = this.lookup(s.call.callee.object.name);
+          if (b && b.type.kind === "Struct" && b.type.meta === undefined) {
+            const args = s.call.args;
+            const nameArg = args[0];
+            if (nameArg && nameArg.kind === "StringLiteral") {
+              const names = nameArg.value.split(",").map((x) => x.trim()).filter((x) => x.length > 0);
+              for (let i = 0; i < names.length; i++) {
+                const fk = names[i]!.toLowerCase();
+                if (b.type.fields.has(fk)) continue;
+                const valueArg = args[i + 1];
+                const vt = valueArg ? this.inferExprType(valueArg) : T.ANY;
+                b.type.fields.set(fk, { name: names[i]!, key: fk, type: vt, optional: false });
+              }
+            }
+          }
+        }
+        if (s.kind === "IfStatement") {
+          for (const br of s.branches) applyInserts(br.body);
+          if (s.elseBody) applyInserts(s.elseBody);
+        } else if (s.kind === "TryStatement") {
+          applyInserts(s.tryBody);
+          applyInserts(s.catchBody);
+        } else if (s.kind === "WhileStatement" || s.kind === "ForStatement" || s.kind === "ForEachStatement") {
+          applyInserts(s.body);
+        }
+      }
+    };
+    applyInserts(body);
   }
 
   /**
@@ -2523,9 +2564,10 @@ export class Checker {
 
   /**
    * `С.Вставить("Поле", Значение)` — ещё один способ задать состав структуры
-   * (наравне с `Новый Структура("…")`). Узлы структуры не мутируем —
-   * но последующие значения помечаем как «открытые», чтобы не ловить
-   * ложные «Структура не содержит свойства».
+   * (наравне с `Новый Структура("…")`). Если переменная имеет тип `Struct`,
+   * поле с выведенным типом добавляется прямо в его `fields` — тогда
+   * `ВернутьТипизированнуюСтруктуру()` (и присвоение результата) знает состав.
+   * Плюс помечаем имя как «открытое» (для динамических ключей и `Удалить`).
    */
   private noteStructInsert(target: A.Expr, args: A.Expr[]): void {
     if (target.kind !== "NameExpression") return;
@@ -2534,6 +2576,23 @@ export class Checker {
     const key = target.name;
     if (!this.structInsertKeys.has(key)) this.structInsertKeys.set(key, new Set());
     for (const n of name.value.split(",")) this.structInsertKeys.get(key)!.add(n.trim().toLowerCase());
+    // Тип значения: второй аргумент (для `Вставить("А, Б", 1, 2)` — по позиции).
+    const names = name.value
+      .split(",")
+      .map((n) => n.trim())
+      .filter((n) => n.length > 0);
+    const binding = this.lookup(target.name);
+    const flowType = this.flow.vars.get(key.toLowerCase())?.type;
+    const recvT = binding?.type ?? flowType;
+    if (!recvT || recvT.kind !== "Struct" || recvT.meta !== undefined) return;
+    for (let i = 0; i < names.length; i++) {
+      const fieldName = names[i]!;
+      const fk = fieldName.toLowerCase();
+      if (recvT.fields.has(fk)) continue;
+      const valueArg = args[i + 1];
+      const valueType = valueArg ? this.inferExprType(valueArg) : T.ANY;
+      recvT.fields.set(fk, { name: fieldName, key: fk, type: valueType, optional: false });
+    }
   }
 
   /** Методы `Структуры`, которых нет в минимальной модели. */
@@ -2641,14 +2700,24 @@ export class Checker {
       if (recv.members.every((m) => m.kind === "Never")) return;
     }
     if (recv.kind === "Struct") {
-      // Структура, в которую делали `.Вставить(...)`, имеет рантайм-состав:
-      // для неё неизвестное поле — предупреждение, а не ошибка. Типы
-      // конфигурации (`#1c СправочникСсылка.X`) известны статически — их
-      // опечатки ловим всегда.
       // Тип из деклараций, которого нет среди резолвящихся псевдонимов
       // (менеджер объекта ссылается на сам объект) — состав неизвестен.
       if (recv.meta !== undefined && recv.fields.size === 0) return;
-      if (recv.meta === undefined && (this.compat || this.structInsertKeys.size > 0)) {
+      // Структура с ИЗВЕСТНЫМ составом (`Новый Структура("А", …)` или
+      // `.Вставить("А", …)`) — как именованный тип: опечатка в поле — ошибка
+      // (и в compat: состав выведен из литералов, а не «рантайм»).
+      // «Открытая» структура (`Новый Структура` без полей и без `.Вставить`,
+      // или `.Вставить` с нелитеральным именем/`.Удалить`) — предупреждение.
+      const dynamicInsert = this.structInsertKeys.size > 0 && recv.fields.size === 0;
+      if (recv.meta === undefined && recv.fields.size > 0) {
+        this.diagnostics.error(
+          span,
+          `Структура не содержит поля/метода "${member}"`,
+          isCall ? "E3031" : "E3032",
+        );
+        return;
+      }
+      if (recv.meta === undefined && (this.compat || dynamicInsert)) {
         this.diagnostics.warning(span, `Структура: ${what} "${member}" задано в рантайме`, "W3081");
         return;
       }
