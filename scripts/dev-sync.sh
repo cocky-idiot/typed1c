@@ -29,6 +29,11 @@ if [ -z "$dest" ]; then
   echo "установленная копия расширения не найдена — пропускаю копирование"
 else
   cp "$root"/vscode/typed-bsl/src/*.js "$dest/src/"
+  # Удалить .js, которых нет в исходнике (например, убранный completion-provider.js).
+  for f in "$dest"/src/*.js; do
+    name=$(basename "$f")
+    [ -f "$root/vscode/typed-bsl/src/$name" ] || rm -f "$f"
+  done
   ok=$(ls "$root"/vscode/typed-bsl/src/*.js | wc -l)
   echo "extension: синхронизировано $ok файлов → $dest"
 fi
