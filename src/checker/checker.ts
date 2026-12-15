@@ -1982,6 +1982,26 @@ export class Checker {
             };
           }
         }
+        // Имя не найдено ни как переменная, ни как функция платформы/модуля,
+        // ни как тип/коллекция метаданных — опечатка или необъявленная
+        // переменная (`acc` вместо `Аккумулятор`). В `compat` — предупреждение
+        // (в 1С есть глобальные переменные вне модели: `ЭтаФорма`,
+        // `ПараметрыСеанса`, …), в `strict` — ошибка.
+        if (this.isUnknownName(e) && !this.isCalleeOfCall(e)) {
+          if (this.options.strict) {
+            this.diagnostics.error(
+              e.span,
+              `Неизвестное имя "${e.name}" — не объявлено в области видимости`,
+              "E3013",
+            );
+          } else {
+            this.diagnostics.warning(
+              e.span,
+              `Неизвестное имя "${e.name}" — возможно, опечатка или не объявленная переменная`,
+              "W3101",
+            );
+          }
+        }
         return T.ANY;
       }
       case "CallExpression": {
@@ -2636,14 +2656,23 @@ export class Checker {
    * модуля, ни среди типов/менеджеров/коллекций метаданных.
    */
   private unknownRoutineCall(callee: A.NameExpression): boolean {
-    const key = callee.name.toLowerCase();
-    if (this.lookup(callee.name) !== undefined) return false;
+    return this.isUnknownName(callee);
+  }
+
+  /**
+   * Имя не найдено нигде: нет в областях видимости (переменные/параметры),
+   * в `GLOBALS`, в процедурах/функциях модуля, в типах/менеджерах/коллекциях
+   * метаданных. Общая база для W3100/E3012 (вызов) и W3101/E3013 (значение).
+   */
+  private isUnknownName(e: A.NameExpression): boolean {
+    const key = e.name.toLowerCase();
+    if (this.lookup(e.name) !== undefined) return false;
     if (GLOBALS.has(key)) return false;
     if (this.routines.has(key)) return false;
     // Имя типа или менеджер: `Новый Структура`, `Справочники` — не вызов.
-    if (this.typeNameFallback(callee.name) !== null) return false;
-    if (this.managerTypeOfCollection(callee.name) !== null) return false;
-    if (this.isMetaCollection(callee.name)) return false;
+    if (this.typeNameFallback(e.name) !== null) return false;
+    if (this.managerTypeOfCollection(e.name) !== null) return false;
+    if (this.isMetaCollection(e.name)) return false;
     return true;
   }
 
