@@ -74,21 +74,57 @@ function platformMethodsOf(ruName: string): Map<string, MethodSig> {
   const info = PLATFORM_METHODS[ruName];
   if (!info) return out;
   for (const [ru, m] of Object.entries(info.methods)) {
-    out.set(ru.toLowerCase(), { returnType: platformTypeByName(m.ret), variadic: true });
+    out.set(ru.toLowerCase(), platformSigOf(m));
   }
   return out;
 }
 
+/** Сигнатура платформенного метода из записи PLATFORM_METHODS. */
+export function platformSigOf(m: { ret: string; params: { type: string; optional: boolean }[] }): MethodSig {
+  const returnType = platformTypeByName(m.ret);
+  if (!m.params.length) {
+    // Нет параметров: `params: []` — арность 0 (лишние аргументы — W3050).
+    return { returnType, params: [] };
+  }
+  const params = m.params.map((p) => platformTypeByName(p.type));
+  // variadic — если среди параметров есть необязательные (вызов может быть
+  // короче сигнатуры). «Произвольный» даёт `Любой` — тип не проверяется,
+  // но арность остаётся строгой.
+  return { returnType, params, variadic: m.params.some((p) => p.optional) };
+}
+
 const platformTypeCache = new Map<string, T.Type>();
+/**
+ * Тип по строке из синтакс-помощника: «Строка», «Число», «Булево», «Дата»,
+ * «Неопределено», «Тип», «Произвольный» → `Любой`; «A, B» → объединение;
+ * «Массив из X» / «Структура из X» → коллекция; иначе — объект по имени.
+ */
 function platformTypeByName(name: string): T.Type {
   const n = name.trim().replace(/\s+/g, " ");
   if (!n || n === "Произвольный" || n === "Любой") return T.ANY;
+  // Несколько типов через запятую: «Строка, Число», «Строка, ОбъектМетаданных: Форма».
+  if (n.includes(",")) {
+    const parts = n.split(",").map((x) => x.trim()).filter(Boolean);
+    const types = parts.map((p) => platformTypeByName(p));
+    return types.length === 1 ? types[0]! : T.union(types);
+  }
+  // «Массив из Строка», «Структура из Число» → Generic/Collection с элементом.
+  const из = /^(Массив|Структура|Соответствие)\s+из\s+(.+)$/i.exec(n);
+  if (из) {
+    const base = из[1]!.toLowerCase();
+    const elem = platformTypeByName(из[2]!);
+    const nameCap = base.charAt(0).toUpperCase() + base.slice(1);
+    return { kind: "Generic", name: nameCap, args: [elem] };
+  }
   if (n === "Строка") return T.STRING;
   if (n === "Число") return T.NUMBER;
   if (n === "Булево") return T.BOOLEAN;
   if (n === "Дата") return T.DATE;
   if (n === "Неопределено") return T.UNDEFINED;
   if (n === "Тип") return T.TYPE_REF;
+  if (n === "Массив") return { kind: "Collection", name: "Массив" };
+  if (n === "Структура") return { kind: "Collection", name: "Структура" };
+  if (n === "Соответствие") return { kind: "Collection", name: "Соответствие" };
   let t = platformTypeCache.get(n);
   if (!t) {
     t = { kind: "Collection", name: n };

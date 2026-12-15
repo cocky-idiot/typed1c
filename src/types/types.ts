@@ -226,6 +226,11 @@ export function isAssignable(source: Type, target: Type): boolean {
     // the checker (field/arg matching); here it is structurally compatible.
     return true;
   }
+  if (source.kind === "Struct" && target.kind === "Collection") {
+    // Обратное: параметр типа «Структура» (Collection «Структура» из
+    // синтакс-помощника) принимает любую структуру (`Struct`).
+    return target.name.toLowerCase() === "структура";
+  }
   if (source.kind === "Generic" && target.kind === "Generic") {
     return (
       source.name.toLowerCase() === target.name.toLowerCase() &&

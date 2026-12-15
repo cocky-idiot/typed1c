@@ -248,9 +248,26 @@ function typeFromName(name: string): Type {
 /**
  * Дополнить OBJECT_DEFS методами из синтакс-помощника платформы
  * (PLATFORM_METHODS, сгенерирован из shcntx_ru.hbk): добавляются только
- * методы, которых ещё нет в ручной модели; типы параметров не задаются
- * (variadic), возврат — по строке «Тип: …».
+ * методы, которых ещё нет в ручной модели; возврат — по строке «Тип: …»,
+ * параметры — из типов синтакс-помощника (если есть «Произвольный» или
+ * необязательные — `variadic`, чтобы не ругаться на допустимые вызовы).
  */
+function typeFromTypeName(name: string): Type {
+  const n = name.trim().replace(/\s+/g, " ");
+  if (!n || n === "Произвольный" || n === "Любой") return T.ANY;
+  if (n.includes(",")) {
+    const parts = n.split(",").map((x) => x.trim()).filter(Boolean);
+    const types = parts.map(typeFromTypeName);
+    return types.length === 1 ? types[0]! : T.union(types);
+  }
+  const iz = /^(Массив|Структура|Соответствие)\s+из\s+(.+)$/i.exec(n);
+  if (iz) {
+    const base = iz[1]!.toLowerCase();
+    const elem = typeFromTypeName(iz[2]!);
+    return { kind: "Generic", name: base.charAt(0).toUpperCase() + base.slice(1), args: [elem] };
+  }
+  return typeFromName(n);
+}
 for (const [ru] of Object.entries(PLATFORM_METHODS)) {
   const key = ru.toLowerCase();
   const def = OBJECT_DEFS.get(key);
@@ -258,9 +275,24 @@ for (const [ru] of Object.entries(PLATFORM_METHODS)) {
   const info = PLATFORM_METHODS[ru]!;
   for (const [mru, m] of Object.entries(info.methods)) {
     const mk = mru.toLowerCase();
-    if (def.methods.has(mk)) continue;
-    const ret = typeFromName(m.ret);
-    def.methods.set(mk, { returnType: ret, variadic: true });
+    const genRet = typeFromName(m.ret);
+    const params = m.params.map((p) => typeFromTypeName(p.type));
+    // variadic — только если есть необязательные параметры: «Произвольный»
+    // параметр имеет тип `Любой` (типы не проверяются), но арность — строгая.
+    const variadic = m.params.some((p) => p.optional);
+    const sig: MethodSig = m.params.length === 0 ? { returnType: genRet, params: [] } : { returnType: genRet, params, variadic };
+    const existing = def.methods.get(mk);
+    if (existing) {
+      // Метод уже есть в ручной модели. Возврат ручной оставляем (он может
+      // быть типизированнее: СтрокаТаблицыЗначений и т.п.), а список параметров
+      // берём из синтакс-помощника, если он там есть (ручные могли устареть).
+      if (m.params.length > 0) {
+        existing.params = params;
+        existing.variadic = variadic;
+      }
+      continue;
+    }
+    def.methods.set(mk, sig);
   }
 }
 

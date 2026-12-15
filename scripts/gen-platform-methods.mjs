@@ -118,11 +118,14 @@ function parseMethodPage(html) {
     const chunks = seg.split('<div class="V8SH_rubric">').slice(1);
     for (const c of chunks) {
       const name = /<p[^>]*>(.*?)<\/div>/.exec(c);
-      const types = /Тип:\s*([^.<]+)/.exec(stripHtml(c));
-      if (name) {
-        const nm = stripHtml(name[1]).replace(/\s*\((обязательный|необязательный)\)\s*$/, "").replace(/[<>]/g, "").trim();
-        params.push({ name: nm, type: types ? types[1].trim() : "" });
-      }
+      if (!name) continue;
+      const head = stripHtml(name[1]);
+      const optional = /необязательный/i.test(head);
+      const nm = head.replace(/\s*\((обязательный|необязательный)\)\s*$/, "").replace(/[<>]/g, "").trim();
+      // Тип: сразу после заголовка — «Тип: <a …>Строка</a>.» либо «Тип: Произвольный.»
+      const typeM = /Тип:\s*([^.<]+)/.exec(stripHtml(c));
+      const type = typeM ? typeM[1].trim() : "";
+      params.push({ name: nm, type, optional });
     }
   }
   return { syntax, ret, params };
@@ -164,11 +167,7 @@ for (const p of objectPages) {
     methods[m.ru] = {
       en: m.en,
       ret: sig.ret,
-      params: sig.params.map((x) => x.name),
-      optional: sig.params
-        .map((x, i) => (/необязательный/i.test(sig.syntax) ? i : -1))
-        .filter((i) => i >= 0),
-      ...(sig.ret ? {} : {}),
+      params: sig.params.map((x) => ({ name: x.name, type: x.type, optional: x.optional })),
     };
   }
   out[obj.ru] = {
@@ -182,10 +181,16 @@ const lines = [];
 lines.push("// СГЕНЕРИРОВАНО scripts/gen-platform-methods.mjs из shcntx_ru.hbk (синтакс-помощник 1С).");
 lines.push("// Не редактировать вручную — перегенерировать при обновлении платформы.");
 lines.push("");
+lines.push("export interface PlatformParamInfo {");
+lines.push("  name: string;");
+lines.push("  type: string;");
+lines.push("  optional: boolean;");
+lines.push("}");
+lines.push("");
 lines.push("export interface PlatformMethodInfo {");
 lines.push("  en: string;");
 lines.push("  ret: string;");
-lines.push("  params: string[];");
+lines.push("  params: PlatformParamInfo[];");
 lines.push("}");
 lines.push("");
 lines.push("export interface PlatformObjectInfo {");

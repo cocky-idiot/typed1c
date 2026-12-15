@@ -5,7 +5,7 @@ import type { Span } from "../ast/span.js";
 import type { ColumnType, ResultColumn } from "../tooling/query.js";
 import { DiagnosticBag } from "../diagnostics.js";
 import * as T from "../types/types.js";
-import { GLOBALS, methodsFor, resolveTypeName, collectionName, isPropertySig } from "./platform.js";
+import { GLOBALS, methodsFor, resolveTypeName, collectionName, isPropertySig, type MethodSig } from "./platform.js";
 import { newObjectType, isOpenObject } from "./platform-objects.js";
 import {
   cloneState,
@@ -2201,7 +2201,7 @@ export class Checker {
           if (recvT.kind === "QueryResult") {
             const sig = methodsFor({ kind: "Collection", name: recvT.name }).get(e.callee.property.toLowerCase());
             if (sig) {
-              if (sig.params) this.checkCallArgs(sig.params, argTypes, e.span);
+              this.checkCallArgsSig(sig, argTypes, e.span);
               return sig.returnType;
             }
             return T.ANY;
@@ -2244,7 +2244,7 @@ export class Checker {
               this.noteStructInsert(e.callee.object, e.args);
               return recvT;
             }
-            if (meth.params) this.checkCallArgs(meth.params, argTypes, e.span);
+            this.checkCallArgsSig(meth, argTypes, e.span);
             if (meth.specialize) {
               const specialized = meth.specialize(argTypes);
               if (specialized === null) {
@@ -3086,6 +3086,27 @@ export class Checker {
         "E3061",
       );
     }
+  }
+
+  /**
+   * Проверка вызова по сигнатуре метода (`MethodSig`): `variadic` допускает
+   * произвольное число аргументов и «лишние»/неполные типы (сигнатуры
+   * платформы, полученные из синтакс-помощника); типы переданных аргументов
+   * всё равно сверяются с соответствующими параметрами.
+   */
+  private checkCallArgsSig(sig: MethodSig, argTypes: T.Type[], span: Span): void {
+    if (sig.variadic) {
+      const params = sig.params ?? [];
+      for (let i = 0; i < Math.min(params.length, argTypes.length); i++) {
+        const src = argTypes[i]!;
+        const dst = params[i]!;
+        if (dst.kind === "Any") continue;
+        if (src.kind === "Any") continue; // не ругаемся на «Любой» в вариадических методах
+        this.ensureAssignable(src, dst, span, `аргумент ${i + 1}`);
+      }
+      return;
+    }
+    if (sig.params) this.checkCallArgs(sig.params, argTypes, span);
   }
 
   private checkCallArgs(params: T.Type[], argTypes: T.Type[], span: Span): void {
