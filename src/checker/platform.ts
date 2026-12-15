@@ -165,6 +165,7 @@ export function methodsFor(base: Type): Map<string, MethodSig> {
     // Пустая (открытая) структура: полный набор методов платформы (из
     // синтакс-помощника — `PLATFORM_METHODS`), чтобы подсказки были полными.
     for (const [name, sig] of platformMethodsOf("Структура")) m.set(name, sig);
+    m.set("ключи", { returnType: { kind: "Generic", name: "Массив", args: [T.STRING] }, params: [] });
     return m;
   }
   // `СтрокаТаблицыЗначений` без схемы — колонки известны только в рантайме.
@@ -246,6 +247,8 @@ export function methodsFor(base: Type): Map<string, MethodSig> {
     m.set("получить", { returnType: T.union([val, T.UNDEFINED]), params: [key] });
     m.set("удалить", { returnType: T.UNDEFINED, params: [key] });
     m.set("количество", { returnType: T.NUMBER });
+    // Сахар Typed BSL: `С.Ключи()` → `Массив<К>` (нет в 1С; разворот в цикл).
+    m.set("ключи", { returnType: { kind: "Generic", name: "Массив", args: [key] }, params: [] });
     return m;
   }
   if (name === "структура") {
@@ -259,6 +262,9 @@ export function methodsFor(base: Type): Map<string, MethodSig> {
     // Полный набор методов `Структуры` из платформенного синтакс-помощника
     // (Вставить, Удалить, Свойство, Очистить, Количество, …).
     for (const [mn, sig] of platformMethodsOf("Структура")) m.set(mn, sig);
+    // Сахар Typed BSL: `С.Ключи()` → `Массив<Строка>` (в 1С метода нет —
+    // компилятор разворачивает в цикл `Для Каждого … _кз.Ключ`).
+    m.set("ключи", { returnType: { kind: "Generic", name: "Массив", args: [T.STRING] }, params: [] });
     return m;
   }
   if (name === "таблицазначений") {

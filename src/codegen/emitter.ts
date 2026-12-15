@@ -193,6 +193,7 @@ class Emitter {
    * операторы.
    */
   private containsLiteral(e: A.Expr): boolean {
+    if (e.kind === "CallExpression" && this.keysMethod(e)) return true;
     switch (e.kind) {
       case "StructLiteralExpr":
       case "ArrayLiteralExpr":
@@ -249,6 +250,12 @@ class Emitter {
    * разворот. Возвращает текст выражения.
    */
   private emitValueExpr(e: A.Expr, depth: number, sourceLine: number | null): string {
+    // `С.Ключи()` в выражении → временная переменная (цикл до строки).
+    if (e.kind === "CallExpression" && this.keysMethod(e)) {
+      const tmp = this.nextTempName();
+      this.emitKeysAssignment(tmp, e, sourceLine, depth);
+      return tmp;
+    }
     // Сам литерал → временная переменная (для `Возврат {…}` / `Ф({…})`).
     if (e.kind === "StructLiteralExpr" || e.kind === "ArrayLiteralExpr") {
       const tmp = this.nextTempName();
@@ -320,6 +327,10 @@ class Emitter {
         // Decision A: declaration without initializer is not emitted at all.
         if (stmt.init === null) return;
         if (this.emitFunctionalAssignment(stmt.name, stmt.init, stmt.span.start.line, depth)) return;
+        if (stmt.init.kind === "CallExpression" && this.keysMethod(stmt.init)) {
+          this.emitKeysAssignment(stmt.name, stmt.init, stmt.span.start.line, depth);
+          return;
+        }
         if (stmt.init.kind === "StructLiteralExpr" || stmt.init.kind === "ArrayLiteralExpr") {
           this.emitLiteralAssignment(stmt.name, stmt.init, stmt.span.start.line, depth);
           return;
@@ -337,6 +348,14 @@ class Emitter {
           stmt.target.kind === "NameExpression" &&
           this.emitFunctionalAssignment(stmt.target.name, stmt.value, stmt.span.start.line, depth)
         ) {
+          return;
+        }
+        if (
+          stmt.target.kind === "NameExpression" &&
+          stmt.value.kind === "CallExpression" &&
+          this.keysMethod(stmt.value)
+        ) {
+          this.emitKeysAssignment(stmt.target.name, stmt.value, stmt.span.start.line, depth);
           return;
         }
         if (
@@ -403,6 +422,12 @@ class Emitter {
           // переменной, затем `Возврат <временная>`.
           const tmp = this.nextTempName();
           this.emitFunctionalAssignment(tmp, stmt.value, stmt.span.start.line, depth);
+          this.emitLine(`Возврат ${tmp};`, null, depth);
+          return;
+        }
+        if (stmt.value && stmt.value.kind === "CallExpression" && this.keysMethod(stmt.value)) {
+          const tmp = this.nextTempName();
+          this.emitKeysAssignment(tmp, stmt.value, stmt.span.start.line, depth);
           this.emitLine(`Возврат ${tmp};`, null, depth);
           return;
         }
@@ -498,6 +523,35 @@ class Emitter {
     }
     this.emitLine("КонецЦикла;", null, depth);
     return true;
+  }
+
+  /**
+   * `С.Ключи()` (сахар Typed BSL; в 1С метода нет): вернуть приёмник, если
+   * вызов — `Объект.Ключи()` без аргументов (для Структуры и Соответствия).
+   */
+  private keysMethod(call: A.CallExpression): { collection: A.Expr } | null {
+    if (call.callee.kind !== "PropertyAccessExpression") return null;
+    if (call.callee.property.toLowerCase() !== "ключи") return null;
+    if (call.args.length !== 0) return null;
+    return { collection: call.callee.object };
+  }
+
+  /**
+   * Разворот `цель = Объект.Ключи()` в цикл с временной переменной:
+   *   цель = Новый Массив;
+   *   Для Каждого _tmp Из Объект Цикл
+   *     цель.Добавить(_tmp.Ключ);
+   *   КонецЦикла;
+   */
+  private emitKeysAssignment(target: string, call: A.CallExpression, sourceLine: number | null, depth: number): void {
+    const km = this.keysMethod(call);
+    if (!km) return;
+    const collection = this.emitCollectionOperand(km.collection, depth);
+    const item = this.nextTempName();
+    this.emitLine(`${target} = Новый Массив;`, sourceLine, depth);
+    this.emitLine(`Для Каждого ${item} Из ${collection} Цикл`, null, depth);
+    this.emitLine(`${target}.Добавить(${item}.Ключ);`, null, depth + 1);
+    this.emitLine("КонецЦикла;", null, depth);
   }
 
   /**
