@@ -1280,6 +1280,12 @@ export class Checker {
       case "ForEachStatement": {
         const collT = this.checkExpr(stmt.collection);
         const elem = this.elementType(collT);
+        // `Для Каждого … Из <не коллекция>` (например, `Из 1`): обход невозможен.
+        if (collT.kind !== "Any" && collT.kind !== "Unknown" && !isIterableType(collT)) {
+          const msg = `Для Каждого: значение типа ${T.typeToString(collT)} не является коллекцией`;
+          if (this.compat) this.diagnostics.warning(stmt.collection.span, msg, "W3102");
+          else this.diagnostics.error(stmt.collection.span, msg, "E3014");
+        }
         this.pushScope();
         this.declare(stmt.variable, elem, true, stmt.span);
         const entry = cloneState(this.flow);
@@ -1376,7 +1382,9 @@ export class Checker {
     for (let i = 0; i < stmt.branches.length; i++) {
       const branch = stmt.branches[i]!;
       const condState = this.narrowStateFrom(running, branch.condition, false);
-      this.withFlow(condState, () => this.checkExpr(branch.condition));
+      const condT = this.withFlow(condState, () => this.checkExpr(branch.condition));
+      // Условие — Булево: `Если 1 Тогда` — ошибка/предупреждение (как в `Пока`).
+      this.ensureAssignable(condT, T.BOOLEAN, branch.condition.span, "условие");
 
       const saved = this.flow;
       const bodyState = this.narrowStateFrom(running, branch.condition, false);
@@ -1526,7 +1534,7 @@ export class Checker {
     }
     const objT = this.checkExpr(target.object);
     const idxT = this.checkExpr(target.index);
-    if (collectionName(objT) === "Массив") {
+    if (collectionName(objT) === "массив") {
       this.ensureAssignable(idxT, T.NUMBER, target.index.span, "индекс массива");
     }
     return;
@@ -2148,10 +2156,24 @@ export class Checker {
             return T.ANY;
           }
           const meth = methodsFor(recvT).get(e.callee.property.toLowerCase());
-          if (meth && isPropertySig(meth)) {
+          // Поле структуры, вызванное как метод (`С.Поле()` где `Поле` — число):
+          // `methodsFor(Struct)` отдаёт поля как сигнатуры-значения без `params`.
+          // Свойство — не функция: в 1С это ошибка времени исполнения.
+          const isStructField = recvT.kind === "Struct" && recvT.fields.has(e.callee.property.toLowerCase());
+          const isMethodLike = meth && (meth.params !== undefined || meth.specialize !== undefined || meth.variadic === true);
+          if (meth && isPropertySig(meth) && !isStructField) {
             // A property accessed with a call: no arguments expected.
             this.checkCallArgs([], argTypes, e.span);
             return meth.returnType;
+          }
+          if (isStructField && !isMethodLike) {
+            const field = this.propertyTypeFor(recvT, e.callee.property);
+            if (field !== null && field.kind !== "Any" && field.kind !== "Unknown" && field.kind !== "Function") {
+              const msg = `Свойство "${e.callee.property}" типа ${T.typeToString(field)} нельзя вызвать как метод`;
+              if (this.compat) this.diagnostics.warning(e.span, msg, "W3106");
+              else this.diagnostics.error(e.span, msg, "E3018");
+              return T.ANY;
+            }
           }
           if (meth) {
             const prop = e.callee.property.toLowerCase();
@@ -2190,6 +2212,15 @@ export class Checker {
           // предупреждение (динамика: метод может существовать в рантайме).
           this.reportUnknownMember(recvT, e.callee.property, e.span, true);
           return T.ANY;
+        }
+        // Вызов значения, которое не функция: `Ч()` где `Ч: Число`,
+        // `С.Поле()` где `Поле` — число. В 1С это ошибка времени исполнения.
+        // (calleeT === Function уже обработан выше — сюда попадают только
+        // не-функции; `Любой`/`Неизвестный` — динамика, `Неопределено` — защитно.)
+        if (e.callee.kind === "NameExpression" && calleeT.kind !== "Any" && calleeT.kind !== "Unknown") {
+          const msg = `Значение "${e.callee.name}" типа ${T.typeToString(calleeT)} нельзя вызвать как функцию`;
+          if (this.compat) this.diagnostics.warning(e.span, msg, "W3104");
+          else this.diagnostics.error(e.span, msg, "E3016");
         }
         return T.ANY;
       }
@@ -2259,12 +2290,20 @@ export class Checker {
       case "IndexAccessExpression": {
         const objT = this.checkExpr(e.object);
         const idxT = this.checkExpr(e.index);
-        if (collectionName(objT) === "Массив") {
+        // collectionName() отдаёт имя в нижнем регистре (`массив`/`соответствие`).
+        if (collectionName(objT) === "массив") {
           this.ensureAssignable(idxT, T.NUMBER, e.index.span, "индекс массива");
           return this.elementType(objT);
         }
-        if (collectionName(objT) === "Соответствие" && objT.kind === "Generic") {
+        if (collectionName(objT) === "соответствие" && objT.kind === "Generic") {
           return T.union([objT.args[1] ?? T.ANY, T.UNDEFINED]);
+        }
+        // Индекс у чего угодно, кроме массива/соответствия (`Ч[0]`, `Строка[0]`).
+        // В 1С строку/число индексировать нельзя — ошибка времени исполнения.
+        if (objT.kind !== "Any" && objT.kind !== "Unknown" && objT.kind !== "Undefined") {
+          const msg = `Значение типа ${T.typeToString(objT)} не поддерживает индексацию "[…]"`;
+          if (this.compat) this.diagnostics.warning(e.span, msg, "W3103");
+          else this.diagnostics.error(e.span, msg, "E3015");
         }
         return T.ANY;
       }
@@ -2295,6 +2334,12 @@ export class Checker {
           if (fromLiteral) return fromLiteral;
           return { kind: "Struct", fields: new Map() };
         }
+        // `Новый НеизвестныйТип` — конструктор несуществующего типа (опечатка
+        // или тип платформы вне модели). В `compat` — предупреждение, т.к.
+        // модель типов неполна; в `strict` — ошибка.
+        const msg = `Неизвестный тип "${e.typeName.join(".")}" в конструкции "Новый"`;
+        if (this.compat) this.diagnostics.warning(e.span, msg, "W3105");
+        else this.diagnostics.error(e.span, msg, "E3017");
         return T.ANY;
       }
       case "UnaryExpression": {
@@ -2347,7 +2392,9 @@ export class Checker {
         }
       }
       case "TernaryExpression": {
-        this.checkExpr(e.condition);
+        const condT = this.checkExpr(e.condition);
+        // Условие тернарника должно быть Булево: `?(1, 2, 3)` — ошибка/предупреждение.
+        this.ensureAssignable(condT, T.BOOLEAN, e.condition.span, "условие ?()");
         // Ветви тернарника проверяются в суженных окружениях, как в `Если`.
         const t1 = this.withFlow(this.narrowState(e.condition, false), () => this.checkExpr(e.thenExpr));
         const t2 = this.withFlow(this.narrowState(e.condition, true), () => this.checkExpr(e.elseExpr));
@@ -3439,6 +3486,17 @@ function isNumericish(t: T.Type): boolean {
   if (t.kind === "Any" || t.kind === "Unknown") return true;
   if (t.kind === "Primitive") return t.name === "Число" || t.name === "Дата";
   if (t.kind === "Union") return t.members.every(isNumericish);
+  return false;
+}
+
+/**
+ * Тип, который можно обойти `Для Каждого … Из`: коллекции платформы
+ * (Массив/ТаблицаЗначений/ДеревоЗначений/…), `Generic`, структуры, результаты
+ * запросов. Примитивы и `Неопределено` — нет.
+ */
+function isIterableType(t: T.Type): boolean {
+  if (t.kind === "Collection" || t.kind === "Generic" || t.kind === "Struct" || t.kind === "QueryResult") return true;
+  if (t.kind === "Union") return t.members.some(isIterableType);
   return false;
 }
 
