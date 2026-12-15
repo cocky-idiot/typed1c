@@ -7,6 +7,7 @@
 
 import type { Type } from "../types/types.js";
 import * as T from "../types/types.js";
+import { PLATFORM_METHODS } from "./platform-methods-data.js";
 
 export interface MethodSig {
   returnType: Type;
@@ -225,6 +226,42 @@ export const OBJECT_DEFS: Map<string, ObjectDef> = new Map(
 
 function anyObj(name: string): Type {
   return { kind: "Collection", name };
+}
+
+/** Русское имя типа из синтакс-помощника → T.Type (для возврата методов). */
+function typeFromName(name: string): Type {
+  const n = name.trim().replace(/\s+/g, " ");
+  if (!n || n === "Произвольный" || n === "Любой") return T.ANY;
+  if (n === "Строка") return T.STRING;
+  if (n === "Число") return T.NUMBER;
+  if (n === "Булево") return T.BOOLEAN;
+  if (n === "Дата") return T.DATE;
+  if (n === "Неопределено") return T.UNDEFINED;
+  if (n === "Тип") return T.TYPE_REF;
+  if (n === "Массив" || n === "Структура" || n === "Соответствие" || n === "ТаблицаЗначений" || n === "ДеревоЗначений") {
+    return { kind: "Collection", name: n };
+  }
+  // Прочее — как «объект» по имени (тот же вид, что anyObj).
+  return { kind: "Collection", name: n };
+}
+
+/**
+ * Дополнить OBJECT_DEFS методами из синтакс-помощника платформы
+ * (PLATFORM_METHODS, сгенерирован из shcntx_ru.hbk): добавляются только
+ * методы, которых ещё нет в ручной модели; типы параметров не задаются
+ * (variadic), возврат — по строке «Тип: …».
+ */
+for (const [ru] of Object.entries(PLATFORM_METHODS)) {
+  const key = ru.toLowerCase();
+  const def = OBJECT_DEFS.get(key);
+  if (!def) continue;
+  const info = PLATFORM_METHODS[ru]!;
+  for (const [mru, m] of Object.entries(info.methods)) {
+    const mk = mru.toLowerCase();
+    if (def.methods.has(mk)) continue;
+    const ret = typeFromName(m.ret);
+    def.methods.set(mk, { returnType: ret, variadic: true });
+  }
 }
 
 /** Concrete platform object type for `Новый <Объект>`. */

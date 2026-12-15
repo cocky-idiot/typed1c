@@ -46,6 +46,17 @@ const STRUCT_METHODS: Record<string, string> = {
   скопировать: "Скопировать",
 };
 
+/** Методы `Запрос` (платформенные + наши алиасы). */
+const QUERY_METHODS: Record<string, string> = {
+  выполнитьпопакету: "ВыполнитьПопакету",
+  установитьпараметр: "УстановитьПараметр",
+  выполнить: "Выполнить",
+  выполнитьпакет: "ВыполнитьПакет",
+  выполнитьпакетспромежуточнымиданными: "ВыполнитьПакетСПромежуточнымиДанными",
+  найтипараметры: "НайтиПараметры",
+  текст: "Текст",
+};
+
 /** Методы `ТаблицаЗначений` и прочих коллекций (пока общий список). */
 const COMMON_METHODS: Record<string, string> = {
   добавить: "Добавить",
@@ -82,7 +93,9 @@ export function canonicalMethodName(kind: string | null, key: string): string | 
         ? MAP_METHODS
         : kind === "структура"
           ? STRUCT_METHODS
-          : COMMON_METHODS;
+          : kind === "запрос"
+            ? QUERY_METHODS
+            : COMMON_METHODS;
   const exact = table[lower];
   if (exact) return exact;
   // Метод есть в модели, но не в списке подписей — хотя бы с заглавной.

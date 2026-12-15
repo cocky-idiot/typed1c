@@ -1,0 +1,213 @@
+// Генератор методов платформы 1С из синтакс-помощника (shcntx_ru.hbk).
+//
+// Источник: HTML-страницы синтакс-помощника в контейнере платформы
+// (/opt/1cv8/x86_64/<версия>/shcntx_ru.hbk — ZIP с объектными страницами
+// `objects/catalog234/<Type>.html` и `<obj>/methods/<Method><n>.html`).
+// Берём русские имена методов и сигнатуры (параметры, возврат).
+//
+//   node scripts/gen-platform-methods.mjs [путь-к-shcntx_ru.hbk] > src/checker/platform-methods-data.ts
+//
+// Сгенерированный файл коммитится; обновление платформы = перегенерация.
+
+import { readFileSync, writeFileSync } from "node:fs";
+import { inflateRawSync } from "node:zlib";
+
+const hbk = process.argv[2] ?? "/opt/1cv8/x86_64/8.3.27.1936/shcntx_ru.hbk";
+const data = readFileSync(hbk);
+
+/** Разбор локальных заголовков ZIP (PK\x03\x04): имя → { data }. */
+function readZip(buf) {
+  const files = new Map();
+  let pos = 0;
+  while (true) {
+    const i = buf.indexOf(Buffer.from([0x50, 0x4b, 0x03, 0x04]), pos);
+    if (i < 0) break;
+    const method = buf.readUInt16LE(i + 8);
+    const crc = buf.readUInt32LE(i + 14);
+    const csize = buf.readUInt32LE(i + 18);
+    const namelen = buf.readUInt16LE(i + 26);
+    const extralen = buf.readUInt16LE(i + 28);
+    const name = buf.subarray(i + 30, i + 30 + namelen).toString("utf8");
+    const off = i + 30 + namelen + extralen;
+    if (csize > 0 && off + csize <= buf.length) {
+      let raw = buf.subarray(off, off + csize);
+      if (csize === 0xffffffff || (method === 0 && crc !== 0)) {
+        // data descriptor / нестандартный размер — не трогаем
+      } else {
+        let content;
+        if (method === 8) {
+          try {
+            content = inflateRawSync(raw);
+          } catch {
+            content = null;
+          }
+        } else if (method === 0) {
+          content = raw;
+        }
+        if (content) files.set(name, content);
+      }
+    }
+    pos = i + 4;
+  }
+  return files;
+}
+
+function stripHtml(s) {
+  return s
+    .replace(/<[^>]+>/g, "")
+    .replace(/&lt;/g, "<")
+    .replace(/&gt;/g, ">")
+    .replace(/&nbsp;/g, " ")
+    .replace(/&amp;/g, "&")
+    .replace(/&quot;/g, '"')
+    .trim();
+}
+
+/** "Структура (Structure)" → { ru, en } */
+function parseTitle(title) {
+  const m = /^(.*?)\s*\(([^)]*)\)\s*$/.exec(title.trim());
+  return m ? { ru: m[1].trim(), en: m[2].trim() } : { ru: title.trim(), en: title.trim() };
+}
+
+/** Объектная страница: русское/английское имя + список методов (рус/англ). */
+function parseObjectPage(html) {
+  const h1 = /<h1[^>]*>(.*?)<\/h1>/.exec(html);
+  if (!h1) return null;
+  const { ru, en } = parseTitle(stripHtml(h1[1]));
+  const methods = [];
+  const mi = html.indexOf("Методы:");
+  if (mi >= 0) {
+    let seg = html.slice(mi);
+    const next = seg.indexOf('<p class="V8SH_chapter"', 10);
+    if (next > 0) seg = seg.slice(0, next);
+    for (const m of seg.matchAll(/<a href="([^"]+)">([^<]+)<\/a>/g)) {
+      const t = parseTitle(stripHtml(m[2]));
+      methods.push({ ru: t.ru, en: t.en, href: m[1] });
+    }
+  }
+  return { ru, en, methods };
+}
+
+/** Страница метода: сигнатура `Метод(<A>, <B>)`, возврат `Тип: ...`, описание. */
+function parseMethodPage(html) {
+  let syntax = "";
+  const si = html.indexOf("Синтаксис:</p>");
+  if (si >= 0) {
+    const rest = html.slice(si + "Синтаксис:</p>".length);
+    const next = rest.indexOf('<p class="V8SH_chapter"');
+    syntax = stripHtml(next > 0 ? rest.slice(0, next) : rest);
+    // «Вставить(<Ключ>, <Значение>)» → params: ["<Ключ>", "<Значение>"]
+  }
+  let ret = "";
+  const ri = html.indexOf("Возвращаемое значение:");
+  if (ri >= 0) {
+    const rest = html.slice(ri);
+    const next = rest.indexOf('<p class="V8SH_chapter"', 10);
+    const seg = stripHtml(next > 0 ? rest.slice(0, next) : rest);
+    const m = /Тип:\s*([^.\n]+)/.exec(seg);
+    if (m) ret = m[1].trim();
+  }
+  // Параметры: все `<div class="V8SH_rubric">` с "&lt;Имя&gt; (обязательный|необязательный)"
+  const params = [];
+  const pi = html.indexOf("Параметры:</p>");
+  if (pi >= 0) {
+    const rest = html.slice(pi);
+    const end = rest.indexOf('<p class="V8SH_chapter"', 10);
+    const seg = end > 0 ? rest.slice(0, end) : rest;
+    // режем по div V8SH_rubric
+    const chunks = seg.split('<div class="V8SH_rubric">').slice(1);
+    for (const c of chunks) {
+      const name = /<p[^>]*>(.*?)<\/div>/.exec(c);
+      const types = /Тип:\s*([^.<]+)/.exec(stripHtml(c));
+      if (name) {
+        const nm = stripHtml(name[1]).replace(/\s*\((обязательный|необязательный)\)\s*$/, "").replace(/[<>]/g, "").trim();
+        params.push({ name: nm, type: types ? types[1].trim() : "" });
+      }
+    }
+  }
+  return { syntax, ret, params };
+}
+
+const files = readZip(data);
+const objectPages = [];
+for (const [name] of files) {
+  if (!name.startsWith("objects/")) continue;
+  if (/\/methods\/|\/properties\/|\/ctors\/|\/fields\/|\/params\/|\/events\//.test(name)) continue;
+  if (!name.endsWith(".html")) continue;
+  objectPages.push(name);
+}
+
+// Отбираем категории: универсальные коллекции (catalog234), запросы (catalog213),
+// Файл (catalog63/catalog343), ОписаниеТипов (catalog63/catalog316).
+const WANTED_PREFIXES = [
+  "objects/catalog234/",
+  "objects/catalog213/",
+  "objects/catalog63/catalog343/",
+  "objects/catalog63/catalog316/",
+];
+
+const out = {};
+for (const p of objectPages) {
+  if (!WANTED_PREFIXES.some((w) => p.startsWith(w))) continue;
+  const html = files.get(p)?.toString("utf8");
+  if (!html) continue;
+  const obj = parseObjectPage(html);
+  if (!obj || !obj.methods.length) continue;
+  const methods = {};
+  for (const m of obj.methods) {
+    // href относительный: "Structure/methods/Insert728.html"
+    const base = p.slice(0, p.lastIndexOf("/"));
+    const href = m.href.startsWith("v8help://") ? m.href.replace("v8help://SyntaxHelperContext/", "") : `${base}/${m.href}`;
+    const content = files.get(href) ?? files.get(href.replace(/\.html$/, ".html"));
+    let sig = { params: [], ret: "" };
+    if (content) sig = parseMethodPage(content.toString("utf8"));
+    methods[m.ru] = {
+      en: m.en,
+      ret: sig.ret,
+      params: sig.params.map((x) => x.name),
+      optional: sig.params
+        .map((x, i) => (/необязательный/i.test(sig.syntax) ? i : -1))
+        .filter((i) => i >= 0),
+      ...(sig.ret ? {} : {}),
+    };
+  }
+  out[obj.ru] = {
+    en: obj.en,
+    methods,
+  };
+}
+
+// Вывод TS-файла
+const lines = [];
+lines.push("// СГЕНЕРИРОВАНО scripts/gen-platform-methods.mjs из shcntx_ru.hbk (синтакс-помощник 1С).");
+lines.push("// Не редактировать вручную — перегенерировать при обновлении платформы.");
+lines.push("");
+lines.push("export interface PlatformMethodInfo {");
+lines.push("  en: string;");
+lines.push("  ret: string;");
+lines.push("  params: string[];");
+lines.push("}");
+lines.push("");
+lines.push("export interface PlatformObjectInfo {");
+lines.push("  en: string;");
+lines.push("  methods: Record<string, PlatformMethodInfo>;");
+lines.push("}");
+lines.push("");
+lines.push("export const PLATFORM_METHODS: Record<string, PlatformObjectInfo> = {");
+for (const ru of Object.keys(out).sort((a, b) => a.localeCompare(b, "ru"))) {
+  const o = out[ru];
+  lines.push(`  ${JSON.stringify(ru)}: {`);
+  lines.push(`    en: ${JSON.stringify(o.en)},`);
+  lines.push(`    methods: {`);
+  for (const [mru, m] of Object.entries(o.methods)) {
+    lines.push(
+      `      ${JSON.stringify(mru)}: { en: ${JSON.stringify(m.en)}, ret: ${JSON.stringify(m.ret)}, params: ${JSON.stringify(m.params)} },`,
+    );
+  }
+  lines.push("    },");
+  lines.push("  },");
+}
+lines.push("};");
+lines.push("");
+writeFileSync(process.argv[3] ?? "/home/user/projects/typed1c/src/checker/platform-methods-data.ts", lines.join("\n"), "utf8");
+console.error(`объектов: ${Object.keys(out).length}`);

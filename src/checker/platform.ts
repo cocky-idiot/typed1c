@@ -7,6 +7,7 @@ import type { MethodSig } from "./platform-methods.js";
 export type { MethodSig } from "./platform-methods.js";
 import { builtinMethodsFor, SPECIAL_GLOBALS } from "./platform-methods.js";
 import { objectMethodsFor, objectKindOf, OBJECT_DEFS } from "./platform-objects.js";
+import { PLATFORM_METHODS } from "./platform-methods-data.js";
 
 
 export interface BuiltinValue {
@@ -63,6 +64,39 @@ function collectionValue(t: Type): Type {
   return T.ANY;
 }
 
+/**
+ * Методы объекта платформы из синтакс-помощника (`PLATFORM_METHODS`):
+ * ключ — русское имя (`Структура`). Сигнатуры: возврат — по строке «Тип: …»,
+ * аргументы — variadic (типы параметров в помощь входят как текстовые имена).
+ */
+function platformMethodsOf(ruName: string): Map<string, MethodSig> {
+  const out = new Map<string, MethodSig>();
+  const info = PLATFORM_METHODS[ruName];
+  if (!info) return out;
+  for (const [ru, m] of Object.entries(info.methods)) {
+    out.set(ru.toLowerCase(), { returnType: platformTypeByName(m.ret), variadic: true });
+  }
+  return out;
+}
+
+const platformTypeCache = new Map<string, T.Type>();
+function platformTypeByName(name: string): T.Type {
+  const n = name.trim().replace(/\s+/g, " ");
+  if (!n || n === "Произвольный" || n === "Любой") return T.ANY;
+  if (n === "Строка") return T.STRING;
+  if (n === "Число") return T.NUMBER;
+  if (n === "Булево") return T.BOOLEAN;
+  if (n === "Дата") return T.DATE;
+  if (n === "Неопределено") return T.UNDEFINED;
+  if (n === "Тип") return T.TYPE_REF;
+  let t = platformTypeCache.get(n);
+  if (!t) {
+    t = { kind: "Collection", name: n };
+    platformTypeCache.set(n, t);
+  }
+  return t;
+}
+
 /** Methods per collection name; element/value types are resolved lazily. */
 export function methodsFor(base: Type): Map<string, MethodSig> {
   const m = new Map<string, MethodSig>();
@@ -92,9 +126,9 @@ export function methodsFor(base: Type): Map<string, MethodSig> {
   // `Структура` без известных полей — «открытая» (создана не литералом):
   // её состав неизвестен, члены не проверяются. Методы `Структуры` — тоже.
   if (base.kind === "Struct" && base.fields.size === 0) {
-    for (const name of ["вставить", "удалить", "свойство", "очистить", "скопировать", "количество"]) {
-      m.set(name, { returnType: name === "количество" ? T.NUMBER : T.UNDEFINED, variadic: true });
-    }
+    // Пустая (открытая) структура: полный набор методов платформы (из
+    // синтакс-помощника — `PLATFORM_METHODS`), чтобы подсказки были полными.
+    for (const [name, sig] of platformMethodsOf("Структура")) m.set(name, sig);
     return m;
   }
   // `СтрокаТаблицыЗначений` без схемы — колонки известны только в рантайме.
@@ -186,8 +220,9 @@ export function methodsFor(base: Type): Map<string, MethodSig> {
         });
       }
     }
-    m.set("вставить", { returnType: T.UNDEFINED, variadic: true });
-    m.set("свойство", { returnType: T.BOOLEAN, params: [T.STRING] });
+    // Полный набор методов `Структуры` из платформенного синтакс-помощника
+    // (Вставить, Удалить, Свойство, Очистить, Количество, …).
+    for (const [mn, sig] of platformMethodsOf("Структура")) m.set(mn, sig);
     return m;
   }
   if (name === "таблицазначений") {

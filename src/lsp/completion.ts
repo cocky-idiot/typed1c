@@ -6,6 +6,7 @@ import * as T from "../types/types.js";
 import { GLOBALS, methodsFor } from "../checker/platform.js";
 import { canonicalMethodName, collectionKindOf } from "./method-names.js";
 import { managerMembers, referenceMembers } from "./manager-methods.js";
+import { PLATFORM_METHODS } from "../checker/platform-methods-data.js";
 
 export interface CompletionItem {
   label: string;
@@ -36,6 +37,7 @@ export function memberPrefixAt(
 export function membersOf(type: T.Type): CompletionItem[] {
   const out: CompletionItem[] = [];
   const kind = collectionKindOf(type);
+  const typeRuName = platformTypeNameOf(type);
   for (const [name, sig] of methodsFor(type)) {
     if (sig.property) {
       out.push({ label: name, kind: KIND_FIELD, detail: T.typeToString(sig.returnType) });
@@ -44,8 +46,12 @@ export function membersOf(type: T.Type): CompletionItem[] {
     const params = (sig.params ?? []).map((p) => T.typeToString(p)).join(", ");
     const ret = T.typeToString(sig.returnType);
     // Подписи методов — как в 1С (`Отобразить`, а не внутренний ключ).
+    // Для объектов платформы — русское имя из синтакс-помощника
+    // (`PLATFORM_METHODS`), с сохранением регистра (`НайтиСтроки`).
+    const fromDoc = typeRuName ? platformMethodName(typeRuName, name) : null;
+    const platformKind = platformKindOf(type);
     out.push({
-      label: kind ? canonicalMethodName(kind, name) ?? name : name,
+      label: fromDoc ?? (kind || platformKind ? canonicalMethodName(kind ?? platformKind, name) ?? name : name),
       kind: KIND_METHOD,
       detail: `(${params}) → ${ret}`,
     });
@@ -61,6 +67,43 @@ export function membersOf(type: T.Type): CompletionItem[] {
   const bySlug = new Map<string, CompletionItem>();
   for (const item of out) bySlug.set(item.label.toLowerCase(), item);
   return [...bySlug.values()];
+}
+
+/** Русское имя объекта платформы для типа (`Struct` → «Структура», `Collection «ТаблицаЗначений»` → «ТаблицаЗначений»). */
+function platformTypeNameOf(type: T.Type): string | null {
+  if (type.kind === "Struct") return "Структура";
+  if (type.kind === "Collection" || type.kind === "Generic") {
+    const raw = (type as { name?: string }).name ?? "";
+    const ru = parseTitleRu(raw);
+    if (PLATFORM_METHODS[ru]) return ru;
+  }
+  return null;
+}
+
+/** Вид объекта платформы по имени (`Запрос` → «запрос») — для канона имён. */
+function platformKindOf(type: T.Type): string | null {
+  if (type.kind === "Collection" || type.kind === "Generic") {
+    const raw = parseTitleRu((type as { name?: string }).name ?? "");
+    if (raw.toLowerCase() === "запрос") return "запрос";
+  }
+  return null;
+}
+
+/** Первая часть «Русское (English)» либо само имя. */
+function parseTitleRu(title: string): string {
+  const m = /^(.*?)\s*\(([^)]*)\)\s*$/.exec(title.trim());
+  return m ? m[1]!.trim() : title.trim();
+}
+
+/** Каноническое русское имя метода из PLATFORM_METHODS (по нижнему ключу). */
+function platformMethodName(typeRu: string, methodKey: string): string | null {
+  const info = PLATFORM_METHODS[typeRu];
+  if (!info) return null;
+  const lower = methodKey.toLowerCase();
+  for (const ru of Object.keys(info.methods)) {
+    if (ru.toLowerCase() === lower) return ru;
+  }
+  return null;
 }
 
 /**
