@@ -152,6 +152,12 @@ export class Checker {
   private fileName = "<module>";
   /** Режим совместимости с обычным 1С (`CheckOptions.compat`). */
   private compat = false;
+  /**
+   * Имена, объявленные где-либо в теле текущей рутины (включая итераторы
+   * `Для`/`Для Каждого` и присвоения внутри циклов/ветвлений): в 1С область
+   * видимости — процедура, а не блок, поэтому `Х` после цикла — не опечатка.
+   */
+  private routineNames = new Set<string>();
   /** Выражение, тип которого уже записан в `onType` более узким диапазоном. */
   private suppressTop: A.Expr | null = null;
 
@@ -1018,6 +1024,8 @@ export class Checker {
     this.flow = makeState();
     this.loopStack.length = 0;
     this.loopDepth = 0;
+    const savedRoutineNames = this.routineNames;
+    this.routineNames = this.collectRoutineNames(decl.body);
 
     for (const p of decl.params) {
       const ptype = p.type ? this.resolveType(p.type) : this.implicitAny(p.span, p.name);
@@ -1038,12 +1046,39 @@ export class Checker {
       this.checkReturnPolicy(decl);
     }
     this.popScope();
+    this.routineNames = savedRoutineNames;
     this.typeParams = savedTypeParams;
     this.flow = savedFlow;
     this.currentReturnType = savedReturnType;
     this.currentIsFunction = savedIsFunction;
     this.routines.clear();
     for (const [k, v] of savedRoutines) this.routines.set(k, v);
+  }
+
+  /** Имена, которые объявляются в теле рутины где угодно (вкл. циклы/ветвления). */
+  private collectRoutineNames(body: A.Statement[]): Set<string> {
+    const names = new Set<string>();
+    const visit = (stmts: A.Statement[]): void => {
+      for (const s of stmts) {
+        if (s.kind === "VarDeclStatement") names.add(s.name.toLowerCase());
+        else if (s.kind === "LegacyVarDecl") for (const n of s.names) names.add(n.toLowerCase());
+        else if (s.kind === "AssignStatement" && s.target.kind === "NameExpression") names.add(s.target.name.toLowerCase());
+        else if (s.kind === "IfStatement") {
+          for (const b of s.branches) visit(b.body);
+          if (s.elseBody) visit(s.elseBody);
+        } else if (s.kind === "TryStatement") {
+          visit(s.tryBody);
+          visit(s.catchBody);
+        } else if (s.kind === "WhileStatement" || s.kind === "ForStatement" || s.kind === "ForEachStatement") {
+          if (s.kind !== "WhileStatement") names.add(s.variable.toLowerCase());
+          visit(s.body);
+        } else if (s.kind === "NestedRoutine") {
+          // Вложенная функция/процедура — отдельная область; её имена не считаем.
+        }
+      }
+    };
+    visit(body);
+    return names;
   }
 
   /** Apply the return-coverage policy to a function with no return annotation. */
@@ -2667,6 +2702,7 @@ export class Checker {
   private isUnknownName(e: A.NameExpression): boolean {
     const key = e.name.toLowerCase();
     if (this.lookup(e.name) !== undefined) return false;
+    if (this.routineNames.has(key)) return false;
     if (GLOBALS.has(key)) return false;
     if (this.routines.has(key)) return false;
     // Имя типа или менеджер: `Новый Структура`, `Справочники` — не вызов.
