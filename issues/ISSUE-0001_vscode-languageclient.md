@@ -1,6 +1,6 @@
 ---
 type: feature
-status: open
+status: closed
 ---
 
 # ISSUE-0001 — Плагин VS Code: один LSP через vscode.LanguageClient
@@ -37,3 +37,16 @@ definition. Самодельные `TslLspClient` и `CompletionBridge` удал
 - `vscode-languageclient` — зависимость расширения (`^9`; у нас `engines.vscode: ^1.85.0`).
 - Сборка `.vsix` — через `@vscode/vsce` (dev-зависимость), а не ручной `zip`.
 - Лог сервера (`stderr`) — в канал «Typed BSL».
+
+
+## Закрыто
+
+2026-12-16. Свод в `integration/ISSUE-0017_union-active`:
+
+- один `vscode.LanguageClient` на всё; `TslLspClient` и `CompletionBridge` удалены;
+- `args` (`--decls`, `--compat`) передаются в `server.run` (раньше сервер
+  запускался без деклараций → ложные W3080/W3090);
+- снят `onNotification("textDocument/publishDiagnostics")` из клиента — он
+  перетирал штатный `handleDiagnostics` LanguageClient, диагностика не доходила;
+- тонкий провайдер подсказок через тот же клиент; `dev-sync.sh`; `launch.json`;
+- `npm test` — 307/307.
