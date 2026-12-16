@@ -7,7 +7,7 @@ import type { MethodSig } from "./platform-methods.js";
 export type { MethodSig } from "./platform-methods.js";
 import { builtinMethodsFor, SPECIAL_GLOBALS } from "./platform-methods.js";
 import { objectMethodsFor, objectKindOf, OBJECT_DEFS } from "./platform-objects.js";
-import { PLATFORM_METHODS } from "./platform-methods-data.js";
+import { PLATFORM_METHODS, PLATFORM_GLOBALS } from "./platform-methods-data.js";
 
 
 export interface BuiltinValue {
@@ -309,6 +309,19 @@ export function collectionName(t: Type): string | null {
   return null;
 }
 
+/** Глобальные функции платформы из синтакс-помощника (`PLATFORM_GLOBALS`). */
+export function platformGlobals(): Map<string, BuiltinFunction> {
+  const out = new Map<string, BuiltinFunction>();
+  for (const [ru, m] of Object.entries(PLATFORM_GLOBALS)) {
+    const sig = platformSigOf(m);
+    out.set(
+      ru.toLowerCase(),
+      sig.params ? { returnType: sig.returnType, params: sig.params, variadic: sig.variadic } : { returnType: sig.returnType, variadic: sig.variadic },
+    );
+  }
+  return out;
+}
+
 /** Global functions known to the checker. */
 export const GLOBALS: Map<string, BuiltinFunction> = new Map(hashList([
   ["типзнч", { returnType: T.TYPE_REF, params: [T.ANY] }],
@@ -325,6 +338,9 @@ export const GLOBALS: Map<string, BuiltinFunction> = new Map(hashList([
   ["пустаястрока", { returnType: T.BOOLEAN }],
   ["неопределено", { returnType: T.UNDEFINED }],
   ...SPECIAL_GLOBALS,
+  // Платформенные глобальные функции (`ТекущаяДата()`, `НачалоМесяца(…)`, …):
+  // руки (`SPECIAL_GLOBALS`) важнее, поэтому платформенные — после.
+  ...platformGlobals(),
 ]));
 
 function hashList(entries: [string, BuiltinFunction][]): [string, BuiltinFunction][] {

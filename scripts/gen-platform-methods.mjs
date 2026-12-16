@@ -283,6 +283,30 @@ for (const p of objectPages) {
   };
 }
 
+// Глобальные процедуры и функции платформы: каталог «Глобальный контекст»
+// (`objects/Global context/methods/**/<Method>.html`). Имя — из `<h1>`
+// «Глобальный контекст.ТекущаяДата (Global context.CurrentDate)».
+const globalMethods = {};
+for (const [p, content] of files) {
+  if (!p.startsWith("objects/Global context/methods/")) continue;
+  if (!p.endsWith(".html")) continue;
+  const html = content.toString("utf8");
+  const h1 = /<h1[^>]*>(.*?)<\/h1>/.exec(html);
+  if (!h1) continue;
+  const title = stripHtml(h1[1]);
+  const m = /^Глобальный контекст\.(.+?)\s*\((.*)\)$/.exec(title);
+  if (!m) continue;
+  const ru = m[1].trim();
+  const en = m[2].trim().replace(/^Global context\./, "");
+  if (!ru || globalMethods[ru]) continue;
+  const sig = parseMethodPage(html);
+  globalMethods[ru] = {
+    en,
+    ret: sig.ret,
+    params: sig.params.map((x) => ({ name: x.name, type: x.type, optional: x.optional })),
+  };
+}
+
 // Вывод TS-файла
 const lines = [];
 lines.push("// СГЕНЕРИРОВАНО scripts/gen-platform-methods.mjs из shcntx_ru.hbk (синтакс-помощник 1С).");
@@ -318,6 +342,16 @@ for (const ru of Object.keys(out).sort((a, b) => a.localeCompare(b, "ru"))) {
   }
   lines.push("    },");
   lines.push("  },");
+}
+lines.push("};");
+lines.push("");
+lines.push("/** Глобальные процедуры и функции платформы (`ТекущаяДата()`, `НачалоМесяца(…)`). */");
+lines.push("export const PLATFORM_GLOBALS: Record<string, PlatformMethodInfo> = {");
+for (const ru of Object.keys(globalMethods).sort((a, b) => a.localeCompare(b, "ru"))) {
+  const m = globalMethods[ru];
+  lines.push(
+    `  ${JSON.stringify(ru)}: { en: ${JSON.stringify(m.en)}, ret: ${JSON.stringify(m.ret)}, params: ${JSON.stringify(m.params)} },`,
+  );
 }
 lines.push("};");
 lines.push("");

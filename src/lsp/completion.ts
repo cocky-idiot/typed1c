@@ -6,7 +6,7 @@ import * as T from "../types/types.js";
 import { GLOBALS, methodsFor } from "../checker/platform.js";
 import { canonicalMethodName, collectionKindOf } from "./method-names.js";
 import { managerMembers, referenceMembers } from "./manager-methods.js";
-import { PLATFORM_METHODS } from "../checker/platform-methods-data.js";
+import { PLATFORM_METHODS, PLATFORM_GLOBALS } from "../checker/platform-methods-data.js";
 
 export interface CompletionItem {
   label: string;
@@ -137,10 +137,13 @@ export function globalNames(prefix: string): CompletionItem[] {
     seen.add(key);
     out.push({ label, kind, detail });
   };
-  // Глобальные функции платформы (каноническое написание — с заглавной).
+  // Глобальные функции платформы: каноническое написание из синтакс-помощника
+  // (`ТекущаяДата`, `НачалоМесяца`), иначе — с заглавной первой буквы.
+  const platformLabel = new Map<string, string>();
+  for (const ru of Object.keys(PLATFORM_GLOBALS)) platformLabel.set(ru.toLowerCase(), ru);
   for (const [key, sig] of GLOBALS) {
     if (key === "новый" || key === "неопределено") continue;
-    add(capitalize(key), KIND_FUNCTION, `(): ${T.typeToString(sig.returnType)}`);
+    add(platformLabel.get(key) ?? capitalize(key), KIND_FUNCTION, `(): ${T.typeToString(sig.returnType)}`);
   }
   // Коллекции метаданных: `Справочники`, `Документы`, `Перечисления`, …
   for (const name of ["Справочники", "Документы", "Перечисления", "РегистрыСведений", "РегистрыНакопления"]) {
