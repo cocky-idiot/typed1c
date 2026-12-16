@@ -2429,7 +2429,7 @@ export class Checker {
             // вида (`Записать`, `Прочитать`, …).
             const gotObject = this.getObjectReturnOf(e.callee.property, recvT);
             if (gotObject) return gotObject;
-            const canon = prop === "map" ? "отобразить" : prop === "filter" ? "отфильтровать" : prop === "reduce" ? "свернуть" : prop;
+            const canon = prop === "map" ? "отобразить" : prop === "filter" ? "отфильтровать" : prop === "reduce" ? "свернуть" : prop === "sort" ? "сортировать" : prop;
             if (meth.specialize && canon === "отобразить") {
               this.checkMapFunctionArg(argTypes, e.span);
             }
@@ -2459,6 +2459,17 @@ export class Checker {
               ) {
                 this.noteTableColumn(ownerT, e.args);
               }
+            }
+            // `Массив.Сортировать(compareFn)` — компаратор обязателен и
+            // принимает ровно два элемента; без аргумента или с иной
+            // функцией — ошибка (а не мягкое W3050, как у сигнатур платформы).
+            if (canon === "сортировать" && e.args.length !== 1) {
+              this.diagnostics.error(
+                e.span,
+                `Ожидалось аргументов: 1 (компаратор), передано: ${e.args.length}`,
+                "E3050",
+              );
+              return T.ANY;
             }
             this.checkCallArgsSig(meth, argTypes, e.span);
             if (meth.specialize) {
@@ -2959,14 +2970,17 @@ export class Checker {
     void calleeT;
     if (call.callee.kind !== "PropertyAccessExpression") return;
     const raw = call.callee.property.toLowerCase();
-    const method = raw === "map" ? "отобразить" : raw === "filter" ? "отфильтровать" : raw === "reduce" ? "свернуть" : raw;
-    if (method !== "отобразить" && method !== "отфильтровать" && method !== "свернуть") return;
+    const method =
+      raw === "map" ? "отобразить" : raw === "filter" ? "отфильтровать" : raw === "reduce" ? "свернуть" : raw === "sort" ? "сортировать" : raw;
+    if (method !== "отобразить" && method !== "отфильтровать" && method !== "свернуть" && method !== "сортировать") return;
     const lam = call.args[0];
     if (!lam || lam.kind !== "ArrowFunctionExpression") return;
     const elem = this.elementOfType(this.inferExprType(call.callee.object));
     if (method === "свернуть") {
       const acc = call.args[1] ? this.inferExprType(call.args[1]) : T.ANY;
       this.lambdaHints.set(lam, [acc, elem]);
+    } else if (method === "сортировать") {
+      this.lambdaHints.set(lam, [elem, elem]);
     } else {
       this.lambdaHints.set(lam, [elem]);
     }

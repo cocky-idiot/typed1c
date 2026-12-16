@@ -287,10 +287,31 @@ export function methodsFor(base: Type): Map<string, MethodSig> {
         return initial ?? T.ANY;
       },
     });
+    // `Сортировать(compareFn)` (сахар Typed BSL, в 1С у Массива такого
+    // метода нет; разворачивается в стабильную сортировку слиянием в новый
+    // массив): `compareFn(a, b) → Число`, `< 0` — `a` перед `b`, `> 0` — `b`
+    // перед `a`, `0` — порядок не меняется. Аргумент обязателен.
+    const sortResult: T.Type =
+      base.kind === "Generic" ? base : { kind: "Generic", name: "Массив", args: [elem] };
+    m.set("сортировать", {
+      returnType: sortResult,
+      params: [{ kind: "Function", params: [elem, elem], returnType: T.NUMBER }],
+      specialize: (params) => {
+        const cmp = params[0];
+        if (cmp && cmp.kind === "Function" && cmp.params && cmp.params.length !== 2) return null;
+        if (cmp && cmp.kind === "Function" && cmp.returnType.kind !== "Any") {
+          const rt = cmp.returnType;
+          const ok = rt.kind === "Primitive" && rt.name === "Число";
+          if (!ok) return null;
+        }
+        return sortResult;
+      },
+    });
     // Англоязычные алиасы (те же сигнатуры и разворот).
     m.set("map", m.get("отобразить")!);
     m.set("filter", m.get("отфильтровать")!);
     m.set("reduce", m.get("свернуть")!);
+    m.set("sort", m.get("сортировать")!);
     return m;
   }
   if (name === "соответствие") {

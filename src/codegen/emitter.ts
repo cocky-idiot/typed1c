@@ -455,7 +455,16 @@ class Emitter {
         this.emitBody(stmt.catchBody, depth + 1);
         this.emitLine("КонецПопытки;", null, depth);
         return;
-      case "CallStatement":
+      case "CallStatement": {
+        // `М.Сортировать(compareFn);` — вызов ради эффекта: сортировка идёт
+        // в новый массив, исходный не меняется, результат не нужен.
+        // Разворачиваем в отдельную переменную и не печатаем вызов (в 1С
+        // у Массива метода `Сортировать` нет).
+        if (stmt.call.kind === "CallExpression" && this.functionalMethod(stmt.call)?.method === "сортировать") {
+          const tmp = this.nextTempName();
+          this.emitFunctionalAssignment(tmp, stmt.call, stmt.span.start.line, depth);
+          return;
+        }
         if (this.containsLiteral(stmt.call)) {
           const v = this.emitValueExpr(stmt.call, depth, stmt.span.start.line);
           this.emitLine(`${v};`, stmt.span.start.line, depth);
@@ -463,6 +472,7 @@ class Emitter {
         }
         this.emitLine(`${this.emitExpr(stmt.call)};`, stmt.span.start.line, depth);
         return;
+      }
     }
   }
 
@@ -472,11 +482,13 @@ class Emitter {
     const raw = call.callee.property.toLowerCase();
     // Русские имена и англоязычные алиасы.
     const method =
-      raw === "map" ? "отобразить" : raw === "filter" ? "отфильтровать" : raw === "reduce" ? "свернуть" : raw;
-    if (method !== "отобразить" && method !== "отфильтровать" && method !== "свернуть") return null;
+      raw === "map" ? "отобразить" : raw === "filter" ? "отфильтровать" : raw === "reduce" ? "свернуть" : raw === "sort" ? "сортировать" : raw;
+    if (method !== "отобразить" && method !== "отфильтровать" && method !== "свернуть" && method !== "сортировать") return null;
     if (call.args.length === 0) return null;
     const fn = call.args[0]!;
     // Аргумент-функция: имя функции либо безымянная стрелочная (лямбда).
+    // (У `ТаблицаЗначений.Сортировать("Колонка")` аргумент — строка, это
+    // настоящий метод платформы — не наш разворот.)
     if (fn.kind !== "NameExpression" && fn.kind !== "ArrowFunctionExpression") return null;
     if (method === "свернуть") {
       if (call.args.length !== 2) return null;
@@ -500,13 +512,18 @@ class Emitter {
     if (value.kind !== "CallExpression") return false;
     const fm = this.functionalMethod(value);
     if (!fm) return false;
-    const item = this.nextTempName();
     // Приёмник может быть цепочкой (`xs.map(...).reduce(...)`): если это тоже
     // функциональный метод, сначала разворачиваем его во временную переменную.
     const collection = this.emitCollectionOperand(fm.collection, depth);
     // Шаг может быть лямбдой: её тело подставляется прямо в развёртку.
     const lambda = fm.fn.kind === "ArrowFunctionExpression" ? fm.fn : null;
     const fnName = lambda ? "" : this.emitExpr(fm.fn);
+
+    if (fm.method === "сортировать") {
+      this.emitSortInto(target, collection, lambda, fnName, sourceLine, depth);
+      return true;
+    }
+    const item = this.nextTempName();
 
     if (fm.method === "свернуть") {
       this.emitLine(`${target} = ${this.emitExpr(fm.init!)};`, sourceLine, depth);
@@ -528,6 +545,111 @@ class Emitter {
     }
     this.emitLine("КонецЦикла;", null, depth);
     return true;
+  }
+
+  /**
+   * Разворот `М.Сортировать(compareFn)` (сахар Typed BSL, в 1С у Массива
+   * метода нет) — стабильная сортировка **слиянием снизу** в **новый**
+   * массив (`target`), без рекурсии: O(n log n) сравнений.
+   *
+   *   target = Новый Массив;
+   *   Для _i = 0 По М.Количество() - 1 Цикл
+   *     target.Добавить(М.Получить(_i));
+   *   КонецЦикла;
+   *   _buf = Новый Массив; Для _i = 0 По … _buf.Добавить(Неопределено);
+   *   _w = 1;
+   *   Пока _w < target.Количество() Цикл
+   *     _l = 0;
+   *     Пока _l < target.Количество() Цикл
+   *       _m = Мин(_l + _w, …); _r = Мин(_l + 2*_w, …);
+   *       // слияние target[_l.._m) и target[_m.._r) в _buf
+   *       _i = _l; _j = _m; _k = _l;
+   *       Пока _i < _m И _j < _r Цикл
+   *         Если <cmp>(target.Получить(_i), target.Получить(_j)) <= 0 Тогда
+   *           _buf.Установить(_k, target.Получить(_i)); _i = _i + 1;
+   *         Иначе
+   *           _buf.Установить(_k, target.Получить(_j)); _j = _j + 1;
+   *         КонецЕсли;
+   *         _k = _k + 1;
+   *       КонецЦикла;
+   *       Пока _i < _m Цикл _buf.Установить(_k, target.Получить(_i)); _i = _i + 1; _k = _k + 1; КонецЦикла;
+   *       Пока _j < _r Цикл _buf.Установить(_k, target.Получить(_j)); _j = _j + 1; _k = _k + 1; КонецЦикла;
+   *       _l = _r;
+   *     КонецЦикла;
+   *     // обменять target и _buf
+   *     _t = target; target = _buf; _buf = _t;
+   *     _w = _w * 2;
+   *   КонецЦикла;
+   *
+   * При равенстве (`<= 0`) берётся левый элемент — сортировка стабильна.
+   * Исходный массив не изменяется.
+   */
+  private emitSortInto(
+    target: string,
+    collection: string,
+    lambda: A.ArrowFunctionExpression | null,
+    fnName: string,
+    sourceLine: number,
+    depth: number,
+  ): void {
+    const arr = target;
+    const buf = this.nextTempName();
+    const w = this.nextTempName();
+    const l = this.nextTempName();
+    const m = this.nextTempName();
+    const r = this.nextTempName();
+    const i = this.nextTempName();
+    const j = this.nextTempName();
+    const k = this.nextTempName();
+    const t = this.nextTempName();
+    const cmp = (a: string, b: string): string => this.callStep(lambda, fnName, [a, b]);
+
+    this.emitLine(`${arr} = Новый Массив;`, sourceLine, depth);
+    this.emitLine(`Для ${i} = 0 По ${collection}.Количество() - 1 Цикл`, null, depth);
+    this.emitLine(`${arr}.Добавить(${collection}.Получить(${i}));`, null, depth + 1);
+    this.emitLine("КонецЦикла;", null, depth);
+    this.emitLine(`${buf} = Новый Массив;`, null, depth);
+    this.emitLine(`Для ${i} = 0 По ${arr}.Количество() - 1 Цикл`, null, depth);
+    this.emitLine(`${buf}.Добавить(Неопределено);`, null, depth + 1);
+    this.emitLine("КонецЦикла;", null, depth);
+    this.emitLine(`${w} = 1;`, null, depth);
+    this.emitLine(`Пока ${w} < ${arr}.Количество() Цикл`, null, depth);
+    this.emitLine(`${l} = 0;`, null, depth + 1);
+    this.emitLine(`Пока ${l} < ${arr}.Количество() Цикл`, null, depth + 1);
+    this.emitLine(`${m} = Мин(${l} + ${w}, ${arr}.Количество());`, null, depth + 2);
+    this.emitLine(`${r} = Мин(${l} + 2 * ${w}, ${arr}.Количество());`, null, depth + 2);
+    this.emitLine(`${i} = ${l};`, null, depth + 2);
+    this.emitLine(`${j} = ${m};`, null, depth + 2);
+    this.emitLine(`${k} = ${l};`, null, depth + 2);
+    this.emitLine(`Пока ${i} < ${m} И ${j} < ${r} Цикл`, null, depth + 2);
+    this.emitLine(
+      `Если ${cmp(`${arr}.Получить(${i})`, `${arr}.Получить(${j})`)} <= 0 Тогда`,
+      null,
+      depth + 3,
+    );
+    this.emitLine(`${buf}.Установить(${k}, ${arr}.Получить(${i}));`, null, depth + 4);
+    this.emitLine(`${i} = ${i} + 1;`, null, depth + 4);
+    this.emitLine("Иначе", null, depth + 3);
+    this.emitLine(`${buf}.Установить(${k}, ${arr}.Получить(${j}));`, null, depth + 4);
+    this.emitLine(`${j} = ${j} + 1;`, null, depth + 4);
+    this.emitLine("КонецЕсли;", null, depth + 3);
+    this.emitLine(`${k} = ${k} + 1;`, null, depth + 3);
+    this.emitLine("КонецЦикла;", null, depth + 2);
+    this.emitLine(`Пока ${i} < ${m} Цикл`, null, depth + 2);
+    this.emitLine(`${buf}.Установить(${k}, ${arr}.Получить(${i}));`, null, depth + 3);
+    this.emitLine(`${i} = ${i} + 1;`, null, depth + 3);
+    this.emitLine(`${k} = ${k} + 1;`, null, depth + 3);
+    this.emitLine("КонецЦикла;", null, depth + 2);
+    this.emitLine(`Пока ${j} < ${r} Цикл`, null, depth + 2);
+    this.emitLine(`${buf}.Установить(${k}, ${arr}.Получить(${j}));`, null, depth + 3);
+    this.emitLine(`${j} = ${j} + 1;`, null, depth + 3);
+    this.emitLine(`${k} = ${k} + 1;`, null, depth + 3);
+    this.emitLine("КонецЦикла;", null, depth + 2);
+    this.emitLine(`${l} = ${r};`, null, depth + 2);
+    this.emitLine("КонецЦикла;", null, depth + 1);
+    this.emitLine(`${t} = ${arr}; ${arr} = ${buf}; ${buf} = ${t};`, null, depth + 1);
+    this.emitLine(`${w} = ${w} * 2;`, null, depth + 1);
+    this.emitLine("КонецЦикла;", null, depth);
   }
 
   /**
