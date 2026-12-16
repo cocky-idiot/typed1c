@@ -173,11 +173,12 @@ export const OBJECT_DEFS: Map<string, ObjectDef> = new Map(
         "коллекцияколонок",
         {
           name: "КоллекцияКолонок",
-          open: true,
           methods: m([
             ["колонки", { returnType: anyObj("КоллекцияКолонок") }],
             ["количество", { returnType: NUM }],
             ["очистить", { returnType: UNDEF }],
+            // Полный набор (Добавить, Вставить, Удалить, Найти, Получить, …)
+            // подтягивается из PLATFORM_METHODS (КоллекцияКолонокТаблицыЗначений).
           ]),
         },
       ],
@@ -268,9 +269,29 @@ function typeFromTypeName(name: string): Type {
   }
   return typeFromName(n);
 }
+/**
+ * Ручные имена нашей модели → имя объекта в синтакс-помощнике (`PLATFORM_METHODS`),
+ * когда они различаются: `КоллекцияКолонок` (наше общее для ТЗ и дерева) ↔
+ * `КоллекцияКолонокТаблицыЗначений`.
+ */
+const PLATFORM_DEF_ALIASES: Record<string, string> = {
+  коллекцияколонок: "КоллекцияКолонокТаблицыЗначений",
+  коллекцияколонокдерева: "КоллекцияКолонокДереваЗначений",
+  коллекциястрокдерева: "КоллекцияСтрокДереваЗначений",
+  индексколлекции: "ИндексыКоллекции",
+};
 for (const [ru] of Object.entries(PLATFORM_METHODS)) {
   const key = ru.toLowerCase();
-  const def = OBJECT_DEFS.get(key);
+  let def = OBJECT_DEFS.get(key);
+  if (!def) {
+    // Обратный поиск по алиасу: ручное имя, для которого это — платформенное.
+    for (const [ours, platformRu] of Object.entries(PLATFORM_DEF_ALIASES)) {
+      if (platformRu.toLowerCase() === key) {
+        def = OBJECT_DEFS.get(ours);
+        break;
+      }
+    }
+  }
   if (!def) continue;
   const info = PLATFORM_METHODS[ru]!;
   for (const [mru, m] of Object.entries(info.methods)) {
