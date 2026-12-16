@@ -188,3 +188,43 @@ test("guard с ранним выходом (`Если … = Неопределе
   check(file, { strict: false }, diagnostics);
   assert.deepEqual(diagnostics.items.map((d) => d.code), []);
 });
+
+test("повторное присваивание уточняет тип: Соответствие → Соответствие<K, V>", () => {
+  const src = `Процедура П(Ключ: Строка)
+	Результат = Новый Соответствие();
+	Результат = Новый Соответствие<Строка, Массив<{ГТД: Строка}>>();
+	Если Результат.Получить(Ключ) = Неопределено Тогда
+		Результат.Вставить(Ключ, Новый Массив<{ГТД: Строка}>());
+	КонецЕсли;
+	Результат.Получить(Ключ).Добавить({ГТД: "x"});
+КонецПроцедуры`;
+  const { file, diagnostics } = parse("t.tsl", src);
+  check(file, { strict: false }, diagnostics);
+  assert.deepEqual(diagnostics.items.map((d) => d.code), []);
+});
+
+test("уточнение типа при переприсваивании: Массив → Массив<T>, пустая Структура → с полями", () => {
+  const src = `Процедура П()
+	М = Новый Массив;
+	М = Новый Массив<Число>();
+	М.Добавить(1);
+	Ч: Число = М.Получить(0);
+	С = Новый Структура;
+	С = Новый Структура("А", 1);
+	Х: Число = С.А;
+КонецПроцедуры`;
+  const { file, diagnostics } = parse("t.tsl", src);
+  check(file, { strict: false }, diagnostics);
+  assert.deepEqual(diagnostics.items.map((d) => d.code), []);
+});
+
+test("переприсваивание другого типа по-прежнему расширяет (union), не уточняет", () => {
+  const src = `Процедура П()
+	Х = Новый Массив;
+	Х = "строка";
+	Пло: Число = Х;
+КонецПроцедуры`;
+  const { file, diagnostics } = parse("t.tsl", src);
+  check(file, { strict: false, compat: true }, diagnostics);
+  assert.ok(diagnostics.items.some((d) => d.code === "W3000"), diagnostics.items.map((d) => `${d.code} ${d.message}`).join(" | "));
+});

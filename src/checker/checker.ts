@@ -144,6 +144,39 @@ function builtinEnumType(key: string): T.StructType | null {
   return enumType;
 }
 
+/**
+ * `valueType` — уточнение (частный случай) `oldType`: список типов тот же
+ * (`Соответствие` → `Соответствие<K, V>`, `Массив` → `Массив<T>`,
+ * `Структура` → `Структура<{…}>`), т.е. повторное присваивание сужает
+ * известный тип переменной, а не расширяет.
+ */
+function isRetypeNarrowing(valueType: T.Type, oldType: T.Type): boolean {
+  if (valueType === oldType) return false;
+  if (T.equalTypes(valueType, oldType)) return false;
+  if (oldType.kind === "Any" || oldType.kind === "Unknown" || oldType.kind === "Union") return false;
+  if (valueType.kind === "Any" || valueType.kind === "Unknown" || valueType.kind === "Union") return false;
+  // Массив/Соответствие/ТаблицаЗначений без параметров → с параметрами.
+  if (oldType.kind === "Collection" && valueType.kind === "Generic") {
+    return oldType.name.toLowerCase() === valueType.name.toLowerCase();
+  }
+  // ТаблицаЗначений (Collection) ↔ QueryResult «ТаблицаЗначений» с колонками.
+  if (oldType.kind === "Collection" && valueType.kind === "QueryResult") {
+    return oldType.name.toLowerCase() === valueType.name.toLowerCase();
+  }
+  if (oldType.kind === "Collection" && valueType.kind === "Collection") {
+    if (oldType.name.toLowerCase() !== valueType.name.toLowerCase()) return false;
+    // Без колонок → с колонками (ТаблицаЗначений<{…}>).
+    return !oldType.columns && !!valueType.columns;
+  }
+  // Пустая/открытая Структура → с известными полями (метаданные/литерал).
+  if (oldType.kind === "Struct" && valueType.kind === "Struct") {
+    return oldType.meta === undefined && valueType.meta === undefined
+      ? oldType.fields.size === 0 && valueType.fields.size > 0
+      : oldType.meta !== undefined && valueType.meta === oldType.meta && oldType.fields.size === 0 && valueType.fields.size > 0;
+  }
+  return false;
+}
+
 /** Ссылочные типы 1С без объекта: `ДокументСсылка`, `СправочникСсылка`, … */
 const REF_TYPE_PREFIXES = new Set([
   "справочникссылка",
@@ -1329,9 +1362,14 @@ export class Checker {
         if (stmt.target.kind === "NameExpression") {
           const key = stmt.target.name.toLowerCase();
           const b = this.lookup(stmt.target.name)!;
-          // В режиме совместимости 1С переменная «набирает» типы: повторное
-          // присваивание другого типа расширяет, а не нарушает.
-          if (this.compat && !isCompatibleSoft(valueType, b.type)) {
+          // Повторное присваивание уточняющего типа (`Соответствие` →
+          // `Соответствие<K, V>`, `Массив` → `Массив<T>`, пустая `Структура`
+          // → с полями) сужает тип переменной.
+          if (isRetypeNarrowing(valueType, b.type)) {
+            b.type = valueType;
+          } else if (this.compat && !isCompatibleSoft(valueType, b.type)) {
+            // В режиме совместимости 1С переменная «набирает» типы: повторное
+            // присваивание другого типа расширяет, а не нарушает.
             b.type = T.union([b.type, valueType]);
           }
           this.flow.vars.set(key, { type: b.type, assigned: true });
@@ -1686,7 +1724,8 @@ export class Checker {
         // без аннотации), а нам нужно ловить только конфликт известных типов.
         const soft = this.compat && isKnownConflict(valueType, b.type);
         this.ensureAssignable(valueType, b.type, target.span, `переменная "${target.name}"`);
-        if (soft) b.type = T.union([b.type, valueType]);
+        if (isRetypeNarrowing(valueType, b.type)) b.type = valueType;
+        else if (soft) b.type = T.union([b.type, valueType]);
         // A bare `X = ...` may *retype* the variable (implicit declaration or
         // an unannotated first assignment). Such a widening is what makes
         // `Сумма = Неопределено; Сумма = Сумма + 1` catchable — report the
