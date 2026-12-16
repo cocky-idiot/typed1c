@@ -541,7 +541,7 @@ export class TypedBslServer {
       // прочие локальные переменные, которые дёшево выводит чекер.
       const lightObs = this.lightObservations(res);
       for (const o of lightObs) {
-        if (identifierAt(typed, o.span.start.offset) !== member.object) continue;
+        if (!observationIsName(typed, o.span, member.object)) continue;
         if (o.type.kind === "Any" || o.type.kind === "Unknown") continue;
         completeKnown = true;
         receiverType = o.type;
@@ -558,7 +558,7 @@ export class TypedBslServer {
     // подчёркивание опечатки делает диагностика, подсказки должны работать.
     if (!receiverType && this.options.decls && this.options.decls.length > 0) {
       for (const o of this.cachedObservationAll(doc.uri, typed)) {
-        if (identifierAt(typed, o.span.start.offset) !== member.object) continue;
+        if (!observationIsName(typed, o.span, member.object)) continue;
         if (o.type.kind === "Any" || o.type.kind === "Unknown") continue;
         completeKnown = true;
         receiverType = o.type;
@@ -1323,11 +1323,24 @@ function observationOf(
   let best: T.Type | null = null;
   for (const o of list) {
     if (o.span.start.offset > offset) continue;
-    if (identifierAt(text, o.span.start.offset) !== name) continue;
+    if (!observationIsName(text, o.span, name)) continue;
     if (o.type.kind === "Any" || o.type.kind === "Unknown") continue;
     best = o.type; // наблюдения идут в порядке обхода — последнее до курсора
   }
   return best;
+}
+
+/**
+ * Наблюдение относится к самому имени `name` (span ровно на имени), а не к
+ * выражению, которое с него начинается (`Имя.Метод(…)` → span от имени до
+ * конца вызова, тип — результат вызова, напр. `Неопределено`). Иначе такие
+ * наблюдения перетирают тип переменной (и в подсказке после `Имя.` тип
+ * становится `Неопределено`, членов нет).
+ */
+function observationIsName(text: string, span: Span, name: string): boolean {
+  const start = span.start.offset;
+  if (identifierAt(text, start) !== name) return false;
+  return span.end.offset === start + name.length;
 }
 
 /** Диапазон идентификатора под позицией (для подчёркивания в hover). */

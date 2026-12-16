@@ -335,3 +335,52 @@ test("completion: `Справочники.` работает после complete
   const text = "Процедура П()\n\tХ = Справочники.\nКонецПроцедуры";
   assert.deepEqual(completionLabels(conn, text, 1, "\tХ = Справочники.".length), ["Номенклатура", "Склады"]);
 });
+
+// ===== observationOf: тип переменной не перетирается выражением `Имя.Метод(…)` =====
+
+test("completion: `Объект.` после вызова `Объект.Метод(…)` — тип переменной, а не Неопределено", () => {
+  const { conn } = setup();
+  const text = [
+    "Процедура П()",
+    "\tМассивРезультатов = Новый Массив();",
+    "\tПока Истина Цикл",
+    "\t\tМассивРезультатов.Добавить({ Номенклатура: 1 });",
+    "\tКонецЦикла;",
+    "\tМассивРезультатов.",
+    "КонецПроцедуры",
+  ].join("\n");
+  conn.notify("textDocument/didOpen", { textDocument: { uri: URI, version: 1, text } });
+  conn.request("textDocument/completion", {
+    textDocument: { uri: URI },
+    position: { line: 5, character: "\tМассивРезультатов.".length },
+  });
+  const res = conn.sent[conn.sent.length - 1] as JsonRpcResponse;
+  const labels = ((res.result as { items?: { label: string }[] })?.items ?? []).map((i) => i.label);
+  assert.ok(labels.includes("Добавить"), labels.join(","));
+  assert.ok(labels.includes("Сортировать"), labels.join(","));
+});
+
+test("completion: `Объект.` после вложенной функции и вызова `Объект.Метод(…)` — методы Объекта", () => {
+  const { conn } = setup();
+  const text = [
+    "Процедура П()",
+    "\tМассивРезультатов = Новый Массив();",
+    "\tПока Истина Цикл",
+    "\t\tМассивРезультатов.Добавить({ А: 1 });",
+    "\tКонецЦикла;",
+    "\tФункция ДатаГТД(НомерГТД: Строка)",
+    "\t\tВозврат НомерГТД;",
+    "\tКонецФункции;",
+    "\tМассивРезультатов.",
+    "\tМассивРезультатов.Сортировать((a, b) => 0);",
+    "КонецПроцедуры",
+  ].join("\n");
+  conn.notify("textDocument/didOpen", { textDocument: { uri: URI, version: 1, text } });
+  conn.request("textDocument/completion", {
+    textDocument: { uri: URI },
+    position: { line: 8, character: "\tМассивРезультатов.".length },
+  });
+  const res = conn.sent[conn.sent.length - 1] as JsonRpcResponse;
+  const labels = ((res.result as { items?: { label: string }[] })?.items ?? []).map((i) => i.label);
+  assert.ok(labels.includes("Добавить"), labels.join(","));
+});
