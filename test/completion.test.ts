@@ -64,8 +64,3 @@ test("Ctrl+Space по недописанному имени: локальные 
   assert.ok(names.includes("МассивРезультатов"), names.join(","));
   assert.deepEqual(filterByPrefix(moduleNames(file, at), "МассивРез").map((n) => n.label), ["МассивРезультатов"]);
 });
-
-test("memberPrefixAt: пробел после точки (`МассивРезультатов. ` / `. Д`) — тоже члены", () => {
-  assert.deepEqual(memberPrefixAt("МассивРезультатов. ", "МассивРезультатов. ".length), { object: "МассивРезультатов", prefix: "" });
-  assert.deepEqual(memberPrefixAt("МассивРезультатов. Д", "МассивРезультатов. Д".length), { object: "МассивРезультатов", prefix: "Д" });
-});

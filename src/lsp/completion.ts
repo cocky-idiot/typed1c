@@ -27,10 +27,8 @@ export function memberPrefixAt(
   offset: number,
 ): { object: string; prefix: string } | null {
   const before = source.slice(0, offset);
-  // `Имя.Часть`, а также `Имя. Часть` / `Имя. ` (пробелы после точки допустимы:
-  // в 1С пробел перед точкой/после неё не ломает обращение к члену, и
-  // пользователь часто набирает `Объект. ` — подсказки должны быть по членам).
-  const m = /([A-Za-zА-Яа-яЁё_][A-Za-zА-Яа-яЁё0-9_]*)\.\s*([A-Za-zА-Яа-яЁё_0-9]*)$/.exec(before);
+  // `Имя.Часть` в идентификаторе; ищем последнюю `.`
+  const m = /([A-Za-zА-Яа-яЁё_][A-Za-zА-Яа-яЁё0-9_]*)\.([A-Za-zА-Яа-яЁё_0-9]*)$/.exec(before);
   if (!m) return null;
   return { object: m[1]!, prefix: m[2]! };
 }
