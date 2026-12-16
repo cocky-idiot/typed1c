@@ -2917,6 +2917,10 @@ export class Checker {
       );
       const known = recv.members.filter((m) => m.kind !== "Any" && m.kind !== "Unknown" && m.kind !== "Undefined");
       if (dynamicish) {
+        // Если в объединении есть `Любой` — значение динамическое: член
+        // может быть у любого типа (например, `Соответствие.Получить(Ключ)`
+        // → `Любой | Неопределено`), это не варнинг.
+        if (recv.members.some((m) => m.kind === "Any")) return;
         // Проверяем, что член есть хотя бы у одного известного члена.
         const anyKnown = known.some((m) => this.propertyTypeFor(m, member) !== null || methodsFor(m).has(member.toLowerCase()));
         if (!anyKnown) {
@@ -3389,6 +3393,12 @@ export class Checker {
 
   private elementType(t: T.Type): T.Type {
     if (t.kind === "Generic") return t.args[0] ?? T.ANY;
+    if (t.kind === "QueryResult") {
+      // `ТаблицаЗначений<{…}>` / `Выборка<{…}>` из запроса: элемент цикла —
+      // строка таблицы / строка выборки с теми же колонками.
+      const name = t.name.toLowerCase() === "выборкаизрезультатазапроса" ? "ВыборкаИзРезультатаЗапроса" : t.name;
+      return { kind: "QueryResult", name, columns: t.columns };
+    }
     if (t.kind === "Collection") {
       // Строка `ТаблицаЗначений` с известными колонками (как `Т.Добавить()`).
       if (t.columns) return { kind: "Collection", name: "СтрокаТаблицыЗначений", columns: t.columns };

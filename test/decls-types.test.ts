@@ -100,3 +100,38 @@ test("методы вида без объектов в декларациях: �
   const errs = diagnostics.items.filter((x) => x.code === "E3031" || x.code === "E3033" || x.code === "W3105" || x.code === "W3101");
   assert.equal(errs.length, 0, errs.map((e) => `${e.code} ${e.message}`).join(" | "));
 });
+
+test("Для Каждого по выгруженной таблице значений — строка с колонками из запроса", () => {
+  const qc = (t: string) => ({
+    columns: [...t.matchAll(/(\p{L}+)\.(\p{L}+)\s+КАК\s+(\p{L}+)/gu)].map((m) => ({
+      name: m[3]!,
+      type: { kind: "primitive" as const, name: "Строка" as const },
+    })),
+  });
+  const src = `Функция П()
+	Запрос = Новый Запрос("ВЫБРАТЬ Т.Номенклатура КАК Номенклатура, Т.ГТД КАК ГТД ИЗ РегистрСведений.ОстаткиГТД КАК Т");
+	ТЗ = Запрос.Выполнить().Выгрузить();
+	Результат = Новый Соответствие<Строка, Массив<{ГТД: Строка}>>();
+	Для Каждого Стр Из ТЗ Цикл
+		Ключ: Строка = Стр.Номенклатура;
+		Если Результат.Получить(Ключ) = Неопределено Тогда
+			Результат.Вставить(Ключ, Новый Массив<{ГТД: Строка}>());
+		КонецЕсли;
+		Результат.Получить(Ключ).Добавить({ГТД: Стр.ГТД});
+	КонецЦикла;
+	Возврат 1;
+КонецФункции`;
+  const { file, diagnostics } = parse("t.tsl", src);
+  check(file, { strict: false, queryColumns: qc } as never, diagnostics);
+  assert.deepEqual(diagnostics.items.map((d) => d.code), []);
+});
+
+test("Соответствие.Получить(Ключ).Добавить(…) без generic — без W3080 (Любой | Неопределено)", () => {
+  const src = `Процедура П()
+	Р = Новый Соответствие();
+	Р.Получить("а").Добавить(1);
+КонецПроцедуры`;
+  const { file, diagnostics } = parse("t.tsl", src);
+  check(file, { strict: false }, diagnostics);
+  assert.deepEqual(diagnostics.items.map((d) => d.code), []);
+});
