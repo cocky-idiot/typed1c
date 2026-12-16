@@ -1256,25 +1256,33 @@ function completeForCompletion(text: string, line: number, char: number): string
   const prefix = current.slice(0, char);
   const quotes = (prefix.match(/"/g) ?? []).length;
   if (quotes % 2 === 1 || prefix.trimEnd().endsWith("//")) return text;
-  // Несколько мест с неполным выражением (`Числа.`, `Н.`, …) ломают модуль
-  // целиком: разбор идёт сверху и бросает все объявления после первой ошибки.
-  // Поэтому дополняем не только строку курсора, а все такие строки.
-  const broken = /[.),]+\s*$|[A-Za-zА-Яа-яЁё0-9_]+\.\s*$/u;
+  // Строка, обрывающаяся на недописанный член (`Числа.`, `Ключи = ЧХ.`,
+  // `Ключи = ЧХ.На`, `Возврат Числа.`), ломает разбор модуля (и теряет
+  // объявления после неё). Дописать ` Неопределено;` нельзя — в 1С пробел
+  // после точки допустим, и получится член `Неопределено` (`ЧХ.Неопределено`),
+  // а для `ЧислоЖоп: 3,` (поле литерала структуры) дописывание вообще
+  // разрушает разбор. Поэтому такие строки закрываем `;`, убрав голую
+  // точку в конце: `ЧХ.` → `ЧХ;`, `ЧХ.На` → `ЧХ.На;`.
+  // Прочие строки (запятые/скобки многострочных выражений) не трогаем.
+  const memberBroken = /\.\s*[A-Za-zА-Яа-яЁё0-9_]*\s*$/u;
   for (let i = 0; i < lines.length; i++) {
     const l = lines[i] ?? "";
-    if (i === line) {
-      lines[i] = l + " Неопределено;";
-      continue;
+    if (i !== line) {
+      const t = l.trimEnd();
+      if (t === "" || t.startsWith("//") || t.endsWith(";") || t.endsWith("Тогда") || t.endsWith("Цикл") ||
+          /^(Конец|Иначе|Исключение|Процедура|Функция|#|&)/iu.test(t)) {
+        continue;
+      }
     }
     const trimmed = l.trimEnd();
-    if (trimmed === "" || trimmed.startsWith("//") || trimmed.endsWith(";") || trimmed.endsWith("Тогда") ||
-        trimmed.endsWith("Цикл") || /^(Конец|Иначе|Исключение|Процедура|Функция|#|&)/iu.test(trimmed)) {
-      continue;
-    }
-    if (broken.test(trimmed)) lines[i] = l + " Неопределено;";
+    if (!memberBroken.test(trimmed)) continue;
+    const noDot = /\.\s*$/.test(trimmed) ? trimmed.replace(/\.\s*$/, "") : trimmed;
+    lines[i] = l.slice(0, l.indexOf(trimmed)) + noDot + ";";
   }
   return lines.join("\n");
 }
+
+
 
 /**
  * Тип переменной `name` из наблюдений: ближайшее перед позицией наблюдение
