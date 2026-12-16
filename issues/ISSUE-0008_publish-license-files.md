@@ -1,6 +1,6 @@
 ---
 type: feature
-status: open
+status: closed
 ---
 
 # ISSUE-0008 — Публикация: LICENSE и files в package.json
@@ -23,3 +23,7 @@ status: open
 
 - `npm pack` содержит только `dist/` и README.
 - `npm publish --dry-run` проходит.
+
+## Закрыто
+
+2026-12-16: `LICENSE` (MIT), `files` (dist/src, README, LICENSE, typed_bsl.md, генератор), `license`/`author`/`repository`/`homepage`/`bugs`/`keywords` в `package.json` и расширении; `npm publish --dry-run` проходит.

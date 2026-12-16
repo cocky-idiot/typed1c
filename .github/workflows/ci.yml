@@ -1,0 +1,39 @@
+name: CI
+
+on:
+  push:
+    branches: [master, main]
+  pull_request:
+
+jobs:
+  build:
+    name: Сборка, тесты и .vsix
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+          cache: npm
+
+      - name: Установка зависимостей (typed1c)
+        run: npm ci
+
+      # В CI нет установленной 1С: берём снимок данных платформенных методов
+      # из test/fixtures (локально их генерирует prebuild из shcntx_ru.hbk).
+      - name: Данные платформы (снимок из test/fixtures)
+        run: cp test/fixtures/platform-methods-data.ts src/checker/platform-methods-data.ts
+
+      - name: Сборка (dist/)
+        run: npm run build
+
+      - name: Тесты
+        run: node --test dist/test/
+
+      - name: Сборка VS Code-расширения (.vsix)
+        run: |
+          cd vscode/typed-bsl
+          # lock-файл пуст (зависимости ставились вручную), поэтому npm install
+          npm install --no-audit --no-fund
+          npx --yes @vscode/vsce package --out /tmp/typed-bsl.vsix

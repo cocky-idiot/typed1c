@@ -124,5 +124,13 @@
     "@vscode/vsce": "^3.0.0"
   },
   "license": "MIT",
-  "author": "Tirle Golb"
+  "author": "Tirle Golb",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/tirlegolb/typed1c.git"
+  },
+  "homepage": "https://github.com/tirlegolb/typed1c#readme",
+  "bugs": {
+    "url": "https://github.com/tirlegolb/typed1c/issues"
+  }
 }

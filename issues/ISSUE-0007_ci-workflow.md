@@ -1,6 +1,6 @@
 ---
 type: feature
-status: open
+status: closed
 ---
 
 # ISSUE-0007 — CI: сборка, тесты и .vsix в GitHub Actions
@@ -24,3 +24,7 @@ Workflow `.github/workflows/ci.yml`:
 
 - PR не проходит без зелёного CI.
 - Сборка `.vsix` воспроизводится в CI.
+
+## Закрыто
+
+2026-12-16: `.github/workflows/ci.yml` — npm ci → снимок платформенных данных из `test/fixtures/platform-methods-data.ts` → `npm run build` → тесты → сборка `.vsix`.
