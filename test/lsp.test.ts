@@ -228,3 +228,54 @@ test("без --decls code action не предлагается", () => {
   const res = conn.sent[conn.sent.length - 1] as JsonRpcResponse;
   assert.deepEqual(res.result, []);
 });
+
+// ===== комплит по колонкам ТаблицаЗначений =====
+
+test("completion: НовСтрока. подсказывает колонки из Колонки.Добавить", () => {
+  const { conn } = setup();
+  const text = [
+    "Процедура П()",
+    "\tТабЗнКоманды = Новый ТаблицаЗначений;",
+    '\tТабЗнКоманды.Колонки.Добавить("Идентификатор");',
+    '\tТабЗнКоманды.Колонки.Добавить("Использование");',
+    '\tТабЗнКоманды.Колонки.Добавить("Представление");',
+    "\tНовСтрока = ТабЗнКоманды.Добавить();",
+    "\tНовСтрока.",
+    "КонецПроцедуры",
+  ].join("\n");
+  conn.notify("textDocument/didOpen", { textDocument: { uri: URI, version: 1, text } });
+  conn.request("textDocument/completion", {
+    textDocument: { uri: URI },
+    position: { line: 6, character: "\tНовСтрока.".length },
+  });
+  const res = conn.sent[conn.sent.length - 1] as JsonRpcResponse;
+  const items = (res.result as { items: { label: string; kind: number }[] }).items;
+  const labels = items.map((i) => i.label);
+  for (const label of ["Идентификатор", "Использование", "Представление"]) {
+    assert.ok(labels.includes(label), labels.join(","));
+  }
+  const ident = items.find((i) => i.label === "Идентификатор") as { kind: number };
+  assert.equal(ident.kind, 5, "колонка — поле (CompletionItemKind.Field)");
+});
+
+test("hover: тип НовСтрока — строка таблицы с колонками", () => {
+  const { conn } = setup();
+  const text = [
+    "Процедура П()",
+    "\tТ = Новый ТаблицаЗначений;",
+    '\tТ.Колонки.Добавить("Код");',
+    "\tСтр = Т.Добавить();",
+    "\tСообщить(Стр.Код);",
+    "КонецПроцедуры",
+  ].join("\n");
+  conn.notify("textDocument/didOpen", { textDocument: { uri: URI, version: 1, text } });
+  // Наведение на `Стр` в присваивании.
+  conn.request("textDocument/hover", {
+    textDocument: { uri: URI },
+    position: { line: 3, character: 3 },
+  });
+  const res = conn.sent[conn.sent.length - 1] as JsonRpcResponse;
+  assert.ok(res.result, "hover должен вернуть тип");
+  const value = (res.result as { contents: { value: string } }).contents.value;
+  assert.match(value, /СтрокаТаблицыЗначений<\{.*Код/);
+});

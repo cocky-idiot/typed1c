@@ -56,10 +56,16 @@ export function membersOf(type: T.Type): CompletionItem[] {
       detail: `(${params}) → ${ret}`,
     });
   }
-  // Поля структур — как свойства, в исходном написании (methodsFor даёт
-  // ключи в нижнем регистре, поэтому добавляем с `f.name`).
+  // Поля структур и колонки строк таблицы значений — как свойства, в
+  // исходном написании (methodsFor даёт ключи в нижнем регистре, поэтому
+  // добавляем с `f.name`).
   if (type.kind === "Struct") {
     for (const f of type.fields.values()) {
+      out.push({ label: f.name, kind: KIND_FIELD, detail: T.typeToString(f.type) });
+    }
+  }
+  if (type.kind === "Collection" && type.name.toLowerCase() === "строкатаблицызначений" && type.columns) {
+    for (const f of type.columns.fields.values()) {
       out.push({ label: f.name, kind: KIND_FIELD, detail: T.typeToString(f.type) });
     }
   }

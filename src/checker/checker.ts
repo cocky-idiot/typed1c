@@ -921,8 +921,12 @@ export class Checker {
     }
   }
 
-  private elementOfType(t: T.Type): T.Type {    if (t.kind === "Generic") return t.args[0] ?? T.ANY;
-    if (t.kind === "Collection") return t.element ?? T.ANY;
+  private elementOfType(t: T.Type): T.Type {
+    if (t.kind === "Generic") return t.args[0] ?? T.ANY;
+    if (t.kind === "Collection") {
+      if (t.columns) return { kind: "Collection", name: "СтрокаТаблицыЗначений", columns: t.columns };
+      return t.element ?? T.ANY;
+    }
     return T.ANY;
   }
 
@@ -1965,6 +1969,8 @@ export class Checker {
   }
 
   private propertyTypeFor(objT: T.Type, prop: string): T.Type | null {
+    // `ТаблицаЗначений.Колонки` и прочие свойства платформенного объекта —
+    // методические (не поля-колонки).
     if (objT.kind === "Struct") {
       const field = objT.fields.get(prop.toLowerCase());
       if (!field) return null;
@@ -1974,6 +1980,12 @@ export class Checker {
     if (objT.kind === "QueryResult") {
       return queryColumnType(objT.columns, prop);
     }
+    // Строка таблицы значений с известными колонками: поля-колонки.
+    if (objT.kind === "Collection" && objT.name.toLowerCase() === "строкатаблицызначений" && objT.columns) {
+      const field = objT.columns.fields.get(prop.toLowerCase());
+      return field ? (field.optional ? T.union([field.type, T.UNDEFINED]) : field.type) : null;
+    }
+    // `ТаблицаЗначений` с известными колонками: `.Колонки` и т.п. — методы.
     // `Запрос` без известного текста: `Результат = Запрос.Выполнить()` и т.п.
     if (objT.kind === "Collection" && objT.name.toLowerCase() === "запрос") {
       const known = this.queryTextTypes.get(prop.toLowerCase());
@@ -1988,6 +2000,21 @@ export class Checker {
   }
 
   private checkPropertyWrite(objT: T.Type, prop: string, valueType: T.Type, span: Span): void {
+    if (objT.kind === "Collection" && objT.name.toLowerCase() === "строкатаблицызначений" && objT.columns) {
+      // Строка таблицы значений с известными колонками: опечатка в колонке —
+      // ошибка (как у структуры с известным составом).
+      const field = objT.columns.fields.get(prop.toLowerCase());
+      if (!field) {
+        this.diagnostics.error(
+          span,
+          `СтрокаТаблицыЗначений не содержит колонки "${prop}" (колонки: ${[...objT.columns.fields.values()].map((f) => f.name).join(", ") || "нет"})`,
+          "E3032",
+        );
+        return;
+      }
+      if (field.type.kind !== "Any") this.ensureAssignable(valueType, field.type, span, `колонка "${prop}"`);
+      return;
+    }
     if (objT.kind === "Struct") {
       const field = objT.fields.get(prop.toLowerCase());
       if (!field) {
@@ -2258,6 +2285,18 @@ export class Checker {
             if (recvT.kind === "Struct" && this.isStructPlatformMethod(prop)) {
               this.noteStructInsert(e.callee.object, e.args);
               return recvT;
+            }
+            // `Таблица.Колонки.Добавить("Имя")` — запоминаем колонки таблицы.
+            if (prop === "добавить" && e.callee.object.kind === "PropertyAccessExpression") {
+              const ownerT = this.inferExprType(e.callee.object.object);
+              const ownerName = collectionName(ownerT);
+              if (
+                ownerName === "таблицазначений" &&
+                e.callee.object.property.toLowerCase() === "колонки" &&
+                ownerT.kind === "Collection"
+              ) {
+                this.noteTableColumn(ownerT, e.args);
+              }
             }
             this.checkCallArgsSig(meth, argTypes, e.span);
             if (meth.specialize) {
@@ -2685,6 +2724,22 @@ export class Checker {
     }
   }
 
+  /**
+   * `Таблица.Колонки.Добавить("Имя")` — колонка появляется в схеме таблицы.
+   * Тип колонки известен только если второй аргумент — аннотация-описание
+   * (`Новый ОписаниеТипов("Число")` не разбираем) — остаётся `Любой`.
+   */
+  private noteTableColumn(table: T.CollectionType, args: A.Expr[]): void {
+    const nameArg = args[0];
+    if (!nameArg || nameArg.kind !== "StringLiteral") return;
+    const name = nameArg.value.trim();
+    if (name.length === 0) return;
+    if (!table.columns) table.columns = { kind: "Struct", fields: new Map() };
+    const key = name.toLowerCase();
+    if (table.columns.fields.has(key)) return;
+    table.columns.fields.set(key, { name, key, type: T.ANY, optional: false });
+  }
+
   /** Методы `Структуры`, которых нет в минимальной модели. */
   private isStructPlatformMethod(prop: string): boolean {
     return ["вставить", "удалить", "свойство", "очистить", "скопировать", "вставить"].includes(prop);
@@ -2695,7 +2750,10 @@ export class Checker {
 
   private elementOf(t: T.Type): T.Type {
     if (t.kind === "Generic") return t.args[0] ?? T.ANY;
-    if (t.kind === "Collection") return t.element ?? T.ANY;
+    if (t.kind === "Collection") {
+      if (t.columns) return { kind: "Collection", name: "СтрокаТаблицыЗначений", columns: t.columns };
+      return t.element ?? T.ANY;
+    }
     return T.ANY;
   }
 
@@ -2788,6 +2846,16 @@ export class Checker {
         return;
       }
       if (recv.members.every((m) => m.kind === "Never")) return;
+    }
+    if (recv.kind === "Collection" && recv.name.toLowerCase() === "строкатаблицызначений" && recv.columns) {
+      // Колонки `ТаблицаЗначений` known из `Колонки.Добавить("…")` (или
+      // выгрузки запроса): как у структуры с известным составом.
+      this.diagnostics.error(
+        span,
+        `СтрокаТаблицыЗначений не содержит ${what} "${member}" (колонки: ${[...recv.columns.fields.values()].map((f) => f.name).join(", ") || "нет"})`,
+        isCall ? "E3031" : "E3032",
+      );
+      return;
     }
     if (recv.kind === "Struct") {
       // Тип из деклараций, которого нет среди резолвящихся псевдонимов
@@ -3210,7 +3278,11 @@ export class Checker {
 
   private elementType(t: T.Type): T.Type {
     if (t.kind === "Generic") return t.args[0] ?? T.ANY;
-    if (t.kind === "Collection") return t.element ?? T.ANY;
+    if (t.kind === "Collection") {
+      // Строка `ТаблицаЗначений` с известными колонками (как `Т.Добавить()`).
+      if (t.columns) return { kind: "Collection", name: "СтрокаТаблицыЗначений", columns: t.columns };
+      return t.element ?? T.ANY;
+    }
     return T.ANY;
   }
 

@@ -795,10 +795,18 @@ export class TypedBslServer {
     this.warmObservations(doc.uri, doc.version, doc.text);
 
     // 2) По имени: аннотация параметра/переменной, функция модуля.
+    //    `СтрокаТаблицыЗначений` из наблюдений чекера (с колонками из
+    //    `Колонки.Добавить`) точнее, чем «без колонок» из legacy-инференса:
+    //    показываем подробный тип, если он есть в наблюдениях.
     const legacy = inferTypeAt(res.file, offset);
     if (legacy) {
+      let type = legacy.type;
+      if (legacy.type === "СтрокаТаблицыЗначений") {
+        const withCols = this.typeAt(text, offset, res);
+        if (withCols) type = withCols.type;
+      }
       return {
-        contents: { kind: "markdown", value: `**${legacy.name}**: \`${legacy.type}\`` },
+        contents: { kind: "markdown", value: `**${legacy.name}**: \`${type}\`` },
         range: spanToRange(legacy.span),
       };
     }

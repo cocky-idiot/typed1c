@@ -169,7 +169,17 @@ export function methodsFor(base: Type): Map<string, MethodSig> {
     return m;
   }
   // `СтрокаТаблицыЗначений` без схемы — колонки известны только в рантайме.
-  if (base.kind === "Collection" && base.name.toLowerCase() === "строкатаблицызначений" && !base.element) {
+  // С известными колонками (`ТаблицаЗначений<{…}>`) поля-колонки — как у
+  // структуры, плюс методы строки таблицы (Владелец и прочее из
+  // синтакс-помощника).
+  if (base.kind === "Collection" && base.name.toLowerCase() === "строкатаблицызначений") {
+    if (base.columns) {
+      for (const f of base.columns.fields.values()) {
+        m.set(f.name.toLowerCase(), { returnType: f.optional ? T.union([f.type, T.UNDEFINED]) : f.type });
+      }
+      const all = objectMethodsFor("СтрокаТаблицыЗначений");
+      if (all) for (const [k, v] of all) if (!m.has(k)) m.set(k, v);
+    }
     return m;
   }
   // `Структура` field access wins over the generic collection methods.
@@ -179,6 +189,23 @@ export function methodsFor(base: Type): Map<string, MethodSig> {
         returnType: f.optional ? T.union([f.type, T.UNDEFINED]) : f.type,
       });
     }
+  }
+  // `ТаблицаЗначений` с известными колонками: строки знают свои колонки.
+  if (
+    (base.kind === "Collection" || base.kind === "Generic") &&
+    base.name.toLowerCase() === "таблицазначений" &&
+    base.kind === "Collection" &&
+    base.columns
+  ) {
+    const row: T.Type = { kind: "Collection", name: "СтрокаТаблицыЗначений", columns: base.columns };
+    m.set("добавить", { returnType: row });
+    m.set("вставить", { returnType: row, params: [T.NUMBER] });
+    m.set("получить", { returnType: row, params: [T.NUMBER] });
+    m.set("найти", { returnType: T.union([row, T.UNDEFINED]), params: [T.ANY, T.STRING, T.ANY] });
+    // Полный список методов (НайтиСтроки, Удалить, Сдвинуть, …).
+    const all = objectMethodsFor("ТаблицаЗначений");
+    if (all) for (const [k, v] of all) if (!m.has(k)) m.set(k, v);
+    return m;
   }
   // Platform objects (Запрос, ТаблицаЗначений, ДеревоЗначений, Файл, ...).
   const objKind = objectKindOf(base);

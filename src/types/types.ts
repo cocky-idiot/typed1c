@@ -78,6 +78,11 @@ export interface CollectionType {
   name: string;
   /** Element type for inferred collections (e.g. Массив<Число>). */
   element?: Type;
+  /**
+   * Колонки `ТаблицаЗначений`, известные из `Колонки.Добавить("Имя")`
+   * (или из выгрузки запроса): `Строка = ТЗ.Добавить()` получает поля-колонки.
+   */
+  columns?: StructType;
 }
 
 export interface StructField {
@@ -160,7 +165,10 @@ export function equalTypes(a: Type, b: Type): boolean {
     }
     case "Collection": {
       const c = b as CollectionType;
-      return a.name.toLowerCase() === c.name.toLowerCase();
+      if (a.name.toLowerCase() !== c.name.toLowerCase()) return false;
+      if (a.columns === undefined && c.columns === undefined) return true;
+      if (a.columns === undefined || c.columns === undefined) return false;
+      return equalTypes(a.columns, c.columns);
     }
     case "Struct": {
       const s = b as StructType;
@@ -307,8 +315,16 @@ export function typeToString(t: Type): string {
       return "Никогда";
     case "Generic":
       return `${t.name}<${t.args.map(typeToString).join(", ")}>`;
-    case "Collection":
+    case "Collection": {
+      // Колонки известны и у `ТаблицаЗначений`, и у `СтрокаТаблицыЗначений`.
+      if (t.columns) {
+        const fields = [...t.columns.fields.values()]
+          .map((f) => `${f.name}: ${typeToString(f.type)}`)
+          .join(", ");
+        return `${t.name}<{ ${fields} }>`;
+      }
       return t.element ? `${t.name}<${typeToString(t.element)}>` : t.name;
+    }
     case "QueryResult": {
       const fields = [...t.columns.fields.values()]
         .map((f) => `${f.name}: ${typeToString(f.type)}`)
