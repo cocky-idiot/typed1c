@@ -1513,14 +1513,22 @@ export class Checker {
       this.flow = bodyState;
       const entry = cloneState(bodyState);
       this.checkBody(branch.body);
-      if (this.flow.reachable) results.push({ state: this.flow, exits: false, fall: true });
-      else results.push({ state: entry, exits: true, fall: true });
+      // `Если Р.Получить(Ключ) = Неопределено Тогда Р.Вставить(Ключ, …)
+      //   КонецЕсли` — после ветки (и во `Иначе`) `Р.Получить(Ключ)` уже не
+      // `Неопределено`: в ветке `Тогда` ключ вставлен.
+      const guarded = this.guardedCallsOfIf(stmt, branch, entry, branch.condition);
+      if (this.flow.reachable) {
+        const bodyStateAfter = this.applyGuardedTypes(cloneState(this.flow), guarded);
+        results.push({ state: bodyStateAfter, exits: false, fall: true });
+      } else {
+        results.push({ state: entry, exits: true, fall: true });
+      }
       this.flow = saved;
 
       // The continuation of the `ИначеЕсли` chain is the cumulative
       // conjunction of the negations of all preceding conditions. Apply each
       // next condition's narrowing on top of the already-narrowed state.
-      running = this.narrowStateFrom(running, branch.condition, true);
+      running = this.applyGuardedTypes(this.narrowStateFrom(running, branch.condition, true), guarded);
     }
 
     if (stmt.elseBody) {
@@ -1546,6 +1554,51 @@ export class Checker {
     }
     merged.reachable = true;
     this.flow = merged;
+  }
+
+  /**
+   * Guard-сужение: `Если X = Неопределено Тогда Объект.Вставить(Арг, …)
+   * КонецЕсли`, где `X` — вызов `Объект.Получить(Арг)` (тот же нормализованный
+   * ключ). Возвращает пары «ключ вызова → тип без `Неопределено`».
+   * Пусто — если в ветке `Тогда` нет `Вставить` с тем же ключом или условие
+   * не `= Неопределено` для вызова.
+   */
+  private guardedCallsOfIf(
+    stmt: A.IfStatement,
+    branch: A.IfBranch,
+    entry: FlowState,
+    cond: A.Expr,
+  ): Map<string, T.Type> {
+    void stmt;
+    const out = new Map<string, T.Type>();
+    // Только простое `X = Неопределено` (не `Или`/`И`/отрицание) — иначе
+    // гарантий нет.
+    if (cond.kind !== "BinaryExpression" || cond.operator !== "=") return out;
+    const call =
+      cond.left.kind === "UndefinedLiteral"
+        ? cond.right
+        : cond.right.kind === "UndefinedLiteral"
+          ? cond.left
+          : null;
+    if (!call || call.kind !== "CallExpression") return out;
+    const key = callPathOf(call);
+    if (!key) return out;
+    // В ветке `Тогда` должен быть `Объект.Вставить(Арг, …)` с тем же ключом.
+    if (!bodyInsertsKey(branch.body, key)) return out;
+    // Тип значения `Получить` до сужения (в state входа в ветку).
+    const before = this.withFlow(cloneState(entry), () => this.checkExpr(call));
+    const narrowed = removeUndefined(before);
+    if (narrowed.kind !== "Never") out.set(key, narrowed);
+    return out;
+  }
+
+  /** Занести guard-сужение в paths состояния (перекрывает прежнее сужение). */
+  private applyGuardedTypes(state: FlowState, guarded: Map<string, T.Type>): FlowState {
+    if (guarded.size === 0) return state;
+    const paths = new Map(state.paths ?? []);
+    for (const [k, t] of guarded) paths.set(k, { type: t, assigned: true });
+    if (paths.size > 0) state.paths = paths;
+    return state;
   }
 
   /** Narrow from an explicit base state (used for `ИначеЕсли` chains). */
@@ -2089,7 +2142,14 @@ export class Checker {
   // ===== expressions =====
 
   private checkExpr(e: A.Expr): T.Type {
-    const observed = this.checkExprCore(e);
+    let observed = this.checkExprCore(e);
+    // Guard-сужение вызова (`Если Р.Получить(К) = Неопределено Тогда
+    // Р.Вставить(К, …) КонецЕсли` → после `КонецЕсли` тип без `Неопределено`).
+    if (e.kind === "CallExpression") {
+      const key = callPathOf(e);
+      const narrowed = key ? this.flow.paths?.get(key) : undefined;
+      if (narrowed) observed = narrowed.type;
+    }
 
     // Поле выборки уже записано своим диапазоном — не перекрываем его
     // типом всего выражения (`Выборка.Артикул`).
@@ -2917,10 +2977,6 @@ export class Checker {
       );
       const known = recv.members.filter((m) => m.kind !== "Any" && m.kind !== "Unknown" && m.kind !== "Undefined");
       if (dynamicish) {
-        // Если в объединении есть `Любой` — значение динамическое: член
-        // может быть у любого типа (например, `Соответствие.Получить(Ключ)`
-        // → `Любой | Неопределено`), это не варнинг.
-        if (recv.members.some((m) => m.kind === "Any")) return;
         // Проверяем, что член есть хотя бы у одного известного члена.
         const anyKnown = known.some((m) => this.propertyTypeFor(m, member) !== null || methodsFor(m).has(member.toLowerCase()));
         if (!anyKnown) {
@@ -2928,6 +2984,19 @@ export class Checker {
             span,
             `Тип ${T.typeToString(recv)}: ${what} "${member}" не проверен (есть «Любой»/`+
               `«Неопределено»)`,
+            "W3080",
+          );
+          return;
+        }
+        // Член есть у известного члена, но в объединении есть `Неопределено`
+        // (например, `Соответствие.Получить(Ключ)` без проверки / опциональное
+        // поле) — в рантайме `Неопределено.Метод()` — ошибка: предупреждаем
+        // мягко (в strict — как обычно). Guard-сужение (`Если … = Неопределено
+        // Тогда … Вставить … КонецЕсли`) уже убрало `Неопределено` из типа.
+        if (recv.members.some((m) => m.kind === "Undefined")) {
+          this.diagnostics.warning(
+            span,
+            `Тип ${T.typeToString(recv)}: может быть «Неопределено», ${what} "${member}" не проверен`,
             "W3080",
           );
         }
@@ -3430,17 +3499,37 @@ export class Checker {
       if (narrowedType) return narrowedType;
       return this.lookup(name)?.type;
     };
-    // Имя или путь `Объект.Свойство`, к которому применяется сужение.
-    const narrowableTarget = (expr: A.Expr): { name: string; path: string | null } | null => {
+    // Имя, путь `Объект.Свойство` или вызов `Объект.Получить(Ключ)`, к
+    // которому применяется сужение. Для вызова помним и само выражение —
+    // его тип пересчитывается в текущем состоянии потока.
+    const narrowableTarget = (expr: A.Expr): { name: string; path: string | null; call?: A.Expr } | null => {
       if (expr.kind === "NameExpression") return { name: expr.name, path: null };
       const path = propertyPathOf(expr);
-      return path ? { name: path, path } : null;
+      if (path) return { name: path, path };
+      const callKey = callPathOf(expr);
+      if (callKey) return { name: callKey, path: callKey, call: expr };
+      return null;
     };
-    const typeOfTarget = (t: { name: string; path: string | null }): T.Type | undefined => {
+    const typeOfTarget = (t: { name: string; path: string | null; call?: A.Expr }): T.Type | undefined => {
       if (!t.path) return baseType(t.name);
       // Уже сужено по пути — берём из потока; иначе берём объявленный тип поля.
       const fromFlow = this.pathType(t.path);
       if (fromFlow) return fromFlow;
+      if (t.call) {
+        // Путь-вызов: `Р.Получить(Ключ)` — тип вызова без самого сужения
+        // (временно снимаем сужение пути, чтобы не читать его же).
+        const savedPaths = this.flow.paths;
+        if (savedPaths) {
+          const copy = new Map(savedPaths);
+          copy.delete(t.path);
+          this.flow.paths = copy;
+        }
+        try {
+          return this.checkExpr(t.call);
+        } finally {
+          this.flow.paths = savedPaths;
+        }
+      }
       const obj = t.name.split(".")[0]!;
       const objType = baseType(obj);
       return objType ? this.propertyTypeFor(objType, t.name.split(".")[1]!) ?? undefined : undefined;
@@ -3657,6 +3746,83 @@ function propertyPathOf(expr: A.Expr): string | null {
   const obj = expr.object;
   if (obj.kind !== "NameExpression") return null;
   return `${obj.name.toLowerCase()}.${expr.property.toLowerCase()}`;
+}
+
+/**
+ * Нормализованный «путь вызова» для сужения: `Р.Получить(Ключ)` →
+ * `р.получить(ключ)` (нижний регистр, аргументы — имена/свойства/литералы).
+ * `null` — не вызов метода с простыми аргументами.
+ */
+function callPathOf(expr: A.Expr): string | null {
+  if (expr.kind !== "CallExpression") return null;
+  if (expr.callee.kind !== "PropertyAccessExpression") return null;
+  const obj = expr.callee.object;
+  if (obj.kind !== "NameExpression") return null;
+  const args: string[] = [];
+  for (const a of expr.args) {
+    const t = argKeyOf(a);
+    if (t === null) return null;
+    args.push(t);
+  }
+  return `${obj.name.toLowerCase()}.${expr.callee.property.toLowerCase()}(${args.join(",")})`;
+}
+
+/**
+ * Есть ли в теле вызов `Объект.Вставить(Арг, …)`, чей нормализованный ключ
+ * совпадает с `key` (ключ `Получить`). Смотрим в т.ч. вложенные ветвления.
+ */
+function bodyInsertsKey(body: A.Statement[], key: string): boolean {
+  const want = insertKeyFor(key);
+  if (!want) return false;
+  let found = false;
+  const visit = (stmts: A.Statement[]): void => {
+    for (const s of stmts) {
+      if (found) return;
+      if (s.kind === "CallStatement" || s.kind === "AssignStatement") {
+        const call = s.kind === "CallStatement" ? s.call : s.value;
+        if (call.kind === "CallExpression" && call.callee.kind === "PropertyAccessExpression") {
+          const p = call.callee.property.toLowerCase();
+          if (p === "вставить" && call.callee.object.kind === "NameExpression" && call.args.length > 0) {
+            const a = call.args[0]!;
+            const ak = argKeyOf(a);
+            if (ak !== null && `${call.callee.object.name.toLowerCase()}.вставить(${ak})` === want) {
+              found = true;
+              return;
+            }
+          }
+        }
+      }
+      if (s.kind === "IfStatement") {
+        for (const b of s.branches) visit(b.body);
+        if (s.elseBody) visit(s.elseBody);
+      } else if (s.kind === "TryStatement") {
+        visit(s.tryBody);
+        visit(s.catchBody);
+      } else if (s.kind === "WhileStatement" || s.kind === "ForStatement" || s.kind === "ForEachStatement") {
+        visit(s.body);
+      }
+    }
+  };
+  visit(body);
+  return found;
+}
+
+/** `р.получить(ключ)` → `р.вставить(ключ)` (тот же объект и аргумент). */
+function insertKeyFor(getKey: string): string | null {
+  const m = /^([^.(]+)\.получить\((.+)\)$/.exec(getKey);
+  return m ? `${m[1]}.вставить(${m[2]})` : null;
+}
+
+/** Нормализованный аргумент для сравнения вызовов (`Ключ` → `ключ`, `"a"` → `"a"`). */
+function argKeyOf(expr: A.Expr): string | null {
+  if (expr.kind === "NameExpression") return expr.name.toLowerCase();
+  if (expr.kind === "StringLiteral") return `"${expr.value}"`;
+  if (expr.kind === "NumberLiteral") return String(expr.value);
+  if (expr.kind === "PropertyAccessExpression") {
+    const p = propertyPathOf(expr);
+    return p;
+  }
+  return null;
 }
 
 /** Range of the property part of `Объект.Свойство` (last segment). */

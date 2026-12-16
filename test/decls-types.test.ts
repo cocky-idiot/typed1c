@@ -126,11 +126,64 @@ test("Для Каждого по выгруженной таблице знач�
   assert.deepEqual(diagnostics.items.map((d) => d.code), []);
 });
 
-test("Соответствие.Получить(Ключ).Добавить(…) без generic — без W3080 (Любой | Неопределено)", () => {
+test("Соответствие.Получить(Ключ).Добавить(…) без generic — W3080 (Любой | Неопределено)", () => {
   const src = `Процедура П()
 	Р = Новый Соответствие();
 	Р.Получить("а").Добавить(1);
 КонецПроцедуры`;
+  const { file, diagnostics } = parse("t.tsl", src);
+  check(file, { strict: false }, diagnostics);
+  const codes = diagnostics.items.map((d) => d.code);
+  assert.ok(codes.includes("W3080"), codes.join(","));
+});
+
+test("Соответствие<К, Массив<…>>: без guard — W3080 (может быть Неопределено)", () => {
+  const src = `Процедура П(Ключ: Строка)
+	Р = Новый Соответствие<Строка, Массив<{ГТД: Строка}>>();
+	Р.Получить(Ключ).Добавить({ГТД: "x"});
+КонецПроцедуры`;
+  const { file, diagnostics } = parse("t.tsl", src);
+  check(file, { strict: false }, diagnostics);
+  const w = diagnostics.items.filter((d) => d.code === "W3080");
+  assert.equal(w.length, 1, diagnostics.items.map((d) => `${d.code} ${d.message}`).join(" | "));
+  assert.match(w[0]!.message, /Неопределено/);
+});
+
+test("guard `Если Получить(Ключ) = Неопределено Тогда Вставить(Ключ, …)` снимает W3080", () => {
+  const src = `Процедура П(Ключ: Строка)
+	Р = Новый Соответствие<Строка, Массив<{ГТД: Строка}>>();
+	Если Р.Получить(Ключ) = Неопределено Тогда
+		Р.Вставить(Ключ, Новый Массив<{ГТД: Строка}>());
+	КонецЕсли;
+	Р.Получить(Ключ).Добавить({ГТД: "x"});
+КонецПроцедуры`;
+  const { file, diagnostics } = parse("t.tsl", src);
+  check(file, { strict: false }, diagnostics);
+  assert.deepEqual(diagnostics.items.map((d) => d.code), []);
+});
+
+test("guard без Вставить — W3080 остаётся", () => {
+  const src = `Процедура П(Ключ: Строка)
+	Р = Новый Соответствие<Строка, Массив<{ГТД: Строка}>>();
+	Если Р.Получить(Ключ) = Неопределено Тогда
+		Сообщить("нет");
+	КонецЕсли;
+	Р.Получить(Ключ).Добавить({ГТД: "x"});
+КонецПроцедуры`;
+  const { file, diagnostics } = parse("t.tsl", src);
+  check(file, { strict: false }, diagnostics);
+  assert.ok(diagnostics.items.some((d) => d.code === "W3080"), diagnostics.items.map((d) => `${d.code} ${d.message}`).join(" | "));
+});
+
+test("guard с ранним выходом (`Если … = Неопределено Тогда Возврат`) сужает без Вставить", () => {
+  const src = `Функция П(Ключ: Строка)
+	Р = Новый Соответствие<Строка, Массив<{ГТД: Строка}>>();
+	Если Р.Получить(Ключ) = Неопределено Тогда
+		Возврат 0;
+	КонецЕсли;
+	Р.Получить(Ключ).Добавить({ГТД: "x"});
+	Возврат 1;
+КонецФункции`;
   const { file, diagnostics } = parse("t.tsl", src);
   check(file, { strict: false }, diagnostics);
   assert.deepEqual(diagnostics.items.map((d) => d.code), []);

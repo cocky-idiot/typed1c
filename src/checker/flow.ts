@@ -65,7 +65,16 @@ export function mergeStates(
       assigned: va.assigned && vb.assigned,
     });
   }
-  return { vars, reachable: a.reachable || b.reachable };
+  // Сужения путей/вызовов: сохраняем, если обе ветви дают одно и то же
+  // сужение (иначе путь не сужен).
+  const paths = new Map<string, PropState>();
+  const pa = a.paths ?? new Map<string, PropState>();
+  const pb = b.paths ?? new Map<string, PropState>();
+  for (const [k, va] of pa) {
+    const vb = pb.get(k);
+    if (vb) paths.set(k, { type: union([va.type, vb.type]), assigned: va.assigned && vb.assigned });
+  }
+  return { vars, paths, reachable: a.reachable || b.reachable };
 }
 
 export function makeState(initial?: Iterable<[string, VarState]>): FlowState {
