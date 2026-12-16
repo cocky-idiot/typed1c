@@ -113,6 +113,37 @@ const STANDARD_MANAGER_METHODS: [string, { params: T.Type[] | null; returnType: 
   ["предопределенный", { params: null, returnType: "self" }],
 ];
 
+/**
+ * Встроенные перечисления платформы (не из деклараций конфигурации):
+ * `ВидГраницы.Включая`, `ВидГраницы.Исключая`. Значение — список имён.
+ */
+const BUILTIN_ENUMS: Record<string, { name: string; values: string[] }> = {
+  видграницы: { name: "ВидГраницы", values: ["Включая", "Исключая"] },
+};
+
+/** Тип значения встроенного перечисления (`ВидГраницы` в аннотациях). */
+function builtinEnumValueType(key: string): T.StructType | null {
+  const e = BUILTIN_ENUMS[key.toLowerCase()];
+  if (!e) return null;
+  const fields = new Map<string, T.StructField>([
+    ["имя", { name: "Имя", key: "имя", type: T.STRING, optional: false }],
+    ["наименование", { name: "Наименование", key: "наименование", type: T.STRING, optional: false }],
+    ["представление", { name: "Представление", key: "представление", type: T.STRING, optional: false }],
+  ]);
+  return { kind: "Struct", fields, meta: e.name };
+}
+
+/** Встроенное перечисление: `ВидГраницы.Включая` (поля — значения перечисления). */
+function builtinEnumType(key: string): T.StructType | null {
+  const e = BUILTIN_ENUMS[key.toLowerCase()];
+  if (!e) return null;
+  const valueType = builtinEnumValueType(key)!;
+  const fields = new Map<string, T.StructField>();
+  const enumType: T.StructType = { kind: "Struct", fields, meta: e.name };
+  for (const v of e.values) fields.set(v.toLowerCase(), { name: v, key: v.toLowerCase(), type: valueType, optional: false });
+  return enumType;
+}
+
 /** Ссылочные типы 1С без объекта: `ДокументСсылка`, `СправочникСсылка`, … */
 const REF_TYPE_PREFIXES = new Set([
   "справочникссылка",
@@ -439,6 +470,11 @@ export class Checker {
         // (любой объект такого вида): динамика, не опечатка.
         if (resolved.kind === "Unknown" && te.parts.length === 1 && REF_TYPE_PREFIXES.has(name)) {
           return T.ANY;
+        }
+        // Встроенное перечисление платформы (`ВидГраницы`).
+        if (resolved.kind === "Unknown" && te.parts.length === 1) {
+          const builtinEnumValue = builtinEnumValueType(name);
+          if (builtinEnumValue) return builtinEnumValue;
         }
         // Квалифицированное платформенное имя — допустимая динамика.
         if (resolved.kind === "Unknown" && te.parts.length === 1) {
@@ -2110,6 +2146,9 @@ export class Checker {
             returnType: g.returnType,
           };
         }
+        // Встроенное перечисление платформы (`ВидГраницы.Включая`).
+        const builtinEnum = builtinEnumType(e.name);
+        if (builtinEnum) return builtinEnum;
         const routine = this.routines.get(e.name.toLowerCase());
         if (routine) {
           // Процедура значения не возвращает: используем её в выражении нельзя
@@ -3000,6 +3039,7 @@ export class Checker {
     if (this.typeNameFallback(e.name) !== null) return false;
     if (this.managerTypeOfCollection(e.name) !== null) return false;
     if (this.isMetaCollection(e.name)) return false;
+    if (builtinEnumType(e.name) !== null) return false;
     return true;
   }
 
@@ -3130,6 +3170,8 @@ export class Checker {
       const resolved = this.resolveAliasCached(alias.decl.name, alias.decl.type);
       if (resolved.kind !== "Any") return resolved;
     }
+    const builtinEnum = builtinEnumValueType(name);
+    if (builtinEnum) return builtinEnum;
     const viaMeta = this.metaBindingOfParts([name]);
     return viaMeta;
   }

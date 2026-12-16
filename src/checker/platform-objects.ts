@@ -97,6 +97,16 @@ export const OBJECT_DEFS: Map<string, ObjectDef> = new Map(
         },
       ],
       [
+        "граница",
+        {
+          name: "Граница",
+          methods: m([
+            ["значение", { returnType: ANY }],
+            ["видграницы", { returnType: anyObj("ВидГраницы") }],
+          ]),
+        },
+      ],
+      [
         "описаниетипов",
         {
           name: "ОписаниеТипов",
