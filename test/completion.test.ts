@@ -36,3 +36,31 @@ test("moduleNames: функции и параметры модуля", () => {
   assert.ok(names.includes("СуммаКвадратов"), names.join(","));
   assert.ok(names.includes("Числа"), names.join(","));
 });
+
+test("moduleNames: локальные переменные и переменные циклов (для Ctrl+Space без точки)", () => {
+  const src = `Процедура П(Выборка)
+	МассивРезультатов = Новый Массив();
+	Для Каждого Эл Из Выборка Цикл
+		К = Эл;
+	КонецЦикла;
+	Для Индекс = 1 По 3 Цикл
+	КонецЦикла;
+	Х: Число = 1;
+	МассивРез
+КонецПроцедуры`;
+  const { file } = parse("t.tsl", src);
+  const at = src.indexOf("\tМассивРез\n");
+  const names = moduleNames(file, at).map((n) => n.label);
+  for (const n of ["МассивРезультатов", "Выборка", "Эл", "К", "Индекс", "Х"]) {
+    assert.ok(names.includes(n), n + " в " + names.join(","));
+  }
+});
+
+test("Ctrl+Space по недописанному имени: локальные переменные в подсказках без точки", () => {
+  const src = "Процедура П(Выборка)\n\tМассивРезультатов = Новый Массив();\n\tМассивРез\nКонецПроцедуры";
+  const { file } = parse("t.tsl", src);
+  const at = src.indexOf("\tМассивРез\n") + "\tМассивРез".length;
+  const names = moduleNames(file, at).map((n) => n.label);
+  assert.ok(names.includes("МассивРезультатов"), names.join(","));
+  assert.deepEqual(filterByPrefix(moduleNames(file, at), "МассивРез").map((n) => n.label), ["МассивРезультатов"]);
+});

@@ -398,6 +398,13 @@ function managerItems(platformKey: string, decls: readonly string[]): Completion
 /** Имена, объявленные в модуле: процедуры/функции, параметры и локальные. */
 export function moduleNames(file: A.SourceFile, at: number): CompletionItem[] {
   const out: CompletionItem[] = [];
+  const seen = new Set<string>();
+  const add = (label: string, kind: number, detail: string): void => {
+    const key = label.toLowerCase();
+    if (seen.has(key)) return;
+    seen.add(key);
+    out.push({ label, kind, detail });
+  };
   for (const item of file.items) {
     if (item.kind === "FunctionDecl" || item.kind === "ProcedureDecl") {
       out.push({
@@ -405,12 +412,41 @@ export function moduleNames(file: A.SourceFile, at: number): CompletionItem[] {
         kind: item.kind === "FunctionDecl" ? KIND_FUNCTION : KIND_METHOD,
         detail: item.kind === "FunctionDecl" ? "функция" : "процедура",
       });
+      seen.add(item.name.toLowerCase());
+    }
+    // Глобальные `Перем X, Y;` уровня модуля.
+    if (item.kind === "LegacyVarDecl") {
+      for (const n of item.names) add(n, KIND_VARIABLE, "переменная");
     }
     if (item.kind !== "FunctionDecl" && item.kind !== "ProcedureDecl") continue;
     if (!(item.span.start.offset <= at && at <= item.span.end.offset)) continue;
-    for (const p of item.params) {
-      out.push({ label: p.name, kind: KIND_VARIABLE, detail: p.type ? "параметр" : "параметр" });
-    }
+    for (const p of item.params) add(p.name, KIND_VARIABLE, p.type ? "параметр" : "параметр");
+    // Локальные переменные текущей процедуры/функции, объявленные до курсора:
+    // `Имя: Тип`, `Имя = …`, переменные циклов `Для …`/`Для Каждого …`.
+    const visit = (stmts: A.Statement[]): void => {
+      for (const s of stmts) {
+        if (s.span.start.offset > at) break;
+        if (s.kind === "VarDeclStatement") add(s.name, KIND_VARIABLE, "переменная");
+        else if (s.kind === "LegacyVarDecl") for (const n of s.names) add(n, KIND_VARIABLE, "переменная");
+        else if (s.kind === "AssignStatement" && s.target.kind === "NameExpression") {
+          add(s.target.name, KIND_VARIABLE, "переменная");
+        } else if (s.kind === "ForStatement" || s.kind === "ForEachStatement") {
+          add(s.variable, KIND_VARIABLE, "переменная");
+        }
+        if (s.kind === "IfStatement") {
+          for (const b of s.branches) visit(b.body);
+          if (s.elseBody) visit(s.elseBody);
+        } else if (s.kind === "TryStatement") {
+          visit(s.tryBody);
+          visit(s.catchBody);
+        } else if (s.kind === "WhileStatement" || s.kind === "ForStatement" || s.kind === "ForEachStatement") {
+          visit(s.body);
+        } else if (s.kind === "NestedRoutine") {
+          visit(s.routine.body);
+        }
+      }
+    };
+    visit(item.body);
   }
   return out;
 }
