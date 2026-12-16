@@ -707,7 +707,41 @@ class Emitter {
     args: string[],
   ): string {
     if (!lambda) return `${fnName}(${args.join(", ")})`;
+    if (lambda.block) return `${this.hoistBlockLambda(lambda)}(${args.join(", ")})`;
     return this.substituteLambda(lambda, args);
+  }
+
+  /**
+   * Блочная лямбда (`(a, b) => { …; Возврат X; }`): inline-подстановкой
+   * операторы в выражение не вставить — выносим её во вложенную функцию
+   * (`__<Внешняя>_Лямбда_N`) и вызываем по имени. Тело блока эмитится тем же
+   * `emitBody`, что и обычные функции.
+   */
+  private readonly blockLambdas = new Map<A.ArrowFunctionExpression, string>();
+  private hoistBlockLambda(lambda: A.ArrowFunctionExpression): string {
+    const known = this.blockLambdas.get(lambda);
+    if (known) return known;
+    const base = this.currentOuter ? `__${this.currentOuter}_Лямбда` : "Лямбда";
+    const taken = new Set(this.hoisted.map((h) => h.name.toLowerCase()));
+    let name = base;
+    let n = 2;
+    while (taken.has(name.toLowerCase())) {
+      name = `${base}_${n}`;
+      n++;
+    }
+    const fn: A.FunctionDecl = {
+      kind: "FunctionDecl",
+      name,
+      typeParams: [],
+      params: lambda.params,
+      returnType: null,
+      export: false,
+      body: lambda.block ?? [],
+      span: lambda.span,
+    };
+    this.hoisted.push({ fn, name, depth: 0 });
+    this.blockLambdas.set(lambda, name);
+    return name;
   }
 
   /** Подставляет аргументы в тело лямбды (текстовая замена по параметрам). */

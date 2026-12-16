@@ -453,7 +453,10 @@ export interface ArrowFunctionExpression {
   kind: "ArrowFunctionExpression";
   params: Param[];
   returnType: TypeExpr | null;
+  /** Тело-выражение (`(a, b) => a - b`). Для блочной лямбды — заглушка. */
   body: Expr;
+  /** Тело-блок (`(a, b) => { …; Возврат …; }`): операторы. */
+  block?: Statement[];
   span: Span;
 }
 

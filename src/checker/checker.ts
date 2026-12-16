@@ -2705,8 +2705,62 @@ export class Checker {
             this.options.onType?.(p.nameSpan ?? p.span, pt);
             return pt;
           });
-          const bodyT = this.checkExpr(e.body);
           const declaredRet = e.returnType ? this.resolveType(e.returnType) : null;
+          if (e.block) {
+            // Блочная лямбда: `(a, b) => { …; Возврат X; }` — проверяем тело
+            // как функцию с возвратом `declaredRet` (или `Любой`), тип
+            // возврата — из `Возврат`-ов (как `inferReturnType` у функций).
+            const savedRet = this.currentReturnType;
+            const savedIsFn = this.currentIsFunction;
+            const savedFlow = this.flow;
+            this.currentReturnType = declaredRet ?? T.ANY;
+            this.currentIsFunction = true;
+            this.flow = makeState();
+            try {
+              this.checkBody(e.block);
+              // Захват внешних переменных: блок-лямбда выносится во вложенную
+              // функцию, которая их не видит (как NestedRoutine) — ошибка как у
+              // вложенных функций.
+              const allowed = new Set<string>();
+              for (const p of e.params) allowed.add(p.name.toLowerCase());
+              for (const n of declaredNamesOf(e.block)) allowed.add(n.toLowerCase());
+              const visit = (node: unknown): void => {
+                if (!node || typeof node !== "object") return;
+                const n = node as Record<string, unknown>;
+                if (n["kind"] === "NameExpression") {
+                  const nm = String(n["name"] ?? "");
+                  const key = nm.toLowerCase();
+                  const span = n["span"] as Span | undefined;
+                  if (
+                    span &&
+                    key.length > 0 &&
+                    !allowed.has(key) &&
+                    !GLOBALS.has(key) &&
+                    !this.routines.has(key) &&
+                    this.lookup(key) !== undefined
+                  ) {
+                    this.diagnostics.error(
+                      span,
+                      `Лямбда использует внешнюю переменную "${nm}" — захват не поддерживается`,
+                      "E3070",
+                    );
+                  }
+                }
+                for (const value of Object.values(n)) {
+                  if (Array.isArray(value)) for (const v of value) visit(v);
+                  else if (value && typeof value === "object") visit(value);
+                }
+              };
+              visit(e.block);
+              const retT = declaredRet ?? this.inferReturnType(e.block);
+              return { kind: "Function", params, returnType: retT };
+            } finally {
+              this.flow = savedFlow;
+              this.currentReturnType = savedRet;
+              this.currentIsFunction = savedIsFn;
+            }
+          }
+          const bodyT = this.checkExpr(e.body);
           if (declaredRet) this.ensureAssignable(bodyT, declaredRet, e.body.span, "возвращаемое значение лямбды");
           return { kind: "Function", params, returnType: declaredRet ?? bodyT };
         } finally {

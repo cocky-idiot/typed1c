@@ -1858,13 +1858,30 @@ class Parser {
     return false;
   }
 
-  /** `(params) [: Тип] => expr` */
+  /** `(params) [: Тип] => expr` или `(params) [: Тип] => { …; Возврат …; }` */
   private parseLambda(): A.ArrowFunctionExpression {
     const start = this.cur().span;
     const params = this.parseParamList();
     let returnType: A.TypeExpr | null = null;
     if (this.eatPunct(":")) returnType = this.parseTypeExpr();
     this.expectOperator("=>");
+    // Блочная лямбда: `{ операторы… }` (внутри — `Возврат значение;`).
+    // В позиции выражения `{` иначе — литерал структуры, но после `=>` это
+    // всегда блок.
+    if (this.isPunct("{")) {
+      const open = this.expectPunct("{");
+      const block = this.parseBlockStatements();
+      const close = this.expectPunct("}");
+      const dummy: A.Expr = { kind: "UndefinedLiteral", span: open.span };
+      return {
+        kind: "ArrowFunctionExpression",
+        params,
+        returnType,
+        body: dummy,
+        block,
+        span: this.joinSpan(start, close.span),
+      };
+    }
     const body = this.parseExpr();
     return {
       kind: "ArrowFunctionExpression",
@@ -1873,6 +1890,28 @@ class Parser {
       body,
       span: this.joinSpan(start, body.span),
     };
+  }
+
+  /** Операторы блока лямбды: до `}` (терминатор `}` — пунктуация, не ключевое слово). */
+  private parseBlockStatements(): A.Statement[] {
+    const out: A.Statement[] = [];
+    let lastPos = -1;
+    while (!this.atEof()) {
+      if (this.pos === lastPos) this.pos++;
+      lastPos = this.pos;
+      this.skipComments();
+      if (this.atEof()) break;
+      const t = this.cur();
+      if (t.type === "punct" && t.lexeme === "}") break;
+      if (t.type === "keyword" && (t.key === "конецфункции" || t.key === "конецпроцедуры")) break;
+      try {
+        out.push(this.parseStatement());
+      } catch (e) {
+        if (e instanceof ParseAbort) this.skipStatement();
+        else throw e;
+      }
+    }
+    return out;
   }
 
   private parsePrimary(): A.Expr {
