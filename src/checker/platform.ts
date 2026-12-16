@@ -7,7 +7,7 @@ import type { MethodSig } from "./platform-methods.js";
 export type { MethodSig } from "./platform-methods.js";
 import { builtinMethodsFor, SPECIAL_GLOBALS } from "./platform-methods.js";
 import { objectMethodsFor, objectKindOf, OBJECT_DEFS } from "./platform-objects.js";
-import { PLATFORM_METHODS, PLATFORM_GLOBALS } from "./platform-methods-data.js";
+import { PLATFORM_METHODS, PLATFORM_GLOBALS, PLATFORM_TYPE_METHODS } from "./platform-methods-data.js";
 
 
 export interface BuiltinValue {
@@ -75,6 +75,24 @@ function platformMethodsOf(ruName: string): Map<string, MethodSig> {
   if (!info) return out;
   for (const [ru, m] of Object.entries(info.methods)) {
     out.set(ru.toLowerCase(), platformSigOf(m));
+  }
+  return out;
+}
+
+/**
+ * Стандартные методы вида объекта из синтакс-помощника (`PLATFORM_TYPE_METHODS`):
+ * `ДокументСсылка.X` → методы `ДокументСсылка` (`МоментВремени`,
+ * `ПолучитьОбъект`, `УникальныйИдентификатор`, …), `ДокументОбъект.X` →
+ * методы `ДокументОбъект` (`Записать`, `Прочитать`, `ЭтоНовый`, …).
+ * `meta` — `документссылка.реализациятоваровуслуг` (вид до первой точки).
+ */
+export function typeStdMethodsOf(meta: string | undefined): Map<string, MethodSig> {
+  const out = new Map<string, MethodSig>();
+  if (!meta) return out;
+  const kind = meta.split(".")[0]!;
+  for (const [ru, info] of Object.entries(PLATFORM_TYPE_METHODS)) {
+    if (ru.toLowerCase() !== kind) continue;
+    for (const [m, sig] of Object.entries(info.methods)) out.set(m.toLowerCase(), platformSigOf(sig));
   }
   return out;
 }
@@ -161,7 +179,9 @@ export function methodsFor(base: Type): Map<string, MethodSig> {
   }
   // `Структура` без известных полей — «открытая» (создана не литералом):
   // её состав неизвестен, члены не проверяются. Методы `Структуры` — тоже.
-  if (base.kind === "Struct" && base.fields.size === 0) {
+  // (Тип метаданных с `meta` — не «открытая» структура, даже если поля ещё
+  // не подгружены: его стандартные методы — по виду.)
+  if (base.kind === "Struct" && base.fields.size === 0 && base.meta === undefined) {
     // Пустая (открытая) структура: полный набор методов платформы (из
     // синтакс-помощника — `PLATFORM_METHODS`), чтобы подсказки были полными.
     for (const [name, sig] of platformMethodsOf("Структура")) m.set(name, sig);
@@ -188,6 +208,12 @@ export function methodsFor(base: Type): Map<string, MethodSig> {
       m.set(f.name.toLowerCase(), {
         returnType: f.optional ? T.union([f.type, T.UNDEFINED]) : f.type,
       });
+    }
+    // Стандартные методы вида объекта (`ДокументСсылка.X`, `ДокументОбъект.X`,
+    // `СправочникСсылка.X`, …): реквизиты — поля структуры, стандартные
+    // методы — из синтакс-помощника по виду (`meta` до первой точки).
+    if (base.meta) {
+      for (const [mn, sig] of typeStdMethodsOf(base.meta)) m.set(mn, sig);
     }
   }
   // `ТаблицаЗначений` с известными колонками: строки знают свои колонки.

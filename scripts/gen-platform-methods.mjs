@@ -283,6 +283,43 @@ for (const p of objectPages) {
   };
 }
 
+// Стандартные методы видов объектов платформы (`ДокументСсылка.<Имя>`,
+// `ДокументОбъект.<Имя>`, `СправочникСсылка.<Имя>`, `СправочникОбъект.<Имя>`,
+// `РегистрСведенийЗапись.<Имя>`, …): страницы `objects/catalog125/**` с
+// заголовком «<Вид>.<&lt;Имя …&gt;>». Для конфигураций объекты X разные, а
+// набор стандартных методов у вида один — храним по виду (`ДокументСсылка`).
+const familyMethods = {};
+for (const p of objectPages) {
+  if (!p.startsWith("objects/catalog125/")) continue;
+  const html = files.get(p)?.toString("utf8");
+  if (!html) continue;
+  const h1 = /<h1[^>]*>(.*?)<\/h1>/.exec(html);
+  if (!h1) continue;
+  const title = stripHtml(h1[1]);
+  const m = /^(.+?)\.<Имя[^>]*>\s*\(([^()]*(?:\([^()]*\))?[^()]*)\)$/.exec(title);
+  if (!m) continue;
+  const ru = m[1].trim();
+  const en = m[2].trim().replace(/\.<[^>]*>/, "");
+  const obj = parseObjectPage(html);
+  if (!obj || !obj.methods.length) continue;
+  const methods = {};
+  for (const mm of obj.methods) {
+    const base = p.slice(0, p.lastIndexOf("/"));
+    const href = mm.href.startsWith("v8help://")
+      ? mm.href.replace("v8help://SyntaxHelperContext/", "")
+      : `${base}/${mm.href}`;
+    const content = files.get(href);
+    let sig = { params: [], ret: "" };
+    if (content) sig = parseMethodPage(content.toString("utf8"));
+    methods[mm.ru] = {
+      en: mm.en,
+      ret: sig.ret,
+      params: sig.params.map((x) => ({ name: x.name, type: x.type, optional: x.optional })),
+    };
+  }
+  familyMethods[ru] = { en, methods };
+}
+
 // Глобальные процедуры и функции платформы: каталог «Глобальный контекст»
 // (`objects/Global context/methods/**/<Method>.html`). Имя — из `<h1>`
 // «Глобальный контекст.ТекущаяДата (Global context.CurrentDate)».
@@ -338,6 +375,23 @@ for (const ru of Object.keys(out).sort((a, b) => a.localeCompare(b, "ru"))) {
   for (const [mru, m] of Object.entries(o.methods)) {
     lines.push(
       `      ${JSON.stringify(mru)}: { en: ${JSON.stringify(m.en)}, ret: ${JSON.stringify(m.ret)}, params: ${JSON.stringify(m.params)} },`,
+    );
+  }
+  lines.push("    },");
+  lines.push("  },");
+}
+lines.push("};");
+lines.push("");
+lines.push("/** Стандартные методы видов объектов платформы (`ДокументСсылка`, `ДокументОбъект`, `СправочникСсылка`, …). */");
+lines.push("export const PLATFORM_TYPE_METHODS: Record<string, PlatformObjectInfo> = {");
+for (const ru of Object.keys(familyMethods).sort((a, b) => a.localeCompare(b, "ru"))) {
+  const o = familyMethods[ru];
+  lines.push(`  ${JSON.stringify(ru)}: {`);
+  lines.push(`    en: ${JSON.stringify(o.en)},`);
+  lines.push(`    methods: {`);
+  for (const [mru, mm] of Object.entries(o.methods)) {
+    lines.push(
+      `      ${JSON.stringify(mru)}: { en: ${JSON.stringify(mm.en)}, ret: ${JSON.stringify(mm.ret)}, params: ${JSON.stringify(mm.params)} },`,
     );
   }
   lines.push("    },");

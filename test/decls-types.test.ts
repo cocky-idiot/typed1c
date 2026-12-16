@@ -63,3 +63,40 @@ test("рекурсивные ссылки между структурами не
   check(file, { strict: false }, diagnostics);
   assert.equal(diagnostics.errorCount, 0);
 });
+
+test("стандартные методы вида ссылки/объекта: МоментВремени, ПолучитьОбъект, УникальныйИдентификатор", () => {
+  const src = `Процедура P(Н: СправочникСсылка.Номенклатура)
+	О = Н.ПолучитьОбъект();
+	О.Артикул = "A1";
+	О.Записать();
+	Плохо: Число = О.Артикул;
+	Ид = Н.УникальныйИдентификатор();
+КонецПроцедуры
+`;
+  const d = checkCombined(src);
+  // тип реквизита объекта проверяется (Артикул: Строка → Число — несовпадение).
+  assert.ok(d.items.some((x) => (x.code === "E3000" || x.code === "W3000") && /Плохо/.test(x.message)), d.items.map((x) => x.code + " " + x.message).join(" | "));
+  const userLines = src.split("\n").length;
+  const errs = d.items.filter((x) => x.span.start.line <= userLines && (x.code === "E3031" || x.code === "E3033" || x.code === "W3033" || x.code === "W3081"));
+  assert.equal(errs.length, 0, errs.map((e) => `${e.code} ${e.message}`).join(" | "));
+});
+
+test("методы вида без объектов в декларациях: ДокументОбъект.МоментВремени", () => {
+  const decls = [
+    "Тип РеалСсылка = Структура<{ Дата: Дата, Номер: Строка }>;",
+    "#1c ДокументСсылка.Реал = РеалСсылка;",
+    "#1c ДокументОбъект.Реал = РеалСсылка;",
+  ].join("\n");
+  const src = `Функция П(Р: ДокументОбъект.Реал)
+	З = Новый Запрос;
+	З.УстановитьПараметр("П", Новый Граница(Р.МоментВремени(), ВидГраницы.Исключая));
+	Р.Дата = ТекущаяДата();
+	Р.Записать();
+	Возврат 1;
+КонецФункции
+`;
+  const { file, diagnostics } = parse("t.tsl", src + decls);
+  check(file, { strict: false }, diagnostics);
+  const errs = diagnostics.items.filter((x) => x.code === "E3031" || x.code === "E3033" || x.code === "W3105" || x.code === "W3101");
+  assert.equal(errs.length, 0, errs.map((e) => `${e.code} ${e.message}`).join(" | "));
+});

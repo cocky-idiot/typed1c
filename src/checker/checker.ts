@@ -839,6 +839,8 @@ export class Checker {
           const recvT = this.inferExprType(e.callee.object);
           const meth = methodsFor(recvT).get(e.callee.property.toLowerCase());
           if (meth) {
+            const gotObject = this.getObjectReturnOf(e.callee.property, recvT);
+            if (gotObject) return gotObject;
             if (meth.specialize) {
               const argTypes = e.args.map((a) => this.inferExprType(a));
               return meth.specialize(argTypes) ?? meth.returnType;
@@ -2310,7 +2312,7 @@ export class Checker {
           if (meth && isPropertySig(meth) && !isStructField) {
             // A property accessed with a call: no arguments expected.
             this.checkCallArgs([], argTypes, e.span);
-            return meth.returnType;
+            return this.getObjectReturnOf(e.callee.property, recvT) ?? meth.returnType;
           }
           if (isStructField && !isMethodLike) {
             const field = this.propertyTypeFor(recvT, e.callee.property);
@@ -2323,6 +2325,11 @@ export class Checker {
           }
           if (meth) {
             const prop = e.callee.property.toLowerCase();
+            // `Ссылка.ПолучитьОбъект()` → объект того же X из деклараций
+            // (`#1c СправочникОбъект.X = XСсылка`) — с реквизитами и методами
+            // вида (`Записать`, `Прочитать`, …).
+            const gotObject = this.getObjectReturnOf(e.callee.property, recvT);
+            if (gotObject) return gotObject;
             const canon = prop === "map" ? "отобразить" : prop === "filter" ? "отфильтровать" : prop === "reduce" ? "свернуть" : prop;
             if (meth.specialize && canon === "отобразить") {
               this.checkMapFunctionArg(argTypes, e.span);
@@ -2867,6 +2874,27 @@ export class Checker {
   }
 
   /**
+   * `СправочникСсылка.X.ПолучитьОбъект()` / `ДокументСсылка.X.ПолучитьОбъект()`
+   * → объект того же X из деклараций (`#1c СправочникОбъект.X = XСсылка`):
+   * реквизиты и стандартные методы вида (`Записать`, `Прочитать`, …).
+   * `null` — это не `ПолучитьОбъект` или объект не из метаданных.
+   */
+  private getObjectReturnOf(method: string, recvT: T.Type): T.Type | null {
+    if (method.toLowerCase() !== "получитьобъект") return null;
+    if (recvT.kind !== "Struct" || recvT.meta === undefined || !recvT.meta.includes(".")) return null;
+    const [kind, objectName] = recvT.meta.split(".", 2) as [string, string];
+    const objKind = kind.startsWith("справочник")
+      ? "СправочникОбъект"
+      : kind.startsWith("документ")
+        ? "ДокументОбъект"
+        : kind.startsWith("планобмена")
+          ? "ПланОбменаОбъект"
+          : null;
+    if (!objKind) return null;
+    return this.metaBindingOfPartsReady([objKind, objectName]);
+  }
+
+  /**
    * Неизвестный член (`Метод`/`Свойство`) у известного типа.
    * `Любой`/`Неизвестный` — предупреждение (динамика), остальные — ошибка.
    */
@@ -3212,6 +3240,30 @@ export class Checker {
     const target = this.typeAliases.get(alias.toLowerCase());
     const type = target ? this.resolveAliasCached(alias, target.decl.type) : T.ANY;
     return this.asMeta(type, key);
+  }
+
+  /**
+   * Тип метаданных `ключ` (`справочникобъект.номенклатура`), дождавшись
+   * полного псевдонима: во время вычисления (заглушка с пустыми полями)
+   * `metaBindingOfParts` может отдать пустую структуру — тогда возвращаем
+   * `null`, чтобы вызывающий откатился на `meta`-тип (его поля подтянутся
+   * позже, когда псевдоним досчитается).
+   */
+  private metaBindingOfPartsReady(parts: string[]): T.Type | null {
+    const key = parts.join(".").toLowerCase();
+    const alias = this.platformTypeMap.get(key);
+    if (!alias) return null;
+    const cached = this.resolvedAliasCache.get(alias.toLowerCase());
+    if (!cached) {
+      const target = this.typeAliases.get(alias.toLowerCase());
+      if (!target) return null;
+      const hole = this.aliasPlaceholders.get(alias.toLowerCase());
+      if (hole && hole.alias === alias.toLowerCase()) return null;
+      const resolved = this.resolveAliasCached(alias, target.decl.type);
+      return this.asMeta(resolved, key);
+    }
+    if (cached.kind === "Struct" && cached.alias === alias.toLowerCase() && cached.fields.size === 0) return null;
+    return this.asMeta(cached, key);
   }
 
   /** Пометить тип как «из метаданных» (статичный состав реквизитов). */
