@@ -279,3 +279,59 @@ test("hover: тип НовСтрока — строка таблицы с кол
   const value = (res.result as { contents: { value: string } }).contents.value;
   assert.match(value, /СтрокаТаблицыЗначений<\{.*Код/);
 });
+
+// ===== комплит в позиции типа: `СправочникСсылка.` =====
+
+const DECLS_FOR_TYPE_COMPLETION = [
+  "Тип НоменклатураСсылка = Структура<{ Артикул: Строка }>;",
+  "Тип СкладыСсылка = Структура<{ Код: Строка }>;",
+  "#1c СправочникСсылка.Номенклатура = НоменклатураСсылка;",
+  "#1c СправочникСсылка.Склады = СкладыСсылка;",
+  "#1c Справочники.Номенклатура = НоменклатураМенеджер;",
+  "#1c Справочники.Склады = СкладыМенеджер;",
+].join("\n");
+
+function setupWithDecls() {
+  const conn = new FakeConnection();
+  const server = new TypedBslServer(conn, { strict: false, decls: [DECLS_FOR_TYPE_COMPLETION] });
+  server.listen();
+  conn.request("initialize", { processId: null, rootUri: null, capabilities: {} });
+  conn.notify("initialized", {});
+  return { conn };
+}
+
+function completionLabels(conn: FakeConnection, text: string, line: number, character: number): string[] {
+  const uri = "file:///tmp/type-completion.tsl";
+  conn.notify("textDocument/didOpen", { textDocument: { uri, version: 1, text } });
+  conn.request("textDocument/completion", { textDocument: { uri }, position: { line, character } });
+  const res = conn.sent[conn.sent.length - 1] as JsonRpcResponse;
+  return ((res.result as { items?: { label: string }[] })?.items ?? []).map((i) => i.label);
+}
+
+test("completion: `Номенклатура: СправочникСсылка.` — объекты метаданных", () => {
+  const { conn } = setupWithDecls();
+  const text = "Процедура П(Номенклатура: СправочникСсылка.\nКонецПроцедуры";
+  const labels = completionLabels(conn, text, 0, "Процедура П(Номенклатура: СправочникСсылка.".length);
+  assert.deepEqual(labels, ["Номенклатура", "Склады"]);
+});
+
+test("completion: `СправочникСсылка.Ном` — фильтр по префиксу", () => {
+  const { conn } = setupWithDecls();
+  const text = "Процедура П()\n\tНоменклатура: СправочникСсылка.Ном\nКонецПроцедуры";
+  const labels = completionLabels(conn, text, 1, "\tНоменклатура: СправочникСсылка.Ном".length);
+  assert.deepEqual(labels, ["Номенклатура"]);
+});
+
+test("completion: `Новый СправочникСсылка.` и `Тип X = СправочникСсылка.`", () => {
+  const { conn } = setupWithDecls();
+  const t1 = "Процедура П()\n\tХ = Новый СправочникСсылка.\nКонецПроцедуры";
+  assert.deepEqual(completionLabels(conn, t1, 1, "\tХ = Новый СправочникСсылка.".length), ["Номенклатура", "Склады"]);
+  const t2 = "Тип СкладСсылка = СправочникСсылка.\n";
+  assert.deepEqual(completionLabels(conn, t2, 0, "Тип СкладСсылка = СправочникСсылка.".length), ["Номенклатура", "Склады"]);
+});
+
+test("completion: `Справочники.` работает после completeForCompletion", () => {
+  const { conn } = setupWithDecls();
+  const text = "Процедура П()\n\tХ = Справочники.\nКонецПроцедуры";
+  assert.deepEqual(completionLabels(conn, text, 1, "\tХ = Справочники.".length), ["Номенклатура", "Склады"]);
+});

@@ -275,6 +275,33 @@ export function managerPathItems(
   return null;
 }
 
+/**
+ * Объекты типа метаданных в позиции аннотации: `СправочникСсылка.` →
+ * `Номенклатура`, `Склады`, … (из `#1c СправочникСсылка.X = …` деклараций).
+ * `prefix` — уже набранная часть имени объекта (`СправочникСсылка.Ном`).
+ */
+export function typeObjectItems(typePrefix: string, prefix: string, decls: readonly string[]): CompletionItem[] {
+  const want = `${typePrefix.toLowerCase()}.`;
+  const seen = new Set<string>();
+  const out: CompletionItem[] = [];
+  for (const decl of decls) {
+    for (const line of decl.split("\n")) {
+      const m = /^\s*#1c\s+([A-Za-zА-Яа-яЁё_][A-Za-zА-Яа-яЁё0-9_]*\.[A-Za-zА-Яа-яЁё_][A-Za-zА-Яа-яЁё0-9_]*)\s*=/u.exec(line);
+      if (!m) continue;
+      const key = m[1]!;
+      if (!key.toLowerCase().startsWith(want)) continue;
+      const name = key.slice(key.indexOf(".") + 1);
+      const low = name.toLowerCase();
+      if (seen.has(low)) continue;
+      if (prefix && !low.startsWith(prefix.toLowerCase())) continue;
+      seen.add(low);
+      out.push({ label: name, kind: KIND_VARIABLE, detail: typePrefix });
+    }
+  }
+  out.sort((a, b) => a.label.localeCompare(b.label, "ru"));
+  return out;
+}
+
 /** Имена объектов коллекций из деклараций (`Справочники.X` → `x`). */
 function collectionObjectNames(decls: readonly string[]): Set<string> {
   const out = new Set<string>();

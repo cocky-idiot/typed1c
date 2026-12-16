@@ -29,6 +29,7 @@ import {
   memberPrefixAt,
   membersOf,
   moduleNames,
+  typeObjectItems,
   wordPrefixAt,
 } from "./completion.js";
 import type { CompletionItem } from "./completion.js";
@@ -493,6 +494,21 @@ export class TypedBslServer {
         items: [...filterByPrefix(globalNames(word), word), ...local],
       };
     }
+    // Позиция типа: `Номенклатура: СправочникСсылка.` / `Новый
+    // СправочникСсылка.` / `Тип X = СправочникСсылка.` — подсказываем имена
+    // объектов метаданных из деклараций (`#1c СправочникСсылка.X = …`).
+    // Двоеточие перед именем типа (или `Новый`/`Тип … =`) отличает позицию
+    // типа от выражения (`СправочникСсылка.Склады` как значение не бывает).
+    if (this.options.decls && this.options.decls.length > 0) {
+      const objStart = offset - member.object.length - member.prefix.length - 1;
+      const beforeObj = doc.text.slice(0, objStart).replace(/\s+$/, "");
+      // `\b` в JS не знает кириллицы (`Новый`), поэтому — граница по
+      // началу строки/пробелу/скобке явно.
+      if (/(?:[:=]|(?:^|[\s(<,])Новый|[<,])$/u.test(beforeObj)) {
+        const items = typeObjectItems(member.object, member.prefix, this.options.decls);
+        if (items.length > 0) return { isIncomplete: false, items };
+      }
+    }
     // Тип приёмника — из текста (дёшево, без проверки всего модуля):
     // 1) аннотация параметра/переменной (`Числа: Массив<Число>`);
     // 2) `Склад = Менеджер.X.Метод(…)` или `Склад = Функция(…)`;
@@ -508,7 +524,9 @@ export class TypedBslServer {
       if (refKey) receiverType = this.metaTypeByPlatformKey(refKey) ?? undefined;
     }
     if (!receiverType || receiverType.kind === "Any" || receiverType.kind === "Unknown") {
-      const byPath = managerPathItems(typed, p.position.line, p.position.character, this.options.decls ?? []);
+      // Исходный текст (а не `typed`): `completeForCompletion` убирает голую
+      // точку (`Справочники.` → `Справочники;`), и путь менеджера не находится.
+      const byPath = managerPathItems(doc.text, p.position.line, p.position.character, this.options.decls ?? []);
       if (byPath) return { isIncomplete: false, items: filterByPrefix(byPath, member.prefix) };
     }
     if (!receiverType || receiverType.kind === "Any" || receiverType.kind === "Unknown") {

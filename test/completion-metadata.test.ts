@@ -1,7 +1,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { managerMembers, referenceMembers } from "../src/lsp/manager-methods.js";
-import { managerPathItems } from "../src/lsp/completion.js";
+import { managerPathItems, typeObjectItems } from "../src/lsp/completion.js";
 
 /** Декларации справочника «Склады» с модулем менеджера. */
 const DECLS = [
@@ -97,4 +97,16 @@ test("подсказка для `Скла` — менеджер и его мет
   const items = managerPathItems(text, 1, "\tС = Справочники.Скла".length, [decls]);
   assert.ok(items);
   assert.deepEqual(items.map((i) => i.label).sort(), ["СкладскиеПомещения", "Склады"]);
+});
+
+test("typeObjectItems: объекты типа метаданных из `#1c`-привязок (`СправочникСсылка.`)", () => {
+  const decls = [
+    "#1c СправочникСсылка.Номенклатура = НоменклатураСсылка;",
+    "#1c СправочникСсылка.Склады = СкладыСсылка;",
+    "#1c ДокументСсылка.Заказ = ЗаказСсылка;",
+  ];
+  assert.deepEqual(typeObjectItems("СправочникСсылка", "", decls).map((i) => i.label), ["Номенклатура", "Склады"]);
+  assert.deepEqual(typeObjectItems("СправочникСсылка", "Ном", decls).map((i) => i.label), ["Номенклатура"]);
+  assert.deepEqual(typeObjectItems("ДокументСсылка", "", decls).map((i) => i.label), ["Заказ"]);
+  assert.deepEqual(typeObjectItems("РегистрСведений", "", decls).map((i) => i.label), []);
 });
