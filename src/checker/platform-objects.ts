@@ -305,7 +305,9 @@ for (const [ru] of Object.entries(PLATFORM_METHODS)) {
   const info = PLATFORM_METHODS[ru]!;
   for (const [mru, m] of Object.entries(info.methods)) {
     const mk = mru.toLowerCase();
-    const genRet = typeFromName(m.ret);
+    // Возврат из синтакс-помощника — как тип параметра: «Число, Неопределено» →
+    // объединение, «Массив из X» → коллекция и т.п.
+    const genRet = typeFromTypeName(m.ret);
     const params = m.params.map((p) => typeFromTypeName(p.type));
     // variadic — только если есть необязательные параметры: «Произвольный»
     // параметр имеет тип `Любой` (типы не проверяются), но арность — строгая.
