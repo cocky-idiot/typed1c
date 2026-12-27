@@ -146,6 +146,10 @@ export interface FunctionDecl {
   trailingComments?: string[];
   /** Пустые строки до следующего элемента (дословно). */
   trailingLines?: string[];
+  /** Захваченные внешние переменные (заполняет чекер для вложенных функций). */
+  captures?: { name: string; key: string }[];
+  /** Имя скрытого параметра-контекста (заполняет чекер). */
+  contextParam?: string;
 }
 
 export interface ProcedureDecl {
@@ -167,6 +171,10 @@ export interface ProcedureDecl {
   trailingComments?: string[];
   /** Пустые строки до следующего элемента (дословно). */
   trailingLines?: string[];
+  /** Захваченные внешние переменные (заполняет чекер для вложенных процедур). */
+  captures?: { name: string; key: string }[];
+  /** Имя скрытого параметра-контекста (заполняет чекер). */
+  contextParam?: string;
 }
 
 /**
@@ -249,6 +257,10 @@ export interface NestedRoutine {
   kind: "NestedRoutine";
   routine: FunctionDecl | ProcedureDecl;
   span: Span;
+  /** Захваченные внешние переменные (заполняет чекер). */
+  captures?: NestedCapture[];
+  /** Имя скрытого параметра-контекста (заполняет чекер). */
+  contextParam?: string;
 }
 
 /** Локальный псевдоним типа внутри процедуры/функции: `Тип Имя<A,B> = ...;`. */
@@ -458,6 +470,23 @@ export interface ArrowFunctionExpression {
   /** Тело-блок (`(a, b) => { …; Возврат …; }`): операторы. */
   block?: Statement[];
   span: Span;
+  /**
+   * Захваченные внешние переменные (заполняет чекер): имя в исходном
+   * написании → ключ в контекст-объекте (по умолчанию — имя). Контекст-
+   * объект (`Новый Структура`) передаётся скрытым параметром при выносе
+   * лямбды в функцию `__<Внешняя>_Лямбда`.
+   */
+  captures?: { name: string; key: string }[];
+  /** Имя скрытого параметра-контекста (заполняет чекер). */
+  contextParam?: string;
+  /** Имя вынесенной функции лямбды (заполняет эмиттер). */
+  hoistedName?: string;
+}
+
+/** Захват внешней переменной вложенной функцией (заполняет чекер). */
+export interface NestedCapture {
+  name: string;
+  key: string;
 }
 
 export interface CallExpression {

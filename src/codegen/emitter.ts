@@ -35,6 +35,14 @@ class Emitter {
   private currentOuter = "";
   /** Вложенные функции: исходное имя → вынесенное (`Внешняя_Вложенная`). */
   private readonly hoistedNames = new Map<string, string>();
+  /** Отображение имён захвата текущей вынесенной функции (`имя` → `Контекст.имя`). */
+  private captureMap = new Map<string, string>();
+  /** Захваченные переменные вынесенной функции при эмиссии (нижний регистр имён). */
+  private captureStack: Map<string, string>[] = [];
+  /** Захват вложенных функций по полному вынесенному имени (нижний регистр). */
+  private readonly hoistedCaptures = new Map<string, { name: string; key: string }[]>();
+  /** Вложенные функции, локальные для эмитируемого тела (нижний регистр). */
+  private activeNestedRoutines = new Set<string>();
 
   private readonly eol: "\n" | "\r\n";
 
@@ -124,13 +132,13 @@ class Emitter {
     // Строки между директивой и заголовком (комментарий-описание метода).
     for (const c of fn.leadingComments ?? []) this.emitLine(c, null, depth);
     for (const line of fn.headerLines ?? []) this.emitLine(line, null, depth);
-    const params = fn.params.map((p) => this.emitParam(p)).join(", ");
+    const params = this.emitParamsWithContext(fn.params, fn.contextParam);
     const exportKw = fn.export ? " Экспорт" : "";
     const savedOuter = this.currentOuter;
     this.currentOuter = name;
     this.emitLine(`Функция ${name}(${params})${exportKw}`, fn.span.start.line, depth, fn.trailingComments);
     this.emitOwnLines(fn.ownLines, depth);
-    this.emitBody(fn.body, depth + 1);
+    this.withCaptures(fn, () => this.emitBody(fn.body, depth + 1));
     this.emitLine("КонецФункции", null, depth);
     this.emitTrailingLines(fn, depth);
     this.currentOuter = savedOuter;
@@ -140,16 +148,82 @@ class Emitter {
     this.emitDirectives(fn.directives, depth);
     for (const c of fn.leadingComments ?? []) this.emitLine(c, null, depth);
     for (const line of fn.headerLines ?? []) this.emitLine(line, null, depth);
-    const params = fn.params.map((p) => this.emitParam(p)).join(", ");
+    const params = this.emitParamsWithContext(fn.params, fn.contextParam);
     const exportKw = fn.export ? " Экспорт" : "";
     const savedOuter = this.currentOuter;
     this.currentOuter = name;
     this.emitLine(`Процедура ${name}(${params})${exportKw}`, fn.span.start.line, depth, fn.trailingComments);
     this.emitOwnLines(fn.ownLines, depth);
-    this.emitBody(fn.body, depth + 1);
+    this.withCaptures(fn, () => this.emitBody(fn.body, depth + 1));
     this.emitLine("КонецПроцедуры", null, depth);
     this.emitTrailingLines(fn, depth);
     this.currentOuter = savedOuter;
+  }
+
+  /**
+   * Параметры вынесенной функции: собственные + скрытый параметр-контекст
+   * последним (если есть захват).
+   */
+  private emitParamsWithContext(params: A.Param[], contextParam: string | undefined): string {
+    const own = params.map((p) => this.emitParam(p));
+    return (contextParam ? [...own, contextParam] : own).join(", ");
+  }
+
+  /**
+   * Эмиссия тела вынесенной функции с подстановкой захваченных имён:
+   * `ЕстьВБазе` → `Контекст.ЕстьВБазе`.
+   */
+  private withCaptures(
+    fn: { captures?: { name: string; key: string }[]; contextParam?: string },
+    run: () => void,
+  ): void {
+    const map = new Map<string, string>();
+    if (fn.captures && fn.contextParam) {
+      for (const c of fn.captures) map.set(c.name.toLowerCase(), `${fn.contextParam}.${c.key}`);
+    }
+    this.captureStack.push(map);
+    const saved = this.captureMap;
+    this.captureMap = map;
+    try {
+      run();
+    } finally {
+      this.captureMap = saved;
+      this.captureStack.pop();
+    }
+  }
+
+  /**
+   * Контекст-выражение для вызова вложенной функции по имени (если у неё
+   * зарегистрирован захват). Возвращается `Новый Структура("Имя", Имя)` —
+   * с учётом поля контекста, если вызов сам внутри вынесенной функции.
+   */
+  private nestedCaptureContext(localName: string): string | null {
+    const key = localName.toLowerCase();
+    if (!this.activeNestedRoutines.has(key)) return null;
+    const name = this.hoistedNames.get(key);
+    if (!name) return null;
+    const caps = this.hoistedCaptures.get(name.toLowerCase());
+    if (!caps || caps.length === 0) return null;
+    return this.contextFor(
+      caps.map((c) => ({ name: this.captureMap.get(c.key) ?? c.name, key: c.key })),
+    );
+  }
+
+  /** Ключ (полное имя вынесенной функции) зарегистрированной вложенной функции. */
+  private hoistedNameKey(localKey: string): string | null {
+    const name = this.hoistedNames.get(localKey);
+    return name ? name.toLowerCase() : null;
+  }
+
+  /**
+   * Выражение контекст-объекта для вызова: `Новый Структура("Порог", Порог)`
+   * — захваченные переменные текущей области (по значению на момент вызова).
+   */
+  private contextFor(captures: { name: string; key: string }[]): string {
+    // В 1С `Новый Структура("Ключ1, Ключ2", З1, З2)`: ключи — одна строка через запятую.
+    const keys = JSON.stringify(captures.map((c) => c.key).join(", "));
+    const vals = captures.map((c) => c.name).join(", ");
+    return `Новый Структура(${keys}, ${vals})`;
   }
 
   /** Строки-комментарии внутри заголовка метода (`Функция П() // …`). */
@@ -180,15 +254,34 @@ class Emitter {
         if (this.hoistedNames.has(key)) continue;
         const name = this.hoistedName(s.routine.name);
         this.hoistedNames.set(key, name);
+        if (s.captures && s.contextParam) {
+          s.routine.captures = s.captures;
+          s.routine.contextParam = s.contextParam;
+          this.hoistedCaptures.set(name.toLowerCase(), s.captures);
+        }
         this.hoisted.push({ fn: s.routine, name, depth: 0 });
       }
     }
+    // Внутри тела — вызовы вложенных функций, у которых есть захват, получают
+    // контекст-объект последним аргументом.
+    const routineKeys = new Set<string>();
     for (const s of body) {
-      if (s.kind === "NestedRoutine") continue;
-      this.emitStatement(s, depth);
+      if (s.kind !== "NestedRoutine") continue;
+      const key = s.routine.name.toLowerCase();
+      if (this.hoistedNames.has(key)) routineKeys.add(key);
     }
-    this.hoistedNames.clear();
-    for (const [k, v] of savedNames) this.hoistedNames.set(k, v);
+    const savedNested = this.activeNestedRoutines;
+    this.activeNestedRoutines = routineKeys;
+    try {
+      for (const s of body) {
+        if (s.kind === "NestedRoutine") continue;
+        this.emitStatement(s, depth);
+      }
+    } finally {
+      this.activeNestedRoutines = savedNested;
+      this.hoistedNames.clear();
+      for (const [k, v] of savedNames) this.hoistedNames.set(k, v);
+    }
   }
 
 
@@ -517,7 +610,12 @@ class Emitter {
     const collection = this.emitCollectionOperand(fm.collection, depth);
     // Шаг может быть лямбдой: её тело подставляется прямо в развёртку.
     const lambda = fm.fn.kind === "ArrowFunctionExpression" ? fm.fn : null;
-    const fnName = lambda ? "" : this.emitExpr(fm.fn);
+    // Для вложенной функции с захватом `emitExpr` уже подставляет контекст
+    // (`__Ф(…, Новый Структура(…))`), поэтому `callStep` не должен дописывать
+    // его второй раз: запоминаем только простое имя.
+    const fnName = lambda ? "" : fm.fn.kind === "NameExpression"
+      ? (this.hoistedNames.get(fm.fn.name.toLowerCase()) ?? fm.fn.name)
+      : this.emitExpr(fm.fn);
 
     if (fm.method === "сортировать") {
       this.emitSortInto(target, collection, lambda, fnName, sourceLine, depth);
@@ -706,9 +804,73 @@ class Emitter {
     fnName: string,
     args: string[],
   ): string {
-    if (!lambda) return `${fnName}(${args.join(", ")})`;
+    if (!lambda) {
+      // Именованная вложенная функция с захватом (имя уже вынесенное):
+      // контекст-объект последним аргументом.
+      const caps = this.hoistedCaptures.get(fnName.toLowerCase());
+      if (caps && caps.length > 0) {
+        const ctx = this.contextFor(
+          caps.map((c) => ({ name: this.captureMap.get(c.key) ?? c.name, key: c.key })),
+        );
+        return `${fnName}(${[...args, ctx].join(", ")})`;
+      }
+      return `${fnName}(${args.join(", ")})`;
+    }
+    // Лямбда с захватом внешних переменных выносится во вложенную функцию
+    // со скрытым параметром-контекстом (контекст-объект): тело с захваченными
+    // именами inline-подстановкой не вставить.
+    if (lambda.captures && lambda.captures.length > 0) {
+      const name = this.hoistLambda(lambda);
+      return `${name}(${this.callArgsWithContext(lambda, args)})`;
+    }
     if (lambda.block) return `${this.hoistBlockLambda(lambda)}(${args.join(", ")})`;
     return this.substituteLambda(lambda, args);
+  }
+
+  /** Аргументы вызова лямбды с контекст-объектом последним параметром. */
+  private callArgsWithContext(lambda: A.ArrowFunctionExpression, args: string[]): string {
+    const captures = (lambda.captures ?? []).map((c) => ({
+      key: c.key,
+      name: this.captureMap.get(c.name.toLowerCase()) ?? c.name,
+    }));
+    return [...args, this.contextFor(captures)].join(", ");
+  }
+
+  /**
+   * Вынос лямбды (с захватом внешних переменных) во вложенную функцию
+   * `__<Внешняя>_Лямбда[_N]`: тело-выражение становится `Возврат <expr>`,
+   * тело-блок печатается как есть; захваченные имена заменяются на поля
+   * контекст-объекта (`Контекст.Имя`).
+   */
+  private hoistLambda(lambda: A.ArrowFunctionExpression): string {
+    const known = lambda.hoistedName;
+    if (known && this.hoisted.some((h) => h.name === known)) return known;
+    const base = this.currentOuter ? `__${this.currentOuter}_Лямбда` : "Лямбда";
+    const taken = new Set(this.hoisted.map((h) => h.name.toLowerCase()));
+    let name = base;
+    let n = 2;
+    while (taken.has(name.toLowerCase())) {
+      name = `${base}_${n}`;
+      n++;
+    }
+    const body: A.Statement[] = lambda.block
+      ? lambda.block
+      : [{ kind: "ReturnStatement", value: lambda.body, span: lambda.body.span } as A.ReturnStatement];
+    const fn: A.FunctionDecl = {
+      kind: "FunctionDecl",
+      name,
+      typeParams: [],
+      params: lambda.params,
+      returnType: null,
+      export: false,
+      body,
+      span: lambda.span,
+      captures: lambda.captures,
+      contextParam: lambda.contextParam,
+    };
+    this.hoisted.push({ fn, name, depth: 0 });
+    lambda.hoistedName = name;
+    return name;
   }
 
   /**
@@ -738,6 +900,8 @@ class Emitter {
       export: false,
       body: lambda.block ?? [],
       span: lambda.span,
+      captures: lambda.captures,
+      contextParam: lambda.contextParam,
     };
     this.hoisted.push({ fn, name, depth: 0 });
     this.blockLambdas.set(lambda, name);
@@ -773,6 +937,16 @@ class Emitter {
       return `?(${l} = Неопределено, ${this.emitExprWithRenames(e.right, renames)}, ${l})`;
     }
     if (e.kind === "CallExpression") {
+      // Вызов вложенной функции с захватом внутри inline-подстановки лямбды:
+      // контекст-объект последним аргументом (как в `emitExpr`).
+      if (e.callee.kind === "NameExpression" && !renames.has(e.callee.name.toLowerCase())) {
+        const ctx = this.nestedCaptureContext(e.callee.name);
+        if (ctx) {
+          const args = e.args.map((a) => this.emitExprWithRenames(a, renames));
+          args.push(ctx);
+          return `${this.hoistedNames.get(e.callee.name.toLowerCase()) ?? e.callee.name}(${args.join(", ")})`;
+        }
+      }
       const args = e.args.map((a) => this.emitExprWithRenames(a, renames)).join(", ");
       return `${this.emitExprWithRenames(e.callee, renames)}(${args})`;
     }
@@ -850,14 +1024,27 @@ class Emitter {
         return e.value ? "Истина" : "Ложь";
       case "NullLiteral":
         return "NULL";
-      case "NameExpression":
+      case "NameExpression": {
+        // Захваченная переменная внутри вынесенной функции — поле контекста.
+        const cap = this.captureMap.get(e.name.toLowerCase());
+        if (cap) return cap;
         // Ссылка на вложенную функцию заменяется её вынесенным именем.
         return this.hoistedNames.get(e.name.toLowerCase()) ?? e.name;
+      }
       case "PropertyAccessExpression":
         return `${this.emitExpr(e.object)}.${e.property}`;
       case "IndexAccessExpression":
         return `${this.emitExpr(e.object)}[${this.emitExpr(e.index)}]`;
       case "CallExpression": {
+        // Вызов вложенной функции с захватом: последним аргументом — контекст-объект.
+        if (e.callee.kind === "NameExpression") {
+          const ctx = this.nestedCaptureContext(e.callee.name);
+          if (ctx) {
+            const args = e.args.map((a) => this.emitExpr(a));
+            args.push(ctx);
+            return `${this.hoistedNames.get(e.callee.name.toLowerCase()) ?? e.callee.name}(${args.join(", ")})`;
+          }
+        }
         return `${this.emitExpr(e.callee)}(${this.emitArgs(e.args, e.commaSpaces, e.spaceAfterComma)})`;
       }
       case "NewExpression": {

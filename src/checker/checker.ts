@@ -1048,38 +1048,43 @@ export class Checker {
   // ===== routines =====
 
   /**
-   * Проверяет, что вложенная функция не «захватывает» внешние имена
-   * (вариант A: без замыканий). Разрешены: собственные параметры, локальные
-   * объявления/вложенные функции тела и глобальные функции/переменные платформы.
-   * TODO(lambdas): снять ограничение (захват через скрытый параметр).
+   * Захват внешних переменных вложенной функцией/лямбдой: снимаем
+   * захваченные имена (кто не параметр, не объявлен внутри и не глобальная
+   * функция/платформа) и записываем их в `captures` + имя скрытого
+   * параметра-контекста. Эмиттер передаёт контекст-объект `Новый Структура`
+   * при вызове и читает поля `Контекст.<Имя>` внутри вынесенной функции.
    */
-  private checkNoCapture(decl: A.FunctionDecl | A.ProcedureDecl): void {
+  private collectCaptures(
+    params: A.Param[],
+    body: A.Statement[],
+    typeParams: string[],
+    target: { captures?: { name: string; key: string }[]; contextParam?: string },
+  ): void {
     const allowed = new Set<string>();
-    for (const p of decl.params) allowed.add(p.name.toLowerCase());
-    for (const name of declaredNamesOf(decl.body)) allowed.add(name);
-    const declaredInside = decl.typeParams.map((t) => t.toLowerCase());
-    for (const t of declaredInside) allowed.add(t);
+    for (const p of params) allowed.add(p.name.toLowerCase());
+    for (const name of declaredLocalsOf(body)) allowed.add(name);
+    for (const t of typeParams) allowed.add(t.toLowerCase());
 
+    // Имена, переприсвоенные после определения функции/лямбды, в контексте
+    // были бы «снимком» старого значения — отказываемся от захвата по имени
+    // (переменная должна передаваться параметром или читаться глобально).
+    const found = new Map<string, string>();
     const visit = (node: unknown): void => {
       if (!node || typeof node !== "object") return;
       const n = node as Record<string, unknown>;
       if (n["kind"] === "NameExpression") {
         const name = String(n["name"] ?? "");
         const key = name.toLowerCase();
-        const span = n["span"] as Span | undefined;
+        // Внешняя переменная: есть в областях видимости и не является
+        // глобальной/функцией модуля/вложенной функцией рутины.
         if (
-          span &&
           key.length > 0 &&
           !allowed.has(key) &&
           !GLOBALS.has(key) &&
-          !this.routines.has(key) &&
-          this.lookup(key) !== undefined
+          this.lookup(key) !== undefined &&
+          !found.has(key)
         ) {
-          this.diagnostics.error(
-            span,
-            `Вложенная функция использует внешнюю переменную "${name}" — захват не поддерживается`,
-            "E3070",
-          );
+          found.set(key, name);
         }
       }
       for (const value of Object.values(n)) {
@@ -1087,7 +1092,43 @@ export class Checker {
         else if (value && typeof value === "object") visit(value);
       }
     };
-    visit(decl.body);
+    visit(body);
+    if (found.size === 0) return;
+    // Имя в контекст-объекте — как в исходнике (`ЕстьВБазе`), а не нижний регистр.
+    target.captures = [...found.entries()].map(([key, name]) => ({ name, key: name }));
+    target.contextParam = this.nextContextParam(body);
+  }
+
+  /**
+   * Уникальное имя скрытого параметра-контекста в теле: если у функции уже
+   * есть параметр/локальная `__Контекст` — берём `__Контекст_2` и т.д.
+   */
+  private nextContextParam(body: A.Statement[]): string {
+    const used = new Set<string>();
+    for (const s of this.scopes) for (const k of s.keys()) used.add(k);
+    for (const n of declaredNamesOf(body)) used.add(n);
+    let name = "__Контекст";
+    let n = 2;
+    while (used.has(name.toLowerCase())) {
+      name = `__Контекст_${n}`;
+      n++;
+    }
+    return name;
+  }
+
+  /**
+   * Захват внешних имён вложенной функцией (NestedRoutine): пишем и в
+   * узел `NestedRoutine` (его читает эмиттер), и в саму функцию.
+   */
+  private checkCaptures(
+    decl: A.FunctionDecl | A.ProcedureDecl,
+    node?: A.NestedRoutine,
+  ): void {
+    this.collectCaptures(decl.params, decl.body, decl.typeParams, decl);
+    if (node && decl.captures && decl.contextParam) {
+      node.captures = decl.captures;
+      node.contextParam = decl.contextParam;
+    }
   }
 
   /** Запросы модуля с известными колонками (после `checkModule`). */
@@ -1300,7 +1341,7 @@ export class Checker {
           span: d.span,
           decl: d,
         });
-        this.checkNoCapture(d);
+        this.checkCaptures(d, stmt);
         this.checkRoutine(d);
         return;
       }
@@ -2725,41 +2766,10 @@ export class Checker {
             this.currentIsFunction = true;
             this.flow = makeState();
             try {
+              // Захват — до проверки тела: иначе локальные переменные тела
+              // (`Да = …`) попадут в текущую область и будут приняты за захват.
+              this.collectCaptures(e.params, e.block, [], e);
               this.checkBody(e.block);
-              // Захват внешних переменных: блок-лямбда выносится во вложенную
-              // функцию, которая их не видит (как NestedRoutine) — ошибка как у
-              // вложенных функций.
-              const allowed = new Set<string>();
-              for (const p of e.params) allowed.add(p.name.toLowerCase());
-              for (const n of declaredNamesOf(e.block)) allowed.add(n.toLowerCase());
-              const visit = (node: unknown): void => {
-                if (!node || typeof node !== "object") return;
-                const n = node as Record<string, unknown>;
-                if (n["kind"] === "NameExpression") {
-                  const nm = String(n["name"] ?? "");
-                  const key = nm.toLowerCase();
-                  const span = n["span"] as Span | undefined;
-                  if (
-                    span &&
-                    key.length > 0 &&
-                    !allowed.has(key) &&
-                    !GLOBALS.has(key) &&
-                    !this.routines.has(key) &&
-                    this.lookup(key) !== undefined
-                  ) {
-                    this.diagnostics.error(
-                      span,
-                      `Лямбда использует внешнюю переменную "${nm}" — захват не поддерживается`,
-                      "E3070",
-                    );
-                  }
-                }
-                for (const value of Object.values(n)) {
-                  if (Array.isArray(value)) for (const v of value) visit(v);
-                  else if (value && typeof value === "object") visit(value);
-                }
-              };
-              visit(e.block);
               const retT = declaredRet ?? this.inferReturnType(e.block);
               return { kind: "Function", params, returnType: retT };
             } finally {
@@ -2768,6 +2778,9 @@ export class Checker {
               this.currentIsFunction = savedIsFn;
             }
           }
+          // Захват внешних переменных однострочной лямбдой — до проверки
+          // тела (иначе имена из тела уже в текущей области).
+          if (!e.block) this.collectCaptures(e.params, [retStmt(e.body)], [], e);
           const bodyT = this.checkExpr(e.body);
           if (declaredRet) this.ensureAssignable(bodyT, declaredRet, e.body.span, "возвращаемое значение лямбды");
           return { kind: "Function", params, returnType: declaredRet ?? bodyT };
@@ -3865,6 +3878,39 @@ function bodyAlwaysReturns(body: A.Statement[]): boolean {
 }
 
 /** Имена, объявленные внутри тела (параметры/переменные/вложенные функции). */
+/** Одно-инструкционное тело лямбды-выражения: `Возврат <expr>`. */
+function retStmt(value: A.Expr): A.ReturnStatement {
+  return { kind: "ReturnStatement", value, span: value.span };
+}
+
+/**
+ * Имена, объявленные внутри тела как локальные (объявления/циклы/вложенные
+ * функции). Присваивания (`X = …`) сюда не входят: если `X` — внешняя
+ * переменная, это запись в захваченную переменную, а не объявление локальной.
+ */
+function declaredLocalsOf(body: A.Statement[]): Set<string> {
+  const out = new Set<string>();
+  const visit = (stmts: A.Statement[]): void => {
+    for (const s of stmts) {
+      if (s.kind === "VarDeclStatement") out.add(s.name.toLowerCase());
+      else if (s.kind === "LegacyVarDecl") for (const n of s.names) out.add(n.toLowerCase());
+      else if (s.kind === "NestedRoutine") out.add(s.routine.name.toLowerCase());
+      else if (s.kind === "IfStatement") {
+        for (const b of s.branches) visit(b.body);
+        if (s.elseBody) visit(s.elseBody);
+      } else if (s.kind === "TryStatement") {
+        visit(s.tryBody);
+        visit(s.catchBody);
+      } else if (s.kind === "WhileStatement" || s.kind === "ForStatement" || s.kind === "ForEachStatement") {
+        if (s.kind === "ForStatement" || s.kind === "ForEachStatement") out.add(s.variable.toLowerCase());
+        visit(s.body);
+      }
+    }
+  };
+  visit(body);
+  return out;
+}
+
 function declaredNamesOf(body: A.Statement[]): Set<string> {
   const out = new Set<string>();
   const visit = (stmts: A.Statement[]): void => {
