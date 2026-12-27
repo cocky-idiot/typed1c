@@ -3586,8 +3586,56 @@ export class Checker {
   /** Пометить тип как «из метаданных» (статичный состав реквизитов). */
   private asMeta(type: T.Type, name: string, displayObject?: string): T.Type {
     if (type.kind !== "Struct") return type;
-    if (displayObject && !type.metaObject) return { ...type, meta: name, metaObject: displayObject };
-    return { ...type, meta: name };
+    const withTab = this.withTabularSections(type, name);
+    if (displayObject && !withTab.metaObject) return { ...withTab, meta: name, metaObject: displayObject };
+    return { ...withTab, meta: name };
+  }
+
+  /**
+   * Добавить табличные части объекта метаданных к его ссылке/объекту.
+   * В декларациях ТЧ заданы отдельно: `#1c Документ.X.ТЧ = XТабличнаяЧасть_ТЧ`,
+   * `#1c Справочник.X.ТЧ = …`; в 1С они поля объекта/ссылки
+   * (`ВозвратТоваров.Товары` — `ТаблицаЗначений` с колонками ТЧ).
+   */
+  private withTabularSections(type: T.StructType, metaKey: string): T.StructType {
+    const dot = metaKey.indexOf(".");
+    if (dot < 0) return type;
+    const kind = metaKey.slice(0, dot).toLowerCase();
+    // Табличные части есть только у объекта (`ДокументОбъект.X`,
+    // `СправочникОбъект.X`, …), у ссылки (`ДокументСсылка.X`) их нет.
+    const collection =
+      kind === "документобъект" || kind === "документы"
+        ? "документ"
+        : kind === "справочникобъект" || kind === "справочники"
+          ? "справочник"
+          : kind === "планобменаобъект" || kind === "планыобмена"
+            ? "планобмена"
+            : kind === "планвидовхарактеристикобъект"
+              ? "планвидовхарактеристик"
+              : null;
+    if (!collection) return type;
+    const objectName = metaKey.slice(dot + 1).toLowerCase();
+    if (objectName.includes(".")) return type;
+    const prefix = `${collection}.${objectName}.`;
+    let fields: Map<string, T.StructField> | null = null;
+    for (const [key, alias] of this.platformTypeMap) {
+      if (!key.startsWith(prefix)) continue;
+      const tsKey = key.slice(prefix.length);
+      if (tsKey.includes(".")) continue;
+      if (fields === null) fields = new Map(type.fields);
+      if (fields.has(tsKey)) continue;
+      // Колонки ТЧ: структура из `XТабличнаяЧасть_ТЧ`.
+      const target = this.typeAliases.get(alias.toLowerCase());
+      const tsType = target ? this.resolveAliasCached(alias, target.decl.type) : null;
+      const columns: T.StructType =
+        tsType && tsType.kind === "Struct" ? tsType : { kind: "Struct", fields: new Map() };
+      const tsField: T.Type = { kind: "Collection", name: "ТаблицаЗначений", columns };
+      // Исходное написание имени ТЧ — из псевдонима (`XТабличнаяЧасть_Товары` → `Товары`).
+      const marker = alias.lastIndexOf("ТабличнаяЧасть_");
+      const displayName = marker >= 0 ? alias.slice(marker + "ТабличнаяЧасть_".length) : tsKey;
+      fields.set(tsKey, { name: displayName, key: tsKey, type: tsField, optional: false });
+    }
+    return fields ? { ...type, fields } : type;
   }
 
   /** Полный путь выражения (`Перечисления.Х.Значение`) в нижнем регистре. */
