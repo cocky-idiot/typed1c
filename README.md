@@ -4,6 +4,8 @@
 
 Спецификация языка и архитектуры: [`typed_bsl.md`](./typed_bsl.md) (v3 + актуализация).
 
+**Песочница в браузере:** https://cocky-idiot.github.io/typed1c/ — `parse → check → emit` прямо в браузере, без сервера.
+
 ## Возможности
 
 - Явные типы в параметрах, возвратах и переменных: `Имя: Тип = ...`, `Функция F(x: Число): Строка`.
@@ -214,10 +216,10 @@ npm run playground:build  # только собрать playground/bundle.js
 выражения под курсором (с учётом narrowing). Есть примеры (типы, вывод типов, ошибки,
 дженерики, типы запроса, замыкания), режим `strict` и «Поделиться» (код в URL-хэше).
 
-**Онлайн-версия (GitHub Pages):** при каждом push в `master` workflow
-`.github/workflows/pages.yml` собирает бандл и публикует `playground/` —
-`https://<аккаунт>.github.io/typed1c/`. Включить один раз: Settings → Pages →
-Build and deployment → Source: **GitHub Actions**.
+**Онлайн-версия (GitHub Pages):** https://cocky-idiot.github.io/typed1c/ — при каждом
+push в `master` workflow `.github/workflows/pages.yml` собирает бандл и публикует
+`playground/`. Включить один раз: Settings → Pages → Build and deployment →
+Source: **GitHub Actions**.
 
 ## Политика возврата
 
