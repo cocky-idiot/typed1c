@@ -166,3 +166,52 @@ test("loadObject reads attributes and tabular sections from XML", () => {
   assert.equal(renderType(obj!.tabularSections[0]!.attributes[1]!.type), "Число");
   assert.equal(obj!.routines.length, 1);
 });
+
+test("CommonModules: общий модуль → алиас-структура с методами", () => {
+  const xml = `<?xml version="1.0" encoding="UTF-8"?>
+<MetaDataObject xmlns="http://v8.1c.ru/8.3/MDClasses" xmlns:v8="http://v8.1c.ru/8.1/data/core">
+<CommonModule>
+  <Properties>
+    <Name>ОбщегоНазначенияКлиентСервер</Name>
+    <Synonym><v8:item><v8:lang>ru</v8:lang><v8:content>Общего назначения</v8:content></v8:item></Synonym>
+  </Properties>
+</CommonModule>
+</MetaDataObject>`;
+  const dir = mkdtempSync(join(tmpdir(), "tsl-cm-"));
+  mkdirSync(join(dir, "CommonModules", "ОбщегоНазначенияКлиентСервер", "Ext"), { recursive: true });
+  writeFileSync(join(dir, "CommonModules", "ОбщегоНазначенияКлиентСервер.xml"), xml, "utf8");
+  writeFileSync(
+    join(dir, "CommonModules", "ОбщегоНазначенияКлиентСервер", "Ext", "Module.bsl"),
+    "Функция СкопироватьСтруктуру(СтруктураИсточник) Экспорт\r\nВозврат СтруктураИсточник;\r\nКонецФункции\r\nПроцедура СообщитьПользователю(Текст) Экспорт\r\nКонецПроцедуры\r\n",
+    "utf8",
+  );
+  const obj = loadObject(
+    dir,
+    "CommonModules",
+    "ОбщегоНазначенияКлиентСервер",
+    join(dir, "CommonModules", "ОбщегоНазначенияКлиентСервер.xml"),
+  );
+  assert.ok(obj);
+  assert.equal(obj!.name, "ОбщегоНазначенияКлиентСервер");
+  assert.deepEqual(obj!.routines.map((r) => r.name), ["СкопироватьСтруктуру", "СообщитьПользователю"]);
+  const decls = renderDeclarations([obj!]);
+  assert.match(decls, /Тип ОбщегоНазначенияКлиентСервер = Структура<\{/);
+  assert.match(decls, /СкопироватьСтруктуру: \(Любой\) => Любой/);
+  assert.match(decls, /СообщитьПользователю: \(Любой\) => Неопределено/);
+  // Декларации разбираются и вызов метода распознаётся.
+  assert.equal(parse("t.tsl", decls).diagnostics.hasErrors, false);
+  const call = `Процедура П(Настройки: Структура)
+	Результат = ОбщегоНазначенияКлиентСервер.СкопироватьСтруктуру(Настройки);
+КонецПроцедуры`;
+  const { file, diagnostics } = parse("t.tsl", call);
+  const declFile = parse("decls.tsl", decls).file;
+  check(
+    { kind: "SourceFile", file: "t.tsl", items: [...declFile.items, ...file.items], span: file.span } as never,
+    { strict: true, compat: true, returnCheck: "off" },
+    diagnostics,
+  );
+  assert.deepEqual(
+    diagnostics.items.filter((d) => d.severity === "error").map((d) => d.message),
+    [],
+  );
+});

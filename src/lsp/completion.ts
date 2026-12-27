@@ -7,6 +7,7 @@ import { GLOBALS, methodsFor } from "../checker/platform.js";
 import { canonicalMethodName, collectionKindOf } from "./method-names.js";
 import { managerMembers, referenceMembers } from "./manager-methods.js";
 import { PLATFORM_METHODS, PLATFORM_GLOBALS } from "../checker/platform-methods-data.js";
+import { parse as parseSource } from "../parser/parser.js";
 
 export interface CompletionItem {
   label: string;
@@ -236,6 +237,12 @@ export function managerPathItems(
         return managerItems(`${collection}.${object}`, decls);
       }
     }
+    // `ОбщегоНазначенияКлиентСервер.` — общий модуль: алиас-структура с
+    // полями-функциями (`Тип X = Структура<{ Метод: (…) => … }>`) в декларах.
+    if (parts.length === 1) {
+      const mod = aliasStructItems(parts[0]!, prefix, decls);
+      if (mod.length > 0) return mod;
+    }
   }
 
   // 2) Переменная — приёмник-выражение (`Склад.`), назначенная от менеджера:
@@ -393,6 +400,56 @@ function managerItems(platformKey: string, decls: readonly string[]): Completion
     const ret = type.kind === "Function" ? T.typeToString(type.returnType) : T.typeToString(type);
     return { label, kind: KIND_METHOD, detail: `(${params}) → ${ret}` };
   });
+}
+
+/**
+ * Члены алиаса-структуры из деклараций (`Тип X = Структура<{ Метод: (…) => … }>`):
+ * общие модули (`ОбщегоНазначенияКлиентСервер.`) и прочие типы-структуры
+ * в позиции значения.
+ */
+function aliasStructItems(name: string, prefix: string, decls: readonly string[]): CompletionItem[] {
+  const want = name.toLowerCase();
+  for (const text of decls) {
+    let file: A.SourceFile;
+    try {
+      file = parseSource("<decls>", text).file;
+    } catch {
+      continue;
+    }
+    for (const item of file.items) {
+      if (item.kind !== "TypeAliasDecl") continue;
+      if (item.name.toLowerCase() !== want) continue;
+      if (item.type.kind !== "StructType") continue;
+      const out: CompletionItem[] = [];
+      for (const f of item.type.fields) {
+        if (prefix && !f.name.toLowerCase().startsWith(prefix.toLowerCase())) continue;
+        if (f.type.kind === "FuncType") {
+          const params = f.type.params.map((p) => typeText(p)).join(", ");
+          out.push({ label: f.name, kind: KIND_METHOD, detail: `(${params}) → ${typeText(f.type.returnType)}` });
+        } else {
+          out.push({ label: f.name, kind: KIND_FIELD, detail: typeText(f.type) });
+        }
+      }
+      return out;
+    }
+  }
+  return [];
+}
+
+/** Текст TypeExpr для подписи подсказки (`Любой`, `Структура<…>`). */
+function typeText(te: A.TypeExpr): string {
+  switch (te.kind) {
+    case "NamedType":
+      return te.parts.join(".");
+    case "GenericType":
+      return `${typeText(te.name)}<${te.args.map(typeText).join(", ")}>`;
+    case "UnionType":
+      return te.members.map(typeText).join(" | ");
+    case "FuncType":
+      return `(${te.params.map(typeText).join(", ")}) => ${typeText(te.returnType)}`;
+    case "StructType":
+      return "Структура";
+  }
 }
 
 /** Имена, объявленные в модуле: процедуры/функции, параметры и локальные. */

@@ -91,6 +91,7 @@ const KINDS = [
   "Enums",
   "AccumulationRegisters",
   "InformationRegisters",
+  "CommonModules",
 ] as const;
 export type ConfigKind = (typeof KINDS)[number];
 
@@ -507,10 +508,14 @@ export function loadObject(configDir: string, kind: string, dirName: string, xml
   const name = propName(root);
   if (!name) return null;
   const objectDir = join(configDir, kind, dirName);
-  const managerModulePath = [
-    join(objectDir, "Ext", "ManagerModule.bsl"),
-    join(objectDir, "ManagerModule.bsl"),
-  ].find((p) => existsSync(p)) ?? null;
+  // Общий модуль: `CommonModules/<Имя>/Ext/Module.bsl` (или `Module.bsl`),
+  // у остальных видов — модуль менеджера.
+  const isCommonModule = kind.toLowerCase() === "commonmodules";
+  const managerModulePath =
+    (isCommonModule
+      ? [join(objectDir, "Ext", "Module.bsl"), join(objectDir, "Module.bsl")]
+      : [join(objectDir, "Ext", "ManagerModule.bsl"), join(objectDir, "ManagerModule.bsl")]
+    ).find((p) => existsSync(p)) ?? null;
   const attributes =
     kind.toLowerCase() === "enums"
       ? enumAttributes(parseEnumValues(root))
@@ -570,6 +575,25 @@ export function renderDeclarations(objects: ObjectDecl[], options: RenderOptions
   ];
   for (const obj of objects) {
     out.push(`// ${obj.kind}.${obj.name}${notes ? ` — ${obj.synonyms.ru}` : ""}`);
+    // Общий модуль: `ОбщегоНазначенияКлиентСервер.Метод(…)` — тип-структура с
+    // полями-функциями (имя модуля как алиас). Процедуры — `=> Неопределено`.
+    if (obj.kind.toLowerCase() === "commonmodules") {
+      const methods = obj.routines.map((r) => {
+        const params = r.params.map(() => "Любой").join(", ");
+        const ret = r.isFunction ? (r.returnType ? renderType(r.returnType) : "Любой") : "Неопределено";
+        return `\t${safeFieldName(r.name)}: (${params}) => ${ret}`;
+      });
+      if (methods.length > 0) {
+        out.push(`Тип ${obj.name} = Структура<{\n${methods.join(",\n")}\n}>;`);
+      } else {
+        out.push(`Тип ${obj.name} = Структура<{}>;`);
+      }
+      if (notes) {
+        out.push(`// Методы общего модуля (${obj.routines.length})`);
+      }
+      out.push("");
+      continue;
+    }
     // 1. Структура-ссылка (реквизиты) и привязка платформенного имени.
     const refStructs = renderReferenceStructs(obj);
     if (refStructs) {

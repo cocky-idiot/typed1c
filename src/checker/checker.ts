@@ -2324,6 +2324,16 @@ export class Checker {
         // Встроенное перечисление платформы (`ВидГраницы.Включая`).
         const builtinEnum = builtinEnumType(e.name);
         if (builtinEnum) return builtinEnum;
+        // Псевдоним-тип, использованный как значение: общий модуль
+        // (`ОбщегоНазначенияКлиентСервер.Метод(…)` — `Тип X = Структура<{…}>`)
+        // и т.п.
+        {
+          const alias = this.typeAliases.get(e.name.toLowerCase());
+          if (alias && alias.params.length === 0) {
+            const resolved = this.resolveAliasCached(alias.decl.name, alias.decl.type);
+            if (resolved.kind !== "Any") return resolved;
+          }
+        }
         const routine = this.routines.get(e.name.toLowerCase());
         if (routine) {
           // Процедура значения не возвращает: используем её в выражении нельзя

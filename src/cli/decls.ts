@@ -5,7 +5,16 @@ import { readFileSync, writeFileSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { describeObjects, isDirectory, loadObjects, renderDeclarations, type ConfigKind } from "../tooling/generate.js";
 
-const KINDS: ConfigKind[] = ["Catalogs", "Documents", "ExchangePlans", "ChartOfCharacteristicTypes", "Enums"];
+const KINDS: ConfigKind[] = [
+  "Catalogs",
+  "Documents",
+  "ExchangePlans",
+  "ChartOfCharacteristicTypes",
+  "Enums",
+  "AccumulationRegisters",
+  "InformationRegisters",
+  "CommonModules",
+];
 
 interface Args {
   configDir: string | null;
