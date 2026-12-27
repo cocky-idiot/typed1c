@@ -31,6 +31,7 @@ LSP-клиент VS Code) на `tsl lsp` по stdio — диагностика, 
 | `typedBsl.decls` | `decls.tsl` | декларации (от корня проекта); можно указать путь к XML-выгрузке или проекту EDT — они сгенерируются |
 | `typedBsl.compat` | `true` | мягкие проверки обычного 1С-кода |
 | `typedBsl.strict` | `false` | строгий режим (ошибки вместо предупреждений) |
+| `typedBsl.serve` | `true` | фоновый `tsl serve`: сборка `.tsl → .bsl` при сохранении и живое подключение к EDT |
 | `typedBsl.cliRoot` | `""` | каталог пакета typed1c; пусто — автопоиск (настройка → рядом с расширением → `node_modules/typed1c` → `~/projects/typed1c`) |
 | `typedBsl.lspInspect` | `""` | порт `--inspect` для LSP-сервера (пусто — без отладки, например `9230`) |
 
@@ -46,6 +47,7 @@ LSP-клиент VS Code) на `tsl lsp` по stdio — диагностика, 
   - `Typed BSL: собрать .tsl → .bsl`
   - `Typed BSL: проверить (без записи)`
   - `Typed BSL: захватить .bsl в .tsl`
+  - `Typed BSL: перезапустить LSP` (после обновления `dist/` или `decls.tsl`)
 
 ## Структура проекта обработки
 
