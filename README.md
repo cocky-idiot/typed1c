@@ -183,6 +183,11 @@ npm run playground:build  # только собрать playground/bundle.js
 выражения под курсором (с учётом narrowing). Есть примеры, режим `strict` и «Поделиться»
 (код в URL-хэше).
 
+**Онлайн-версия (GitHub Pages):** при каждом push в `master` workflow
+`.github/workflows/pages.yml` собирает бандл и публикует `playground/` —
+`https://<аккаунт>.github.io/typed1c/`. Включить один раз: Settings → Pages →
+Build and deployment → Source: **GitHub Actions**.
+
 ## Политика возврата
 
 `--return-check=off|warn|error` (у `check`, `build`, `project`):

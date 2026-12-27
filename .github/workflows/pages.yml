@@ -1,0 +1,54 @@
+name: Pages (playground)
+
+on:
+  push:
+    branches: [master, main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  pages: write
+  id-token: write
+
+concurrency:
+  group: pages
+  cancel-in-progress: true
+
+jobs:
+  build:
+    name: Сборка playground
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+          cache: npm
+
+      - name: Установка зависимостей
+        run: npm ci
+
+      # В CI нет установленной 1С: данные платформенных методов — из снимка
+      # `test/fixtures` (локально их генерирует prebuild из shcntx_ru.hbk).
+      - name: Данные платформы (снимок из test/fixtures)
+        run: cp test/fixtures/platform-methods-data.ts src/checker/platform-methods-data.ts
+
+      - name: Сборка (dist/ + playground/bundle.js)
+        run: npm run playground:build
+
+      - name: Артефакт Pages
+        uses: actions/upload-pages-artifact@v3
+        with:
+          path: playground
+
+  deploy:
+    name: Деплой на GitHub Pages
+    needs: build
+    runs-on: ubuntu-latest
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - id: deployment
+        uses: actions/deploy-pages@v4
