@@ -7,6 +7,8 @@
 import { existsSync, mkdirSync, readdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
 import { dirname, join, relative, resolve, sep } from "node:path";
 import { compile } from "../compile.js";
+import { makeQueryColumns } from "../tooling/query-columns.js";
+import type { QueryColumnsFn } from "../tooling/query-columns.js";
 import type { CompileResult } from "../compile.js";
 import type { Diagnostic } from "../diagnostics.js";
 import { markGenerated, stripGenerated } from "./generated.js";
@@ -181,6 +183,18 @@ export interface BuildOptions {
   dry?: boolean;
 }
 
+/** Кеш функции типизации запросов по декларациям проекта (модель — один раз). */
+const queryColumnsCache = new WeakMap<TslProject, QueryColumnsFn | null>();
+
+function queryColumnsOf(project: TslProject): QueryColumnsFn | undefined {
+  if (project.decls.length === 0) return undefined;
+  if (!queryColumnsCache.has(project)) {
+    const decls = readDecls(project);
+    queryColumnsCache.set(project, decls ? makeQueryColumns([decls]) ?? null : null);
+  }
+  return queryColumnsCache.get(project) ?? undefined;
+}
+
 /** Собрать один `.tsl` в зеркальный `.bsl`. */
 export function buildModule(project: TslProject, tslFile: string, options: BuildOptions = {}): BuildOutcome {
   const bsl = targetOf(project, tslFile);
@@ -193,6 +207,7 @@ export function buildModule(project: TslProject, tslFile: string, options: Build
     // Декларации — фон проекта: их предупреждения не относятся к модулю.
     returnCheck: "off",
     decls,
+    queryColumns: queryColumnsOf(project),
   });
   const kind = moduleKind(bsl);
   // Диагностики только по модулю (не по декларациям `tsl decls`).

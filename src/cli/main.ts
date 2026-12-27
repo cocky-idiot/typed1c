@@ -5,6 +5,7 @@ import { readFileSync, writeFileSync } from "node:fs";
 import { basename, extname, dirname, join } from "node:path";
 import { compile } from "../compile.js";
 import { formatDiagnostic } from "../diagnostics.js";
+import { makeQueryColumns } from "../tooling/query-columns.js";
 
 interface Args {
   command: "check" | "build" | "help";
@@ -95,6 +96,9 @@ function main(): number {
     compat: args.compat,
     returnCheck: args.returnCheck ?? undefined,
     decls: decls.length > 0 ? decls : undefined,
+    // Литералы `"ВЫБРАТЬ …"` типизируются по тем же декларациям, что и
+    // `--decls` (в LSP/playground это работает всегда; здесь — при --decls).
+    queryColumns: makeQueryColumns(decls),
   });
 
   if (result.diagnostics.length > 0) {
