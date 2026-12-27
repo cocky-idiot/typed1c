@@ -89,10 +89,14 @@ function platformMethodsOf(ruName: string): Map<string, MethodSig> {
 export function typeStdMethodsOf(meta: string | undefined): Map<string, MethodSig> {
   const out = new Map<string, MethodSig>();
   if (!meta) return out;
-  const kind = meta.split(".")[0]!;
+  const kind = meta.split(".")[0]!.toLowerCase();
   for (const [ru, info] of Object.entries(PLATFORM_TYPE_METHODS)) {
     if (ru.toLowerCase() !== kind) continue;
     for (const [m, sig] of Object.entries(info.methods)) out.set(m.toLowerCase(), platformSigOf(sig));
+    // Свойства вида (`ОбменДанными`, `Дата`, `Номер`, …) — поля, а не методы.
+    for (const [p, sig] of Object.entries(info.props ?? {})) {
+      out.set(p.toLowerCase(), { returnType: platformTypeByName(sig.ret), property: true });
+    }
   }
   return out;
 }
@@ -238,6 +242,12 @@ export function methodsFor(base: Type): Map<string, MethodSig> {
   if (objKind) {
     const objMethods = objectMethodsFor(objKind);
     if (objMethods) return objMethods;
+  }
+  // Тип без ручного `OBJECT_DEFS`, но из синтакс-помощника (`ПараметрыОбменаДанными`,
+  // `КоллекцияДвижений`, …): методы/свойства вида по имени типа.
+  if (base.kind === "Collection" || base.kind === "Generic") {
+    const std = typeStdMethodsOf(base.name);
+    if (std.size > 0) return std;
   }
   // `collectionName` returns a lowercased key; compare canonicalized names.
   const name = collectionName(base)?.toLowerCase() ?? "";

@@ -181,18 +181,33 @@ function parseObjectPage(html) {
   const h1 = /<h1[^>]*>(.*?)<\/h1>/.exec(html);
   if (!h1) return null;
   const { ru, en } = parseTitle(stripHtml(h1[1]));
-  const methods = [];
-  const mi = html.indexOf("Методы:");
-  if (mi >= 0) {
+  const linksOf = (chapter) => {
+    const out = [];
+    const mi = html.indexOf(chapter);
+    if (mi < 0) return out;
     let seg = html.slice(mi);
     const next = seg.indexOf('<p class="V8SH_chapter"', 10);
     if (next > 0) seg = seg.slice(0, next);
     for (const m of seg.matchAll(/<a href="([^"]+)">([^<]+)<\/a>/g)) {
       const t = parseTitle(stripHtml(m[2]));
-      methods.push({ ru: t.ru, en: t.en, href: m[1] });
+      out.push({ ru: t.ru, en: t.en, href: m[1] });
     }
-  }
-  return { ru, en, methods };
+    return out;
+  };
+  const methods = linksOf("Методы:");
+  const props = linksOf("Свойства:");
+  return { ru, en, methods, props };
+}
+
+/** Страница свойства: тип из «Тип: <Имя>» (первая строка описания). */
+function parsePropertyPage(html) {
+  const i = html.indexOf("Тип:");
+  if (i < 0) return "";
+  const rest = html.slice(i + "Тип:".length);
+  const end = rest.search(/<br|<p class="V8SH_chapter"/);
+  const seg = stripHtml(end > 0 ? rest.slice(0, end) : rest.slice(0, 300));
+  const m = /^\s*([^.<]+)/.exec(seg);
+  return m ? m[1].trim() : "";
 }
 
 /** Страница метода: сигнатура `Метод(<A>, <B>)`, возврат `Тип: ...`, описание. */
@@ -301,7 +316,7 @@ for (const p of objectPages) {
   const ru = m[1].trim();
   const en = m[2].trim().replace(/\.<[^>]*>/, "");
   const obj = parseObjectPage(html);
-  if (!obj || !obj.methods.length) continue;
+  if (!obj || (!obj.methods.length && !obj.props.length)) continue;
   const methods = {};
   for (const mm of obj.methods) {
     const base = p.slice(0, p.lastIndexOf("/"));
@@ -317,7 +332,58 @@ for (const p of objectPages) {
       params: sig.params.map((x) => ({ name: x.name, type: x.type, optional: x.optional })),
     };
   }
-  familyMethods[ru] = { en, methods };
+  const props = {};
+  for (const pp of obj.props) {
+    const base = p.slice(0, p.lastIndexOf("/"));
+    const href = pp.href.startsWith("v8help://")
+      ? pp.href.replace("v8help://SyntaxHelperContext/", "")
+      : `${base}/${pp.href}`;
+    const content = files.get(href);
+    const ret = content ? parsePropertyPage(content.toString("utf8")) : "";
+    props[pp.ru] = { en: pp.en, ret };
+  }
+  familyMethods[ru] = { en, methods, props };
+}
+
+// Одиночные (не семейные) типы `catalog125` — `ПараметрыОбменаДанными`
+// (`DataExchangeParameters`) и др.: тоже с методами/свойствами.
+for (const p of objectPages) {
+  if (!p.startsWith("objects/catalog125/")) continue;
+  const html = files.get(p)?.toString("utf8");
+  if (!html) continue;
+  const h1 = /<h1[^>]*>(.*?)<\/h1>/.exec(html);
+  if (!h1) continue;
+  const title = stripHtml(h1[1]);
+  if (/\.<Имя/.test(title)) continue;
+  const obj = parseObjectPage(html);
+  if (!obj || (!obj.methods.length && !obj.props.length)) continue;
+  if (familyMethods[obj.ru]) continue;
+  const methods = {};
+  for (const mm of obj.methods) {
+    const base = p.slice(0, p.lastIndexOf("/"));
+    const href = mm.href.startsWith("v8help://")
+      ? mm.href.replace("v8help://SyntaxHelperContext/", "")
+      : `${base}/${mm.href}`;
+    const content = files.get(href);
+    let sig = { params: [], ret: "" };
+    if (content) sig = parseMethodPage(content.toString("utf8"));
+    methods[mm.ru] = {
+      en: mm.en,
+      ret: sig.ret,
+      params: sig.params.map((x) => ({ name: x.name, type: x.type, optional: x.optional })),
+    };
+  }
+  const props = {};
+  for (const pp of obj.props) {
+    const base = p.slice(0, p.lastIndexOf("/"));
+    const href = pp.href.startsWith("v8help://")
+      ? pp.href.replace("v8help://SyntaxHelperContext/", "")
+      : `${base}/${pp.href}`;
+    const content = files.get(href);
+    const ret = content ? parsePropertyPage(content.toString("utf8")) : "";
+    props[pp.ru] = { en: pp.en, ret };
+  }
+  familyMethods[obj.ru] = { en: obj.en, methods, props };
 }
 
 // Встроенные перечисления платформы (`ВидГраницы`, `РежимЗаписиДокумента`,
@@ -396,6 +462,8 @@ lines.push("");
 lines.push("export interface PlatformObjectInfo {");
 lines.push("  en: string;");
 lines.push("  methods: Record<string, PlatformMethodInfo>;");
+lines.push("  /** Свойства вида/объекта (`Загрузка`, `Дата`, `ОбменДанными`, …). */");
+lines.push("  props?: Record<string, { en: string; ret: string }>;");
 lines.push("}");
 lines.push("");
 lines.push("export const PLATFORM_METHODS: Record<string, PlatformObjectInfo> = {");
@@ -427,6 +495,13 @@ for (const ru of Object.keys(familyMethods).sort((a, b) => a.localeCompare(b, "r
     );
   }
   lines.push("    },");
+  if (o.props && Object.keys(o.props).length > 0) {
+    lines.push(`    props: {`);
+    for (const [pru, pp] of Object.entries(o.props)) {
+      lines.push(`      ${JSON.stringify(pru)}: { en: ${JSON.stringify(pp.en)}, ret: ${JSON.stringify(pp.ret)} },`);
+    }
+    lines.push("    },");
+  }
   lines.push("  },");
 }
 lines.push("};");

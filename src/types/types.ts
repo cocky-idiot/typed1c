@@ -237,7 +237,12 @@ export function isAssignable(source: Type, target: Type): boolean {
   if (source.kind === "Struct" && target.kind === "Collection") {
     // Обратное: параметр типа «Структура» (Collection «Структура» из
     // синтакс-помощника) принимает любую структуру (`Struct`).
-    return target.name.toLowerCase() === "структура";
+    if (target.name.toLowerCase() === "структура") return true;
+    // Встроенное перечисление (`РежимЗаписиДокумента.Запись` — Struct с `meta`)
+    // в параметре платформенного метода, где тип назван по имени перечисления
+    // (`Collection{name:"РежимЗаписиДокумента"}` из синтакс-помощника).
+    if (source.meta && source.meta.toLowerCase() === target.name.toLowerCase()) return true;
+    return false;
   }
   if (source.kind === "Generic" && target.kind === "Generic") {
     return (
