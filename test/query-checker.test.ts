@@ -229,3 +229,32 @@ test("выборка запроса: ссылочная колонка «Ссы�
   assert.equal(w.length, 1, w.map((x) => `${x.code} ${x.message}`).join(" | "));
   assert.match(w[0]!.message, /Число.*СправочникСсылка/);
 });
+
+test("аннотация с квалифицированной ссылкой: `Соответствие<Строка, СправочникСсылка.Номенклатура>` — не Любой", () => {
+  const src = `Функция Ф()
+	Р = Новый Соответствие<Строка, СправочникСсылка.Номенклатура>();
+	Х: СправочникСсылка.Номенклатура = Р.Получить("a");
+	Плохо: Число = Р.Получить("a");
+КонецФункции`;
+  const { file, diagnostics } = parse("t.tsl", src);
+  // Без деклараций: ссылка — Struct{meta} (имя видно, поля пустые), не Любой.
+  // В strict — несовпадение типа ловится (Число ← СправочникСсылка.Номенклатура | Неопределено).
+  new Checker(diagnostics, { strict: true, compat: true, returnCheck: "off" }).checkModule(file);
+  const t = diagnostics.items.map((d) => `${d.code} ${d.message}`);
+  assert.ok(t.some((m) => m.startsWith("E3000") && /Число/.test(m) && /СправочникСсылка/.test(m)), t.join(" | "));
+});
+
+test("с декларациями: `Возврат Результат` — Соответствие<Строка, СправочникСсылка.Номенклатура>", () => {
+  const src = `Функция Ф(МассивАртикулов: Массив<Строка>)
+	Результат = Новый Соответствие<Строка, СправочникСсылка.Номенклатура>();
+	Возврат Результат;
+КонецФункции`;
+  const { file } = parse("t.tsl", src);
+  const types = file.items.filter((i) => i.kind === "TypeAliasDecl" || i.kind === "PlatformTypeMap");
+  const rest = file.items.filter((i) => i.kind !== "TypeAliasDecl" && i.kind !== "PlatformTypeMap");
+  const declFile = parse("decls.tsl", DECLS).file;
+  const merged = { kind: "SourceFile" as const, file: "t.tsl", items: [...types, ...declFile.items, ...rest], span: file.span };
+  const diagnostics = new DiagnosticBag();
+  new Checker(diagnostics, { strict: false, compat: true, returnCheck: "off" }).checkModule(merged);
+  assert.deepEqual(diagnostics.items.map((d) => d.code), []);
+});

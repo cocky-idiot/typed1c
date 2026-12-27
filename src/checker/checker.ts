@@ -509,6 +509,14 @@ export class Checker {
           const builtinEnumValue = builtinEnumValueType(name);
           if (builtinEnumValue) return builtinEnumValue;
         }
+        // Квалифицированное ссылочное имя без деклараций
+        // (`СправочникСсылка.X`, `ДокументСсылка.X`, `ПеречислениеСсылка.X`)
+        // — валидный тип 1С: Struct{meta} с пустыми полями, чтобы hover/тип
+        // показывали имя, а не `Любой` (реквизиты подтянутся с декларациями).
+        if (te.parts.length >= 2) {
+          const refFallback = this.refMetaFallback(te.parts.join(".").toLowerCase(), te.parts.slice(1).join("."));
+          if (refFallback.kind !== "Any") return refFallback;
+        }
         // Квалифицированное платформенное имя — допустимая динамика.
         if (resolved.kind === "Unknown" && te.parts.length === 1) {
           const key = `${te.span.file}:${te.span.start.offset}`;
@@ -3444,7 +3452,7 @@ export class Checker {
   }
 
   /** `справочникссылка.номенклатура` → `Struct{meta}` (без деклараций, пустые поля). */
-  private refMetaFallback(key: string): T.Type {
+  private refMetaFallback(key: string, displayObject?: string): T.Type {
     const [kind, ...rest] = key.split(".");
     const prefix: Record<string, string> = {
       справочникссылка: "СправочникСсылка",
@@ -3455,8 +3463,8 @@ export class Checker {
     };
     const disp = prefix[kind ?? ""];
     if (!disp || rest.length === 0) return T.ANY;
-    const objectName = rest.join(".");
-    const meta = `${disp.toLowerCase()}.${objectName}`;
+    const objectName = displayObject ?? rest.join(".");
+    const meta = `${disp.toLowerCase()}.${objectName.toLowerCase()}`;
     return { kind: "Struct", fields: new Map(), meta, metaObject: objectName };
   }
 
@@ -3471,7 +3479,11 @@ export class Checker {
     if (!alias) return null;
     const target = this.typeAliases.get(alias.toLowerCase());
     const type = target ? this.resolveAliasCached(alias, target.decl.type) : T.ANY;
-    return this.asMeta(type, key);
+    // Исходное написание объекта (`Номенклатура`), если парт было ≥ 2:
+    // `СправочникСсылка.Номенклатура` → metaObject = «Номенклатура», чтобы
+    // `typeToString` печатал имя в регистре из кода, а не в нижнем.
+    const objectName = parts.length >= 2 ? parts.slice(1).join(".") : undefined;
+    return this.asMeta(type, key, objectName);
   }
 
   /**
@@ -3499,8 +3511,9 @@ export class Checker {
   }
 
   /** Пометить тип как «из метаданных» (статичный состав реквизитов). */
-  private asMeta(type: T.Type, name: string): T.Type {
+  private asMeta(type: T.Type, name: string, displayObject?: string): T.Type {
     if (type.kind !== "Struct") return type;
+    if (displayObject && !type.metaObject) return { ...type, meta: name, metaObject: displayObject };
     return { ...type, meta: name };
   }
 
