@@ -996,9 +996,20 @@ export class Checker {
             return T.BOOLEAN;
           case "+": {
             const lt = this.inferExprType(e.left);
-            return lt.kind === "Primitive" && lt.name === "Строка" ? T.STRING : T.NUMBER;
+            if (lt.kind === "Primitive" && lt.name === "Строка") return T.STRING;
+            // `Дата + Число` → Дата (прибавление секунд).
+            if (lt.kind === "Primitive" && lt.name === "Дата") return T.DATE;
+            return T.NUMBER;
           }
           default:
+            // `Дата - Число` → Дата, `Дата - Дата` → Число.
+            if (e.operator === "-") {
+              const lt = this.inferExprType(e.left);
+              const rt = this.inferExprType(e.right);
+              if (lt.kind === "Primitive" && lt.name === "Дата" && !(rt.kind === "Primitive" && rt.name === "Дата")) {
+                return T.DATE;
+              }
+            }
             return T.NUMBER;
         }
       }
@@ -2724,17 +2735,27 @@ export class Checker {
             // разнородные типы сам — не жалуемся на «Строка + Число».
             if (lt.kind === "Primitive" && lt.name === "Строка") return T.STRING;
             if (rt.kind === "Primitive" && rt.name === "Строка") return T.STRING;
+            // `Дата + Число` → Дата (1С: прибавление секунд к дате).
+            if (isDate(lt) && isNumberish(rt)) return T.DATE;
+            if (isDate(rt) && isNumberish(lt)) return T.DATE;
             if (this.compat) {
-              if (isNumericish(lt) && isNumericish(rt)) return T.NUMBER;
+              if (isNumericish(lt) && isNumericish(rt)) return isDate(lt) || isDate(rt) ? T.DATE : T.NUMBER;
               return T.ANY;
             }
             this.ensureNumeric(lt, e.left.span, "оператор '+'");
             this.ensureNumeric(rt, e.right.span, "оператор '+'");
             return T.NUMBER;
           default:
+            // `Дата - Число` → Дата, `Дата - Дата` → Число (разница в секундах).
+            if (e.operator === "-" && isDate(lt)) {
+              if (isDate(rt)) return T.NUMBER;
+              if (isNumberish(rt) || this.compat) return T.DATE;
+              this.ensureNumeric(rt, e.right.span, "оператор '-'");
+              return T.DATE;
+            }
             if (this.compat) {
               // Дата - Число и т.п. в 1С допустимы как операции над числами/датами.
-              if (isNumericish(lt) && isNumericish(rt)) return T.NUMBER;
+              if (isNumericish(lt) && isNumericish(rt)) return isDate(rt) ? T.DATE : T.NUMBER;
               return T.ANY;
             }
             this.ensureNumeric(lt, e.left.span, `оператор "${e.operator}"`);
@@ -4288,6 +4309,19 @@ function arrayLiteralType(elemTypes: T.Type[]): T.Type {
   if (elemTypes.length === 0) return { kind: "Collection", name: "Массив" };
   const union = elemTypes.length === 1 ? elemTypes[0]! : T.union(elemTypes);
   return { kind: "Generic", name: "Массив", args: [union] };
+}
+
+/** Тип — `Дата` (в т.ч. внутри объединения, целиком состоящего из Даты). */
+function isDate(t: T.Type): boolean {
+  return t.kind === "Primitive" && t.name === "Дата";
+}
+
+/** Тип — число (может оказаться числом: `Число`/`Любой`/объединение). */
+function isNumberish(t: T.Type): boolean {
+  if (t.kind === "Any" || t.kind === "Unknown") return true;
+  if (t.kind === "Primitive") return t.name === "Число";
+  if (t.kind === "Union") return t.members.every(isNumberish);
+  return false;
 }
 
 /** Число/Дата (и «Любой», который может оказаться числом). */
