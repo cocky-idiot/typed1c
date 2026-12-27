@@ -1808,7 +1808,7 @@ export class Checker {
               } catch {
                 cols = [];
               }
-              const struct = queryColumnsToStruct(cols);
+              const struct = this.queryColumnsToStructTyped(cols);
               if (struct) this.queryTextVars.set(`$${t.name.toLowerCase()}`, struct);
             }
           }
@@ -1880,7 +1880,7 @@ export class Checker {
     } catch {
       return;
     }
-    const cols = queryColumnsToStruct(columns);
+    const cols = this.queryColumnsToStructTyped(columns);
     if (!cols) return;
     this.queryTextVars.set(`$${text.value}`, cols);
   }
@@ -1897,7 +1897,7 @@ export class Checker {
     } catch {
       return;
     }
-    const cols = queryColumnsToStruct(columns);
+    const cols = this.queryColumnsToStructTyped(columns);
     if (cols) this.queryTextVars.set(`$${text}`, cols);
   }
 
@@ -1911,7 +1911,7 @@ export class Checker {
     }
     const known = columns.some((c) => c.type.kind !== "dynamic");
     if (!known) return;
-    const cols = queryColumnsToStruct(columns);
+    const cols = this.queryColumnsToStructTyped(columns);
     if (!cols) return;
     this.queriesWithTypes.push({ text, queryVar, columns, span });
     // Переменная запроса (`$запрос`): и `Новый Запрос("…")`, и `Запрос.Текст = "…"`.
@@ -3413,6 +3413,58 @@ export class Checker {
   }
 
   /** Тип по `#1c <путь>` для многочастного имени типа (`СправочникСсылка.X`). */
+  /**
+   * Тип ссылочной колонки запроса (`Справочник.Номенклатура`,
+   * `Документ.ЗаказКлиента`, `Перечисления.СтатусыЗаказов`) по `#1c`-привязкам
+   * деклараций. Не нашли привязки — `Любой`.
+   */
+  private queryRefType(ref: string): T.Type {
+    const lower = ref.toLowerCase();
+    let key: string | null = null;
+    if (lower.startsWith("справочник.")) key = "справочникссылка." + lower.slice("справочник.".length);
+    else if (lower.startsWith("документ.")) key = "документссылка." + lower.slice("документ.".length);
+    else if (lower.startsWith("планобмена.")) key = "планобменассылка." + lower.slice("планобмена.".length);
+    else if (lower.startsWith("планвидовхарактеристик.")) key = "планвидовхарактеристикссылка." + lower.slice("планвидовхарактеристик.".length);
+    else if (lower.startsWith("перечисления.")) key = lower;
+    if (!key || (!this.platformTypeMap.has(key) && !this.typeAliases.has(key))) {
+      // `Перечисления.X` может быть без привязки — попробуем alias самого имени.
+      if (this.typeAliases.has(lower)) return this.resolveAliasCached(lower, this.typeAliases.get(lower)!.decl.type);
+      // Деклараций нет (лёгкий проход / чекер без `--decls`): всё равно
+      // знаем вид и имя ссылки (`Справочник.Номенклатура` → `СправочникСсылка.Номенклатура`)
+      // — тип-мета с пустыми полями: hover покажет имя, реквизиты не проверяются.
+      if (key) return this.refMetaFallback(key);
+      return T.ANY;
+    }
+    const aliasName = this.platformTypeMap.get(key) ?? key;
+    const viaMeta = this.metaBindingOfParts(key.split("."));
+    if (viaMeta) return viaMeta;
+    const target = this.typeAliases.get(aliasName.toLowerCase());
+    if (target) return this.resolveAliasCached(aliasName, target.decl.type);
+    return this.refMetaFallback(key);
+  }
+
+  /** `справочникссылка.номенклатура` → `Struct{meta}` (без деклараций, пустые поля). */
+  private refMetaFallback(key: string): T.Type {
+    const [kind, ...rest] = key.split(".");
+    const prefix: Record<string, string> = {
+      справочникссылка: "СправочникСсылка",
+      документссылка: "ДокументСсылка",
+      планобменассылка: "ПланОбменаСсылка",
+      планвидовхарактеристикссылка: "ПланВидовХарактеристикСсылка",
+      перечисления: "Перечисления",
+    };
+    const disp = prefix[kind ?? ""];
+    if (!disp || rest.length === 0) return T.ANY;
+    const objectName = rest.join(".");
+    const meta = `${disp.toLowerCase()}.${objectName}`;
+    return { kind: "Struct", fields: new Map(), meta, metaObject: objectName };
+  }
+
+  /** `queryColumnsToStruct` с резолвом ссылочных колонок по декларациям. */
+  private queryColumnsToStructTyped(columns: ResultColumn[]): T.StructType | null {
+    return queryColumnsToStruct(columns, (ref) => this.queryRefType(ref));
+  }
+
   private metaBindingOfParts(parts: string[]): T.Type | null {
     const key = parts.join(".").toLowerCase();
     const alias = this.platformTypeMap.get(key);
@@ -4064,19 +4116,23 @@ function resolveTypeExprForQuery(te: A.TypeExpr): T.Type {
 }
 
 /** Колонки запроса → структура «как поля выборки» (LSP/playground). */
-function queryColumnsToStruct(columns: ResultColumn[]): T.StructType | null {
+function queryColumnsToStruct(columns: ResultColumn[], resolveRef?: (ref: string) => T.Type): T.StructType | null {
   const fields = new Map<string, T.StructField>();
   let known = false;
   for (const c of columns) {
-    const type = columnTypeToChecker(c.type);
+    const type = columnTypeToChecker(c.type, resolveRef);
     if (c.type.kind !== "dynamic") known = true;
     fields.set(c.name.toLowerCase(), { name: c.name, key: c.name.toLowerCase(), type, optional: false });
   }
   return known ? { kind: "Struct", fields } : null;
 }
 
-/** Тип колонки запроса → модель типов чекера. */
-function columnTypeToChecker(t: ColumnType): T.Type {
+/**
+ * Тип колонки запроса → модель типов чекера. `resolveRef` — тип ссылочной
+ * колонки (`Справочник.Номенклатура` → `СправочникСсылка.Номенклатура` из
+ * `#1c`-привязок деклараций); без него ссылка — `Любой`.
+ */
+function columnTypeToChecker(t: ColumnType, resolveRef?: (ref: string) => T.Type): T.Type {
   switch (t.kind) {
     case "primitive":
       switch (t.name) {
@@ -4097,11 +4153,9 @@ function columnTypeToChecker(t: ColumnType): T.Type {
     case "dynamic":
       return T.ANY;
     case "union":
-      return T.union(t.members.map(columnTypeToChecker));
+      return T.union(t.members.map((m) => columnTypeToChecker(m, resolveRef)));
     case "ref":
-      // Ссылки метаданных (`Документ.X`) в модели типов чекера — «Любой»:
-      // реквизиты по ним не проверяются (в чекере нет модели метаданных).
-      return T.ANY;
+      return resolveRef ? resolveRef(t.ref) : T.ANY;
   }
 }
 
