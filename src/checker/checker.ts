@@ -356,7 +356,8 @@ export class Checker {
         case "Directive":
           break;
         case "FunctionDecl":
-          this.checkRoutine(item);
+          // Объявление из деклараций (без тела) — только сигнатура.
+          if (!item.declStub) this.checkRoutine(item);
           break;
         case "ProcedureDecl":
           this.checkRoutine(item);

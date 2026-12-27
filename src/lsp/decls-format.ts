@@ -14,7 +14,7 @@ import type * as A from "../ast/nodes.js";
 import type { Span } from "../ast/span.js";
 
 /** Версия формата: при изменении AST старые кеши игнорируются. */
-export const CACHE_VERSION = 3;
+export const CACHE_VERSION = 4;
 
 const EMPTY_SPAN: Span = {
   file: "<decls>",
@@ -29,6 +29,11 @@ export interface CompactDecls {
   aliases: [string, A.TypeExpr][];
   /** `[ключ платформенного имени, имя псевдонима, исходное имя объекта]`. */
   maps: [string, string, string][];
+  /**
+   * Экспортные функции модулей (`Функция X_Метод(…): Тип`) — для методов
+   * менеджеров и модулей: `[имя, параметры, тип возврата | null]`.
+   */
+  functions?: [string, A.Param[], A.TypeExpr | null][];
 }
 
 /**
@@ -39,6 +44,7 @@ export interface CompactDecls {
 export function compactDecls(file: A.SourceFile): CompactDecls {
   const aliases: [string, A.TypeExpr][] = [];
   const maps: [string, string, string][] = [];
+  const functions: [string, A.Param[], A.TypeExpr | null][] = [];
   for (const item of file.items) {
     if (item.kind === "TypeAliasDecl") {
       aliases.push([item.name.toLowerCase(), stripSpans(item.type) as A.TypeExpr]);
@@ -46,9 +52,17 @@ export function compactDecls(file: A.SourceFile): CompactDecls {
       const dot = item.platformName.indexOf(".");
       const objectName = dot > 0 ? item.platformName.slice(dot + 1) : item.platformName;
       maps.push([item.platformName.toLowerCase(), item.aliasName, objectName]);
+    } else if (item.kind === "FunctionDecl") {
+      const params = item.params.map((p) => ({
+        ...p,
+        type: p.type ? stripSpans(p.type) : null,
+        defaultValue: null,
+        span: EMPTY_SPAN,
+      }));
+      functions.push([item.name, params, item.returnType ? stripSpans(item.returnType) : null]);
     }
   }
-  return { version: CACHE_VERSION, aliases, maps };
+  return { version: CACHE_VERSION, aliases, maps, functions };
 }
 
 /** Копия выражения типа без `span` (убирает ссылки на файлы и размеры). */
@@ -82,6 +96,19 @@ export function restoreDecls(compact: CompactDecls): A.SourceFile {
     // Имя объекта — в исходном написании (для подписей «СправочникСсылка.Склады»).
     const display = `${key.split(".")[0]}.${objectName}`;
     items.push({ kind: "PlatformTypeMap", platformName: display, aliasName, span: EMPTY_SPAN });
+  }
+  for (const [name, params, returnType] of compact.functions ?? []) {
+    items.push({
+      kind: "FunctionDecl",
+      name,
+      typeParams: [],
+      params,
+      returnType,
+      export: true,
+      body: [],
+      span: EMPTY_SPAN,
+      declStub: true,
+    });
   }
   return { kind: "SourceFile", file: "<decls>", items, span: EMPTY_SPAN };
 }

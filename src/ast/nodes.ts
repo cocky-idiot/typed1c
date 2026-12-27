@@ -150,6 +150,8 @@ export interface FunctionDecl {
   captures?: { name: string; key: string }[];
   /** Имя скрытого параметра-контекста (заполняет чекер). */
   contextParam?: string;
+  /** Объявление из деклараций (без тела): тело не проверяется. */
+  declStub?: boolean;
 }
 
 export interface ProcedureDecl {

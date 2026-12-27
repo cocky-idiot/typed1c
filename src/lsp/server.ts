@@ -17,6 +17,7 @@ import { DiagnosticBag } from "../diagnostics.js";
 import { Checker } from "../checker/checker.js";
 import { parse as parseSource } from "../parser/parser.js";
 import { parseDeclsFile } from "./decls-cache.js";
+import { DeclsIndex, type DeclsLike } from "./decls-index.js";
 import { inferTypeAt } from "./infer.js";
 import { queryTypeDeclarations } from "./query-types.js";
 import { collectObservations, typeAtOffset } from "./type-at-offset.js";
@@ -131,12 +132,18 @@ export class TypedBslServer {
   private lightText = "";
   /** Очередь фоновых проверок (по одному документу, без накопления). */
   private backgroundJob: Promise<void> = Promise.resolve();
+  /** Таймеры отложенной полной проверки (debounce набора). */
+  private readonly fullCheckTimers = new Map<string, ReturnType<typeof setTimeout>>();
+  /** Задержка полной проверки после изменения (мс): не блокировать подсказки. */
+  private readonly fullCheckDelayMs = 100;
   /** Ключ кеша псевдонимов (тексты деклараций; не зависят от файла). */
   private aliasesCacheKey = "";
   /** Исходное написание имён объектов из `#1c`-привязок (для подписей). */
   private readonly platformNames = new Map<string, string>();
   /** Разобранные декларации (дорогой разбор ~2 с: 12 тыс. объявлений). */
   private declsFiles: A.SourceFile[] | null = null;
+  /** Индекс по разобранным декларациям (один раз на процесс). */
+  private declsIndexCache: DeclsIndex | null = null;
   /**
    * Наблюдения чекера на документ (совмещённый модуль с декларациями —
    * ~8 с). Считаются один раз на версию; подсказки и hover их не ждут, если
@@ -289,23 +296,34 @@ export class TypedBslServer {
   private publishFull(uri: string): void {
     // Одна фоновая задача на документ: новое изменение отменяет предыдущую
     // (иначе проверки копятся в очереди и подсказки ждут их).
+    //
+    // Проверка с декларациями синхронная и занимает секунды (48 тыс. строк
+    // `decls.tsl`), поэтому пока идёт набор, не запускаем её: debounce.
+    // Иначе первое же нажатие после `didChange` ставит проверку в очередь
+    // перед запросом подсказок, и автодополнение «отваливается» по времени.
     const version = this.docs.get(uri)?.version;
-    this.backgroundJob = this.backgroundJob
-      .then(() =>
-        new Promise<void>((r) => setImmediate(r)).then(() => {
-          if (this.docs.get(uri)?.version !== version) return;
-          const full = this.checkDocument(uri, false);
-          if (!full) return;
-          this.checked.set(uri, full);
-          this.publishDiagnosticsFrom(full);
-          // Наблюдения для подсказок/hover — тоже здесь: один проход вместо
-          // повторного разбора с декларациями на каждое нажатие.
-          this.computeObservations(uri, full);
-        }),
-      )
-      .catch(() => {
-        /* проверка не удалась — лёгкая диагностика уже отправлена */
-      });
+    const pending = this.fullCheckTimers.get(uri);
+    if (pending) clearTimeout(pending);
+    const timer = setTimeout(() => {
+      this.fullCheckTimers.delete(uri);
+      this.backgroundJob = this.backgroundJob
+        .then(() =>
+          Promise.resolve().then(() => {
+            if (this.docs.get(uri)?.version !== version) return;
+            const full = this.checkDocument(uri, false);
+            if (!full) return;
+            this.checked.set(uri, full);
+            this.publishDiagnosticsFrom(full);
+            // Наблюдения для подсказок/hover — тоже здесь: один проход вместо
+            // повторного разбора с декларациями на каждое нажатие.
+            this.computeObservations(uri, full);
+          }),
+        )
+        .catch(() => {
+          /* проверка не удалась — лёгкая диагностика уже отправлена */
+        });
+    }, this.fullCheckDelayMs);
+    this.fullCheckTimers.set(uri, timer);
   }
 
   /** Вычислить наблюдения текущей версии (для подсказок и hover). */
@@ -509,7 +527,7 @@ export class TypedBslServer {
       // `\b` в JS не знает кириллицы (`Новый`), поэтому — граница по
       // началу строки/пробелу/скобке явно.
       if (/(?:[:=]|(?:^|[\s(<,])Новый|[<,])$/u.test(beforeObj)) {
-        const items = typeObjectItems(member.object, member.prefix, this.options.decls);
+        const items = typeObjectItems(member.object, member.prefix, this.declsIndex());
         if (items.length > 0) return { isIncomplete: false, items };
       }
     }
@@ -530,7 +548,7 @@ export class TypedBslServer {
     if (!receiverType || receiverType.kind === "Any" || receiverType.kind === "Unknown") {
       // Исходный текст (а не `typed`): `completeForCompletion` убирает голую
       // точку (`Справочники.` → `Справочники;`), и путь менеджера не находится.
-      const byPath = managerPathItems(doc.text, p.position.line, p.position.character, this.options.decls ?? []);
+      const byPath = managerPathItems(doc.text, p.position.line, p.position.character, this.declsIndex());
       if (byPath) return { isIncomplete: false, items: filterByPrefix(byPath, member.prefix) };
     }
     if (!receiverType || receiverType.kind === "Any" || receiverType.kind === "Unknown") {
@@ -579,7 +597,7 @@ export class TypedBslServer {
     // Ссылка на объект (`СправочникСсылка.X`): дисплейное имя уже есть, но
     // состав реквизитов — в декларациях; для подсказок пустой не годится.
     if (receiverType.kind === "Struct" && receiverType.meta && receiverType.fields.size === 0) {
-      const ref = referenceMembers(receiverType.meta.toLowerCase(), this.options.decls ?? []);
+      const ref = referenceMembers(receiverType.meta.toLowerCase(), this.declsIndex());
       if (ref) {
         const fields = new Map<string, T.StructField>();
         for (const [name, type] of ref) fields.set(name.toLowerCase(), { name, key: name.toLowerCase(), type, optional: false });
@@ -659,6 +677,15 @@ export class TypedBslServer {
       }
     }
     return this.declsFiles;
+  }
+
+  /** Декларации для подсказок: индекс по разобранным файлам, без разбора текста. */
+  private declsIndex(): DeclsLike {
+    if (this.options.decls && this.options.decls.length > 0) {
+      if (!this.declsIndexCache) this.declsIndexCache = new DeclsIndex(this.decls());
+      return this.declsIndexCache;
+    }
+    return [];
   }
 
   private typeAliasesWithMeta(): Map<string, A.TypeExpr> {
@@ -940,7 +967,7 @@ export class TypedBslServer {
     const key = `${receiver.toLowerCase()}|${want}`;
     const cached = this.anyMembersCache.get(key);
     if (cached) return cached;
-    const texts = this.options.decls ?? [];
+    const texts = this.declsIndex();
     const out: CompletionItem[] = [];
     const seen = new Set<string>();
     const add = (members: Map<string, T.Type>): void => {
@@ -970,16 +997,7 @@ export class TypedBslServer {
   private declaredPlatformKeys(): string[] {
     const cached = this.platformKeysCache;
     if (cached) return cached;
-    const keys: string[] = [];
-    const seen = new Set<string>();
-    for (const text of this.options.decls ?? []) {
-      for (const m of text.matchAll(/^#1c\s+(\S+)/gmu)) {
-        const k = m[1]!.toLowerCase();
-        if (seen.has(k)) continue;
-        seen.add(k);
-        keys.push(k);
-      }
-    }
+    const keys = this.options.decls && this.options.decls.length > 0 ? (this.declsIndex() as DeclsIndex).platformKeys() : [];
     this.platformKeysCache = keys;
     return keys;
   }

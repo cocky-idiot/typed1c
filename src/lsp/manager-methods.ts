@@ -7,8 +7,8 @@
 // модуля менеджера из деклараций (`Функция X_Метод(...) Экспорт`).
 
 import type * as A from "../ast/nodes.js";
-import { parse } from "../parser/parser.js";
 import * as T from "../types/types.js";
+import { declsIndexOf, type DeclsLike } from "./decls-index.js";
 
 /** Коллекции менеджеров 1С: `#1c <коллекция>.<Объект>`. */
 const MANAGER_COLLECTIONS = [
@@ -37,7 +37,7 @@ const STANDARD_MANAGER_METHODS = [
  * стандартные + экспортные функции модуля менеджера (`X_Метод`).
  * `null` — привязки нет.
  */
-export function managerMembers(platformKey: string, decls: readonly string[]): Map<string, T.Type> | null {
+export function managerMembers(platformKey: string, decls: DeclsLike): Map<string, T.Type> | null {
   const [collection, objectName] = splitPlatform(platformKey);
   if (!collection || !objectName || !MANAGER_COLLECTIONS.includes(collection.toLowerCase())) return null;
   const members = new Map<string, T.Type>();
@@ -50,24 +50,16 @@ export function managerMembers(platformKey: string, decls: readonly string[]): M
     } as T.Type);
   }
   const prefix = `${objectName}_`.toLowerCase();
-  for (const text of decls) {
-    let file: A.SourceFile;
-    try {
-      file = parse("<decls>", text).file;
-    } catch {
-      continue;
-    }
-    for (const item of file.items) {
-      if (item.kind !== "FunctionDecl" || !item.name.toLowerCase().startsWith(prefix)) continue;
-      const method = item.name.slice(objectName.length + 1);
-      if (method === "") continue;
-      members.set(method.toLowerCase(), {
-        kind: "Function",
-        params: item.params.map((p) => (p.type ? simpleType(p.type) : T.ANY)),
-        returnType: item.returnType ? simpleType(item.returnType) : T.ANY,
-        label: method,
-      } as T.Type);
-    }
+  for (const item of declsIndexOf(decls).functions) {
+    if (!item.name.toLowerCase().startsWith(prefix)) continue;
+    const method = item.name.slice(objectName.length + 1);
+    if (method === "") continue;
+    members.set(method.toLowerCase(), {
+      kind: "Function",
+      params: item.params.map((p) => (p.type ? simpleType(p.type) : T.ANY)),
+      returnType: item.returnType ? simpleType(item.returnType) : T.ANY,
+      label: method,
+    } as T.Type);
   }
   return members;
 }
@@ -76,7 +68,7 @@ export function managerMembers(platformKey: string, decls: readonly string[]): M
  * Члены менеджера по пути приёмника (`Справочники.Склады`): стандартные
  * методы и модуль менеджера. `null` — это не коллекция менеджеров.
  */
-export function managerPathMembers(path: string, decls: readonly string[]): Map<string, T.Type> | null {
+export function managerPathMembers(path: string, decls: DeclsLike): Map<string, T.Type> | null {
   return managerMembers(path.toLowerCase(), decls);
 }
 
@@ -84,26 +76,10 @@ export function managerPathMembers(path: string, decls: readonly string[]): Map<
  * Члены ссылки на объект (`СправочникСсылка.X`, `ДокументСсылка.X`):
  * реквизиты из `Структура<{…}>` по привязке `#1c`. `null` — привязки нет.
  */
-export function referenceMembers(platformKey: string, decls: readonly string[]): Map<string, T.Type> | null {
-  const aliases = new Map<string, A.TypeExpr>();
-  const maps = new Map<string, string>();
-  const structures = new Map<string, A.StructFieldType[]>();
-  for (const text of decls) {
-    let file: A.SourceFile;
-    try {
-      file = parse("<decls>", text).file;
-    } catch {
-      continue;
-    }
-    for (const item of file.items) {
-      if (item.kind === "TypeAliasDecl") {
-        aliases.set(item.name.toLowerCase(), item.type);
-        if (item.type.kind === "StructType") structures.set(item.name.toLowerCase(), item.type.fields);
-      } else if (item.kind === "PlatformTypeMap") {
-        maps.set(item.platformName.toLowerCase(), item.aliasName);
-      }
-    }
-  }
+export function referenceMembers(platformKey: string, decls: DeclsLike): Map<string, T.Type> | null {
+  const index = declsIndexOf(decls);
+  const maps = index.platformMaps;
+  const structures = index.structs;
   const alias = maps.get(platformKey);
   if (!alias) return null;
   // `#1c Справочники.X = XМенеджер` — менеджер: берём реквизиты ссылки

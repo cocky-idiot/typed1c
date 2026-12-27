@@ -7,7 +7,7 @@ import { GLOBALS, methodsFor } from "../checker/platform.js";
 import { canonicalMethodName, collectionKindOf } from "./method-names.js";
 import { managerMembers, referenceMembers } from "./manager-methods.js";
 import { PLATFORM_METHODS, PLATFORM_GLOBALS } from "../checker/platform-methods-data.js";
-import { parse as parseSource } from "../parser/parser.js";
+import { declsIndexOf, type DeclsLike } from "./decls-index.js";
 
 export interface CompletionItem {
   label: string;
@@ -211,7 +211,7 @@ export function managerPathItems(
   text: string,
   line: number,
   character: number,
-  decls: readonly string[],
+  decls: DeclsLike,
 ): CompletionItem[] | null {
   const offset = offsetOf(text, line, character);
   const before = text.slice(0, offset);
@@ -290,63 +290,58 @@ export function managerPathItems(
  * `Номенклатура`, `Склады`, … (из `#1c СправочникСсылка.X = …` деклараций).
  * `prefix` — уже набранная часть имени объекта (`СправочникСсылка.Ном`).
  */
-export function typeObjectItems(typePrefix: string, prefix: string, decls: readonly string[]): CompletionItem[] {
+export function typeObjectItems(typePrefix: string, prefix: string, decls: DeclsLike): CompletionItem[] {
   const want = `${typePrefix.toLowerCase()}.`;
   const seen = new Set<string>();
   const out: CompletionItem[] = [];
-  for (const decl of decls) {
-    for (const line of decl.split("\n")) {
-      const m = /^\s*#1c\s+([A-Za-zА-Яа-яЁё_][A-Za-zА-Яа-яЁё0-9_]*\.[A-Za-zА-Яа-яЁё_][A-Za-zА-Яа-яЁё0-9_]*)\s*=/u.exec(line);
-      if (!m) continue;
-      const key = m[1]!;
-      if (!key.toLowerCase().startsWith(want)) continue;
-      const name = key.slice(key.indexOf(".") + 1);
-      const low = name.toLowerCase();
-      if (seen.has(low)) continue;
-      if (prefix && !low.startsWith(prefix.toLowerCase())) continue;
-      seen.add(low);
-      out.push({ label: name, kind: KIND_VARIABLE, detail: typePrefix });
-    }
+  const index = declsIndexOf(decls);
+  for (const key of index.platformKeys()) {
+    if (!key.startsWith(want)) continue;
+    const display = index.platformNames.get(key) ?? key;
+    const name = display.slice(display.indexOf(".") + 1);
+    const low = name.toLowerCase();
+    if (seen.has(low)) continue;
+    if (prefix && !low.startsWith(prefix.toLowerCase())) continue;
+    seen.add(low);
+    out.push({ label: name, kind: KIND_VARIABLE, detail: typePrefix });
   }
   out.sort((a, b) => a.label.localeCompare(b.label, "ru"));
   return out;
 }
 
 /** Имена объектов коллекций из деклараций (`Справочники.X` → `x`). */
-function collectionObjectNames(decls: readonly string[]): Set<string> {
+function collectionObjectNames(decls: DeclsLike): Set<string> {
   const out = new Set<string>();
-  for (const decl of decls) {
-    for (const line of decl.split("\n")) {
-      const m = /^\s*#1c\s+(?:Справочники|Документы|ПланыОбмена)\.([A-Za-zА-Яа-яЁё_][A-Za-zА-Яа-яЁё0-9_]*)\s*=/iu.exec(line);
-      if (m) out.add(m[1]!.toLowerCase());
-    }
+  for (const key of declsIndexOf(decls).platformKeys()) {
+    const parts = key.split(".");
+    if (parts.length !== 2) continue;
+    if (!MANAGER_COLLECTIONS.includes(parts[0]!)) continue;
+    out.add(parts[1]!.toLowerCase());
   }
   return out;
 }
 
 /** Объекты коллекции менеджеров (`Справочники.` → `Склады`, `Валюты`, …). */
-function collectionObjects(collection: string, decls: readonly string[]): CompletionItem[] {
+function collectionObjects(collection: string, decls: DeclsLike): CompletionItem[] {
   const seen = new Set<string>();
   const out: CompletionItem[] = [];
-  for (const decl of decls) {
-    for (const line of decl.split("\n")) {
-      // `#1c Справочники.Склады = СкладыМенеджер;`
-      const m = /^\s*#1c\s+(?:Справочники|Документы|ПланыОбмена)\.([A-Za-zА-Яа-яЁё_][A-Za-zА-Яа-яЁё0-9_]*)\s*=/iu.exec(line);
-      if (!m) continue;
-      if (line.toLowerCase().indexOf(`${collection}.`) < 0) continue;
-      const name = m[1]!;
-      const key = name.toLowerCase();
-      if (seen.has(key)) continue;
-      seen.add(key);
-      out.push({ label: name, kind: KIND_VARIABLE, detail: "менеджер" });
-    }
+  const index = declsIndexOf(decls);
+  for (const key of index.platformKeys()) {
+    const parts = key.split(".");
+    if (parts.length !== 2 || parts[0] !== collection) continue;
+    const display = index.platformNames.get(key) ?? key;
+    const name = display.slice(display.indexOf(".") + 1);
+    const low = name.toLowerCase();
+    if (seen.has(low)) continue;
+    seen.add(low);
+    out.push({ label: name, kind: KIND_VARIABLE, detail: "менеджер" });
   }
   out.sort((a, b) => a.label.localeCompare(b.label, "ru"));
   return out;
 }
 
 /** Члены ссылки на объект (`СправочникСсылка.X`): реквизиты и методы. */
-function refMembers(prefix: string, objectName: string, decls: readonly string[], key?: string): CompletionItem[] | null {
+function refMembers(prefix: string, objectName: string, decls: DeclsLike, key?: string): CompletionItem[] | null {
   const refPrefix =
     prefix.toLowerCase() === "документы"
       ? "документссылка"
@@ -391,7 +386,7 @@ function functionBodyReturns(text: string, name: string): string | null {
 }
 
 /** Стандартные методы менеджера + модуль менеджера (по `managerMembers`). */
-function managerItems(platformKey: string, decls: readonly string[]): CompletionItem[] | null {
+function managerItems(platformKey: string, decls: DeclsLike): CompletionItem[] | null {
   const members = managerMembers(platformKey, decls);
   if (!members) return null;
   return [...members].map(([key, type]) => {
@@ -407,33 +402,21 @@ function managerItems(platformKey: string, decls: readonly string[]): Completion
  * общие модули (`ОбщегоНазначенияКлиентСервер.`) и прочие типы-структуры
  * в позиции значения.
  */
-function aliasStructItems(name: string, prefix: string, decls: readonly string[]): CompletionItem[] {
+function aliasStructItems(name: string, prefix: string, decls: DeclsLike): CompletionItem[] {
   const want = name.toLowerCase();
-  for (const text of decls) {
-    let file: A.SourceFile;
-    try {
-      file = parseSource("<decls>", text).file;
-    } catch {
-      continue;
-    }
-    for (const item of file.items) {
-      if (item.kind !== "TypeAliasDecl") continue;
-      if (item.name.toLowerCase() !== want) continue;
-      if (item.type.kind !== "StructType") continue;
-      const out: CompletionItem[] = [];
-      for (const f of item.type.fields) {
-        if (prefix && !f.name.toLowerCase().startsWith(prefix.toLowerCase())) continue;
-        if (f.type.kind === "FuncType") {
-          const params = f.type.params.map((p) => typeText(p)).join(", ");
-          out.push({ label: f.name, kind: KIND_METHOD, detail: `(${params}) → ${typeText(f.type.returnType)}` });
-        } else {
-          out.push({ label: f.name, kind: KIND_FIELD, detail: typeText(f.type) });
-        }
-      }
-      return out;
+  const fields = declsIndexOf(decls).structs.get(want);
+  if (!fields) return [];
+  const out: CompletionItem[] = [];
+  for (const f of fields) {
+    if (prefix && !f.name.toLowerCase().startsWith(prefix.toLowerCase())) continue;
+    if (f.type.kind === "FuncType") {
+      const params = f.type.params.map((p) => typeText(p)).join(", ");
+      out.push({ label: f.name, kind: KIND_METHOD, detail: `(${params}) → ${typeText(f.type.returnType)}` });
+    } else {
+      out.push({ label: f.name, kind: KIND_FIELD, detail: typeText(f.type) });
     }
   }
-  return [];
+  return out;
 }
 
 /** Текст TypeExpr для подписи подсказки (`Любой`, `Структура<…>`). */
@@ -525,7 +508,7 @@ export function filterByPrefix(items: CompletionItem[], prefix: string): Complet
 
 
 /** Члены типа метаданных по привязке `#1c` (для тестов подсказок). */
-export function referenceItems(platformKey: string, decls: readonly string[]): CompletionItem[] {
+export function referenceItems(platformKey: string, decls: DeclsLike): CompletionItem[] {
   const members = referenceMembers(platformKey.toLowerCase(), decls);
   return members ? [...members].map(([name, type]) => ({ label: name, kind: KIND_FIELD, detail: T.typeToString(type) })) : [];
 }
