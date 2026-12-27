@@ -7,6 +7,7 @@ import { DiagnosticBag } from "../diagnostics.js";
 import { KEYWORDS } from "../lexer/token.js";
 import * as T from "../types/types.js";
 import { GLOBALS, methodsFor, resolveTypeName, collectionName, isPropertySig, type MethodSig } from "./platform.js";
+import { PLATFORM_ENUMS } from "./platform-methods-data.js";
 import { newObjectType, isOpenObject } from "./platform-objects.js";
 import {
   cloneState,
@@ -101,25 +102,38 @@ export interface QueryWithTypes {
  * Стандартные методы менеджера объекта: возврат `"self"` — ссылка на этот
  * же объект (`НайтиПоНаименованию` → `СправочникСсылка.X`).
  */
-const STANDARD_MANAGER_METHODS: [string, { params: T.Type[] | null; returnType: T.Type | "self" }][] = [
+const STANDARD_MANAGER_METHODS: [string, { params: T.Type[] | null; returnType: T.Type | "self" | "object" }][] = [
   ["найтипокоду", { params: [T.STRING], returnType: "self" }],
   ["найтипонаименованию", { params: [T.STRING, T.BOOLEAN], returnType: "self" }],
   ["найтипокодуинаименованию", { params: [T.STRING, T.STRING], returnType: "self" }],
   ["найтипореквизиту", { params: [T.STRING, T.ANY], returnType: "self" }],
-  ["создатьэлемент", { params: null, returnType: "self" }],
+  // `Справочники.X.СоздатьЭлемент()` / `Документы.X.СоздатьДокумент()` возвращают
+  // объект (`СправочникОбъект.X` / `ДокументОбъект.X`), а не ссылку.
+  ["создатьэлемент", { params: null, returnType: "object" }],
+  ["создатьдокумент", { params: null, returnType: "object" }],
   ["создатьгруппу", { params: null, returnType: "self" }],
   ["получитьссылку", { params: null, returnType: "self" }],
   ["пустаяссылка", { params: null, returnType: "self" }],
   ["предопределенный", { params: null, returnType: "self" }],
 ];
 
-/**
- * Встроенные перечисления платформы (не из деклараций конфигурации):
- * `ВидГраницы.Включая`, `ВидГраницы.Исключая`. Значение — список имён.
- */
-const BUILTIN_ENUMS: Record<string, { name: string; values: string[] }> = {
+/** Минимальный запас на случай отсутствия сгенерированных данных платформы. */
+const BUILTIN_ENUMS_FALLBACK: Record<string, { name: string; values: string[] }> = {
   видграницы: { name: "ВидГраницы", values: ["Включая", "Исключая"] },
 };
+
+/**
+ * Встроенные перечисления платформы (не из деклараций конфигурации):
+ * `ВидГраницы.Включая`, `ВидГраницы.Исключая`, `РежимЗаписиДокумента.Запись`,
+ * `ВидСравнения.Равно`, … — из синтакс-помощника (`PLATFORM_ENUMS`).
+ */
+const BUILTIN_ENUMS: Record<string, { name: string; values: string[] }> = (() => {
+  const out: Record<string, { name: string; values: string[] }> = { ...BUILTIN_ENUMS_FALLBACK };
+  for (const [name, info] of Object.entries(PLATFORM_ENUMS)) {
+    out[name.toLowerCase()] = { name, values: info.values };
+  }
+  return out;
+})();
 
 /** Тип значения встроенного перечисления (`ВидГраницы` в аннотациях). */
 function builtinEnumValueType(key: string): T.StructType | null {
@@ -3345,10 +3359,11 @@ export class Checker {
     const base = managerAlias.toLowerCase();
     if (!base.endsWith("менеджер")) return null;
     const name = base.slice(0, -"менеджер".length);
-    const ref =
-      this.platformTypeMap.get(`справочникссылка.${name}`) ??
-      this.platformTypeMap.get(`документссылка.${name}`) ??
-      this.platformTypeMap.get(`планобменассылка.${name}`);
+    // Ключ платформенного имени (`документссылка.x`) и его псевдоним.
+    const refKey = [`справочникссылка.${name}`, `документссылка.${name}`, `планобменассылка.${name}`].find((k) =>
+      this.platformTypeMap.has(k),
+    );
+    const ref = refKey ? this.platformTypeMap.get(refKey) : undefined;
     const refAlias = ref ? this.typeAliases.get(ref.toLowerCase()) : undefined;
     const refType = refAlias
       ? this.aliasPlaceholders.get(ref!.toLowerCase()) ?? this.resolveAliasCached(ref!, refAlias.decl.type)
@@ -3362,14 +3377,38 @@ export class Checker {
     // восстанавливается снапшотом, реквизиты ещё не подгружены — но тип
     // «СправочникСсылка.X» от этого не перестаёт быть известным.
     const self: T.Type =
-      ref !== undefined
-        ? { ...(refType?.kind === "Struct" ? refType : { kind: "Struct" as const, fields: new Map() }), meta: ref }
+      refKey !== undefined
+        ? {
+            ...(refType?.kind === "Struct" ? refType : { kind: "Struct" as const, fields: new Map() }),
+            meta: refKey,
+            metaObject: ref && /ссылка$/i.test(ref) ? undefined : name,
+          }
         : T.ANY;
+    // Объект (`СоздатьЭлемент`/`СоздатьДокумент`) — `ДокументОбъект.X` /
+    // `СправочникОбъект.X` / `ПланВидовХарактеристикОбъект.X` по `#1c`-привязке
+    // деклараций (реквизиты те же, что у ссылки), иначе — `self`.
+    // Имя объекта в исходном написании — из псевдонима (`XСсылка` → `X`).
+    const displayName =
+      ref && /ссылка$/i.test(ref) ? ref.slice(0, -"Ссылка".length) : name;
+    const objMeta = refKey !== undefined ? refKey.replace(/ссылка\./, "объект.") : undefined;
+    const objType: T.Type =
+      objMeta !== undefined
+        ? (() => {
+            const parts = objMeta.split(".", 2) as [string, string];
+            const bound = this.metaBindingOfPartsReady(parts) ?? this.metaBindingOfParts(parts);
+            if (bound && bound.kind === "Struct") return { ...bound, metaObject: bound.metaObject ?? displayName };
+            return {
+              ...(refType?.kind === "Struct" ? refType : { kind: "Struct" as const, fields: new Map() }),
+              meta: objMeta,
+              metaObject: displayName,
+            } as T.Type;
+          })()
+        : self;
     for (const [method, sig] of STANDARD_MANAGER_METHODS) {
       const fn: T.FunctionType = {
         kind: "Function",
         params: sig.params,
-        returnType: sig.returnType === "self" ? self : sig.returnType,
+        returnType: sig.returnType === "self" ? self : sig.returnType === "object" ? objType : sig.returnType,
       };
       const display = method.charAt(0).toUpperCase() + method.slice(1);
       fields.set(method, { name: display, key: method, type: fn, optional: false });

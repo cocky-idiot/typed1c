@@ -98,6 +98,10 @@ const META_DISPLAY = new Map<string, string>([
   ["планвидовхарактеристикссылка", "ПланВидовХарактеристикСсылка"],
   ["бизнеспроцессссылка", "БизнесПроцессСсылка"],
   ["задачассылка", "ЗадачаСсылка"],
+  ["справочникобъект", "СправочникОбъект"],
+  ["документобъект", "ДокументОбъект"],
+  ["планобменаобъект", "ПланОбменаОбъект"],
+  ["планвидовхарактеристикобъект", "ПланВидовХарактеристикОбъект"],
 ]);
 
 const EMPTY_SPAN: Span = {
@@ -1372,11 +1376,24 @@ function managerRefKeyOf(name: string, text: string, offset: number): string | n
   const parts = callee.split(".");
   const refPrefix = (collection: string): string =>
     collection === "документы" ? "документссылка" : collection === "планыобмена" ? "планобменассылка" : "справочникссылка";
-  // `Справочники.X.Метод(` — ссылка на X (`Метод` — имя метода менеджера).
+  // `Справочники.X.Метод(` — ссылка на X (`Метод` — имя метода менеджера),
+  // кроме `СоздатьЭлемент`/`СоздатьДокумент` — они возвращают объект.
   if (parts.length >= 3) {
     const collection = parts[parts.length - 3]!.toLowerCase();
     const object = parts[parts.length - 2]!;
+    const method = parts[parts.length - 1]!.toLowerCase();
     if (["справочники", "документы", "планыобмена"].includes(collection)) {
+      const objPrefix =
+        method === "создатьдокумент"
+          ? "документобъект"
+          : method === "создатьэлемент"
+            ? collection === "справочники"
+              ? "справочникобъект"
+              : collection === "документы"
+                ? "документобъект"
+                : "планобменаобъект"
+            : null;
+      if (objPrefix) return `${objPrefix}.${object.toLowerCase()}`;
       return `${refPrefix(collection)}.${object.toLowerCase()}`;
     }
   }

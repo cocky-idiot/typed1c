@@ -70,3 +70,39 @@ test("LSP: опечатка в реквизите метаданных — ош�
 `);
   assert.ok(diags.some((d) => d.code === "E3032"), JSON.stringify(diags));
 });
+
+test("LSP hover: `Д = Документы.X.СоздатьДокумент()` → ДокументОбъект.X", async () => {
+  const decls = `
+Тип ВозвратТоваровОтКлиентаСсылка = Структура<{ Номер: Строка }>;
+#1c ДокументСсылка.ВозвратТоваровОтКлиента = ВозвратТоваровОтКлиентаСсылка;
+#1c ДокументОбъект.ВозвратТоваровОтКлиента = ВозвратТоваровОтКлиентаСсылка;
+Тип ВозвратТоваровОтКлиентаМенеджер = ВозвратТоваровОтКлиента.Менеджер;
+#1c Документы.ВозвратТоваровОтКлиента = ВозвратТоваровОтКлиентаМенеджер;
+`;
+  const conn = new FakeConnection();
+  const server = new TypedBslServer(conn, { strict: false, compat: true, decls: [decls] });
+  server.listen();
+  const text = `Процедура П()
+	Д = Документы.ВозвратТоваровОтКлиента.СоздатьДокумент();
+КонецПроцедуры`;
+  const dir = mkdtempSync(join(tmpdir(), "tsl-lsp-"));
+  const file = join(dir, "ObjectModule.tsl");
+  writeFileSync(file, text, "utf8");
+  const uri = "file://" + file;
+  conn.receive({
+    jsonrpc: "2.0",
+    method: "textDocument/didOpen",
+    params: { textDocument: { uri, languageId: "tsl", version: 1, text } },
+  });
+  conn.receive({
+    jsonrpc: "2.0",
+    id: 1,
+    method: "textDocument/hover",
+    params: { textDocument: { uri }, position: { line: 1, character: 2 } },
+  });
+  const hover = [...conn.sent].reverse().find((m) => (m as { id?: number }).id === 1) as
+    | { result?: { contents?: { value?: string } } }
+    | undefined;
+  const value = hover?.result?.contents?.value ?? "";
+  assert.match(value, /ДокументОбъект\.ВозвратТоваровОтКлиента/, value);
+});

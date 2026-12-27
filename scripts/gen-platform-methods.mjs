@@ -320,6 +320,38 @@ for (const p of objectPages) {
   familyMethods[ru] = { en, methods };
 }
 
+// Встроенные перечисления платформы (`ВидГраницы`, `РежимЗаписиДокумента`,
+// `РежимПроведенияДокумента`, …): объектные страницы, где под заголовком
+// `<p class="V8SH_chapter">Значения</p>` перечислены `<a>Имя (English)</a>`.
+// Отбираем все такие объектные страницы (не методы/свойства).
+const enums = {};
+/** «Включая (Including)» → «Включая» */
+function enumValueRu(text) {
+  const m = /^(.*?)\s*\([^()]*\)\s*$/.exec(text.trim());
+  return (m ? m[1] : text).trim();
+}
+for (const p of objectPages) {
+  const html = files.get(p)?.toString("utf8");
+  if (!html) continue;
+  const h1 = /<h1[^>]*>(.*?)<\/h1>/.exec(html);
+  if (!h1) continue;
+  const title = stripHtml(h1[1]);
+  const { ru, en } = parseTitle(title);
+  if (!ru || enums[ru]) continue;
+  const si = html.indexOf('<p class="V8SH_chapter">Значения</p>');
+  if (si < 0) continue;
+  let seg = html.slice(si + '<p class="V8SH_chapter">Значения</p>'.length);
+  const next = seg.indexOf('<p class="V8SH_chapter"');
+  if (next >= 0) seg = seg.slice(0, next);
+  const values = [];
+  for (const m of seg.matchAll(/<a href="([^"]+)">([^<]+)<\/a>/g)) {
+    const v = enumValueRu(stripHtml(m[2]));
+    if (v && !values.includes(v)) values.push(v);
+  }
+  if (values.length === 0) continue;
+  enums[ru] = { en, values };
+}
+
 // Глобальные процедуры и функции платформы: каталог «Глобальный контекст»
 // (`objects/Global context/methods/**/<Method>.html`). Имя — из `<h1>`
 // «Глобальный контекст.ТекущаяДата (Global context.CurrentDate)».
@@ -409,5 +441,13 @@ for (const ru of Object.keys(globalMethods).sort((a, b) => a.localeCompare(b, "r
 }
 lines.push("};");
 lines.push("");
+lines.push("/** Встроенные перечисления платформы (`ВидГраницы`, `РежимЗаписиДокумента`, …). */");
+lines.push("export const PLATFORM_ENUMS: Record<string, { en: string; values: string[] }> = {");
+for (const ru of Object.keys(enums).sort((a, b) => a.localeCompare(b, "ru"))) {
+  const e = enums[ru];
+  lines.push(`  ${JSON.stringify(ru)}: { en: ${JSON.stringify(e.en)}, values: ${JSON.stringify(e.values)} },`);
+}
+lines.push("};");
+lines.push("");
 writeFileSync(outPath, lines.join("\n"), "utf8");
-console.error(`объектов: ${Object.keys(out).length}`);
+console.error(`объектов: ${Object.keys(out).length}, перечислений: ${Object.keys(enums).length}`);
